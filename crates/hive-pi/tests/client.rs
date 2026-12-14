@@ -133,7 +133,15 @@ fn crash_ends_the_stream() {
         client.request(Command::GetState).is_err(),
         "dead process must fail the request"
     );
-    let status = client.try_wait().expect("try_wait").expect("exited");
+    // The child may need a moment to be reaped after stdout closed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = client.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "fake-pi did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert_eq!(status.code(), Some(3));
 }
 
