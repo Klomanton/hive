@@ -6,8 +6,8 @@ confirmed writes.
 
 **Status: pre-alpha.** M0 and M1 are done: the Rust workspace, the SQLite store, the pi RPC client,
 the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event stream with
-`seq`, graceful shutdown) and the `hive-cli` client (`up|down|status|projects|sessions|send|focus|
-events`). The GUI (`hive-ui`) is next (M2).
+`seq`, graceful shutdown) and the `hive-cli` client (`up`, `down`, `status`, `projects`,
+`sessions`, `send`, `focus`, `events`). The GUI (`hive-ui`) is next (M2).
 
 ## Documents
 
