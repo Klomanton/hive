@@ -34,4 +34,6 @@ pub enum PiError {
     NotRunning,
     #[error("pi command failed: {0}")]
     CommandFailed(String),
+    #[error("pi command timed out")]
+    Timeout,
 }

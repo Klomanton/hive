@@ -4,10 +4,10 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and Nexus/Trello tasks with
 confirmed writes.
 
-**Status: pre-alpha.** M0 is done: the Rust workspace skeleton, the SQLite store (migrations,
-repositories, `SQLITE_BUSY` retry), the pi RPC client (JSONL transport, spawn, request/response
-correlation, event→state mapping) and the test foundation (fake-pi + fixtures). The daemon, IPC
-server and GUI are next (M1).
+**Status: pre-alpha.** M0 and M1 are done: the Rust workspace, the SQLite store, the pi RPC client,
+the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event stream with
+`seq`, graceful shutdown) and the `hive-cli` client (`up|down|status|projects|sessions|send|focus|
+events`). The GUI (`hive-ui`) is next (M2).
 
 ## Documents
 
@@ -22,7 +22,7 @@ Requires a stable Rust toolchain (`rust-toolchain.toml`), Linux only.
 ```bash
 cargo build --workspace
 cargo test --workspace              # foundation tests, expected green
-cargo test --workspace -- --ignored # red specification skeletons, expected to fail (T5–T6, T12)
+cargo test --workspace -- --ignored # red specification skeleton, expected to fail (T12)
 scripts/test-foundation.sh          # fmt + clippy + tests, as in CI
 ```
 
@@ -33,9 +33,9 @@ crates/
   hive-core/      domain types, config, XDG paths
   hive-store/     SQLite schema, migrations, repositories, busy retry
   hive-pi/        pi RPC client: spawn, JSONL transport, commands/events, state mapping
-  hive-ipc/       daemon <-> client protocol (JSONL)
-  hive-daemon/    hived binary (skeleton)
-  hive-cli/       hive-cli binary (skeleton)
+  hive-ipc/       daemon <-> client protocol (JSONL, methods, events, seq)
+  hive-daemon/    hived binary: unix socket, pi supervisor, event stream
+  hive-cli/       hive-cli binary: scripts, bar widget, diagnostics
   hive-testkit/   fake-pi and shared fixtures
 scripts/          test and soak helpers
 ```

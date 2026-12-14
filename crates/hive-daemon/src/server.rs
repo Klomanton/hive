@@ -1,0 +1,1230 @@
+//! Unix socket server, request dispatch and the session actor of `hived`, see spec §4, §6.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hive_core::domain::now_unix;
+use hive_core::{Project, SessionId, SessionState, SessionSummary};
+use hive_ipc::event_names;
+use hive_ipc::{
+    decode_line, encode_line, is_known_method, HelloResult, IpcError, Request, Response,
+    METHOD_DAEMON_SHUTDOWN, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_NOTIFY_TEST,
+    METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT,
+    METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_FOLLOW_UP, METHOD_SESSIONS_LIST,
+    METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RENAME,
+    METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING,
+    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS,
+    PROTOCOL_VERSION,
+};
+use hive_pi::ui::ExtensionUiResponse;
+use hive_pi::{provider_error_reason, state_transition, Command, Event as PiEvent, SpawnOptions};
+use hive_store::SessionFilter;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::supervisor::{self, Session, Update};
+use crate::{lock, Daemon, DaemonError, DaemonOptions};
+
+/// Response timeout of synchronous pi commands (`get_state`, `set_model`, ...).
+const PI_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Grace period between SIGTERM and SIGKILL for pi process groups on shutdown.
+const KILL_GRACE: Duration = Duration::from_secs(3);
+
+/// Serves the daemon until `daemon.shutdown` or SIGTERM/SIGINT.
+pub async fn serve(options: DaemonOptions) -> Result<(), DaemonError> {
+    let (daemon, updates_rx) = Daemon::new(options)?;
+
+    if daemon.paths.socket_file.exists() {
+        match UnixStream::connect(&daemon.paths.socket_file).await {
+            Ok(_) => {
+                return Err(DaemonError::AlreadyRunning(
+                    daemon.paths.socket_file.display().to_string(),
+                ))
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&daemon.paths.socket_file);
+            }
+        }
+    }
+    let listener = UnixListener::bind(&daemon.paths.socket_file)?;
+    std::fs::set_permissions(
+        &daemon.paths.socket_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+    let _ = std::fs::write(&daemon.paths.pid_file, format!("{}\n", std::process::id()));
+    mark_stale_sessions(&daemon);
+    daemon.log(
+        "info",
+        &format!(
+            "hived {} started, socket {}",
+            hive_ipc::DAEMON_VERSION,
+            daemon.paths.socket_file.display()
+        ),
+    );
+
+    let consumer = tokio::spawn(consume_updates(Arc::clone(&daemon), updates_rx));
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    loop {
+        tokio::select! {
+            _ = daemon.shutdown.notified() => break,
+            _ = sigterm.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let daemon = Arc::clone(&daemon);
+                        tokio::spawn(async move { handle_connection(daemon, stream).await });
+                    }
+                    Err(err) => daemon.log("warn", &format!("accept failed: {err}")),
+                }
+            }
+        }
+    }
+
+    drop(listener);
+    shutdown_sessions(&daemon).await;
+    consumer.abort();
+    let _ = std::fs::remove_file(&daemon.paths.socket_file);
+    let _ = std::fs::remove_file(&daemon.paths.pid_file);
+    daemon.log("info", "hived stopped");
+    Ok(())
+}
+
+fn mark_stale_sessions(daemon: &Daemon) {
+    let store = lock(&daemon.store);
+    let Ok(sessions) = store.sessions(&SessionFilter::default()) else {
+        return;
+    };
+    for summary in sessions {
+        if !summary.state.is_terminal() && summary.state != SessionState::Stopped {
+            let _ = store.update_session_state(&summary.id, SessionState::Interrupted, now_unix());
+        }
+    }
+}
+
+/// Terminates all pi process groups: SIGTERM, then SIGKILL after the grace period.
+async fn shutdown_sessions(daemon: &Arc<Daemon>) {
+    let sessions: Vec<Arc<Session>> = lock(&daemon.sessions).values().cloned().collect();
+    if sessions.is_empty() {
+        return;
+    }
+    for session in &sessions {
+        session.signal_group(libc::SIGTERM);
+    }
+    let deadline = tokio::time::Instant::now() + KILL_GRACE;
+    while !lock(&daemon.sessions).is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for session in &sessions {
+        if !session.state().is_terminal() {
+            session.signal_group(libc::SIGKILL);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+// -- supervisor updates ---------------------------------------------------------------------
+
+async fn consume_updates(daemon: Arc<Daemon>, mut rx: mpsc::UnboundedReceiver<Update>) {
+    while let Some(update) = rx.recv().await {
+        match update {
+            Update::PiEvent { session_id, event } => on_pi_event(&daemon, &session_id, event),
+            Update::UiRequest {
+                session_id,
+                request,
+            } => on_ui_request(&daemon, &session_id, request),
+            Update::Exited {
+                session_id,
+                code,
+                stderr_tail,
+            } => on_exit(&daemon, &session_id, code, stderr_tail),
+        }
+    }
+}
+
+fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
+    let Some(session) = lock(&daemon.sessions).get(session_id).cloned() else {
+        return;
+    };
+    let ts = now_unix();
+    let payload = serde_json::to_value(&event).unwrap_or(Value::Null);
+    {
+        let store = lock(&daemon.store);
+        let _ = store.append_event(Some(session_id), event.kind(), &payload, ts);
+    }
+
+    match &event {
+        PiEvent::MessageEnd { message } => {
+            daemon.publish(
+                event_names::SESSION_MESSAGE,
+                json!({"session_id": session_id.as_str(), "message": message}),
+            );
+        }
+        PiEvent::MessageUpdate { .. } => {
+            if let Some(delta) = event.text_delta() {
+                daemon.publish(
+                    event_names::SESSION_DELTA,
+                    json!({"session_id": session_id.as_str(), "delta": delta}),
+                );
+            }
+        }
+        PiEvent::ToolExecutionStart {
+            tool_call_id,
+            tool_name,
+            ..
+        } => {
+            daemon.publish(
+                event_names::SESSION_TOOL,
+                json!({
+                    "session_id": session_id.as_str(),
+                    "tool_call_id": tool_call_id,
+                    "tool_name": tool_name,
+                    "phase": "start",
+                }),
+            );
+        }
+        PiEvent::ToolExecutionEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+            ..
+        } => {
+            daemon.publish(
+                event_names::SESSION_TOOL,
+                json!({
+                    "session_id": session_id.as_str(),
+                    "tool_call_id": tool_call_id,
+                    "tool_name": tool_name,
+                    "phase": "end",
+                    "is_error": is_error,
+                }),
+            );
+        }
+        PiEvent::QueueUpdate {
+            steering,
+            follow_up,
+        } => {
+            daemon.publish(
+                event_names::SESSION_QUEUE,
+                json!({
+                    "session_id": session_id.as_str(),
+                    "steering": steering.len(),
+                    "follow_up": follow_up.len(),
+                }),
+            );
+        }
+        _ => {}
+    }
+
+    let current = session.state();
+    let next = state_transition(current, &event);
+    let reason = provider_error_reason(&event);
+    if next != current {
+        session.set_state(next);
+        if let Some(reason) = &reason {
+            session.set_last_error(Some(reason.clone()));
+        }
+        persist_state(daemon, session_id, next, reason.as_deref());
+        publish_state(daemon, session_id, next);
+    }
+}
+
+fn on_ui_request(
+    daemon: &Arc<Daemon>,
+    session_id: &SessionId,
+    request: hive_pi::ExtensionUiRequest,
+) {
+    let Some(session) = lock(&daemon.sessions).get(session_id).cloned() else {
+        return;
+    };
+    if request.is_blocking() && session.set_state(SessionState::WaitingUser) {
+        persist_state(daemon, session_id, SessionState::WaitingUser, None);
+        publish_state(daemon, session_id, SessionState::WaitingUser);
+    }
+    daemon.publish(
+        event_names::SESSION_UI_REQUEST,
+        json!({
+            "session_id": session_id.as_str(),
+            "request": request,
+        }),
+    );
+}
+
+fn on_exit(
+    daemon: &Arc<Daemon>,
+    session_id: &SessionId,
+    code: Option<i32>,
+    stderr_tail: Vec<String>,
+) {
+    let Some(session) = lock(&daemon.sessions).remove(session_id) else {
+        return; // closed explicitly by the user
+    };
+    let current = session.state();
+    if current.is_terminal() {
+        return;
+    }
+    let next = if code == Some(0) {
+        SessionState::Stopped
+    } else {
+        SessionState::Error
+    };
+    let reason = if next == SessionState::Error {
+        let tail = stderr_tail.join(" | ");
+        let text = if tail.is_empty() {
+            format!(
+                "pi exited with code {}",
+                code.map_or("signal".to_owned(), |c| c.to_string())
+            )
+        } else {
+            format!(
+                "pi exited with code {}: {tail}",
+                code.map_or("signal".to_owned(), |c| c.to_string())
+            )
+        };
+        Some(text)
+    } else {
+        None
+    };
+    session.set_state(next);
+    if let Some(reason) = &reason {
+        session.set_last_error(Some(reason.clone()));
+    }
+    persist_state(daemon, session_id, next, reason.as_deref());
+    publish_state(daemon, session_id, next);
+}
+
+fn persist_state(
+    daemon: &Daemon,
+    session_id: &SessionId,
+    state: SessionState,
+    last_error: Option<&str>,
+) {
+    let store = lock(&daemon.store);
+    let ts = now_unix();
+    let _ = store.update_session_state(session_id, state, ts);
+    if let Ok(Some(mut summary)) = store.session(session_id) {
+        let mut changed = false;
+        if let Some(error) = last_error {
+            if summary.last_error.as_deref() != Some(error) {
+                summary.last_error = Some(error.to_owned());
+                changed = true;
+            }
+        }
+        if state.is_terminal() && summary.ended_at.is_none() {
+            summary.ended_at = Some(ts);
+            changed = true;
+        }
+        if changed {
+            summary.updated_at = ts;
+            let _ = store.update_session(&summary);
+        }
+    }
+}
+
+fn publish_state(daemon: &Daemon, session_id: &SessionId, state: SessionState) {
+    daemon.publish(
+        event_names::SESSION_STATE,
+        json!({"session_id": session_id.as_str(), "state": state.as_str()}),
+    );
+}
+
+// -- connection loop ------------------------------------------------------------------------
+
+struct Subscription {
+    replay: Vec<hive_ipc::Event>,
+    receiver: mpsc::UnboundedReceiver<hive_ipc::Event>,
+}
+
+async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
+    let (read_half, write_half) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut writer = write_half;
+        while let Some(line) = out_rx.recv().await {
+            if writer.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let mut hello_done = false;
+    let mut forwarders: Vec<JoinHandle<()>> = Vec::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Request = match decode_line(&line) {
+            Ok(request) => request,
+            Err(err) => {
+                let id = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default();
+                send_line(&out_tx, &Response::error(id, err));
+                continue;
+            }
+        };
+
+        if !hello_done && request.method != METHOD_HELLO {
+            send_line(
+                &out_tx,
+                &Response::error(
+                    request.id,
+                    IpcError::invalid_request("hello must be the first request"),
+                ),
+            );
+            continue;
+        }
+
+        let (response, subscription) = dispatch(&daemon, &request, &mut hello_done).await;
+        let ok = response.is_ok();
+        send_line(&out_tx, &response);
+
+        if let Some(subscription) = subscription {
+            let out = out_tx.clone();
+            forwarders.push(tokio::spawn(async move {
+                for event in subscription.replay {
+                    if let Ok(line) = encode_line(&event) {
+                        if out.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+                let mut receiver = subscription.receiver;
+                while let Some(event) = receiver.recv().await {
+                    if let Ok(line) = encode_line(&event) {
+                        if out.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        if ok && request.method == METHOD_DAEMON_SHUTDOWN {
+            daemon.shutdown.notify_one();
+        }
+    }
+
+    for forwarder in forwarders {
+        forwarder.abort();
+    }
+    drop(out_tx);
+    let _ = writer.await;
+}
+
+fn send_line(out: &mpsc::UnboundedSender<String>, response: &Response) {
+    if let Ok(line) = encode_line(response) {
+        let _ = out.send(line);
+    }
+}
+
+// -- dispatch -------------------------------------------------------------------------------
+
+enum Dispatch {
+    Reply(Value),
+    Subscribe(Subscription),
+}
+
+impl From<Value> for Dispatch {
+    fn from(value: Value) -> Self {
+        Self::Reply(value)
+    }
+}
+
+async fn dispatch(
+    daemon: &Arc<Daemon>,
+    request: &Request,
+    hello_done: &mut bool,
+) -> (Response, Option<Subscription>) {
+    let id = request.id.clone();
+    match handle_method(daemon, request, hello_done).await {
+        Ok(Dispatch::Reply(value)) => (Response::ok(id, value), None),
+        Ok(Dispatch::Subscribe(subscription)) => (Response::ok_empty(id), Some(subscription)),
+        Err(err) => (Response::error(id, err), None),
+    }
+}
+
+async fn handle_method(
+    daemon: &Arc<Daemon>,
+    request: &Request,
+    hello_done: &mut bool,
+) -> Result<Dispatch, IpcError> {
+    match request.method.as_str() {
+        METHOD_HELLO => {
+            let params: HelloParamsIn = parse_params(request)?;
+            hive_ipc::check_protocol(params.protocol)?;
+            *hello_done = true;
+            let result = HelloResult::current();
+            Ok(json!(result).into())
+        }
+        METHOD_PROJECTS_LIST => Ok(projects_list(daemon)?.into()),
+        METHOD_PROJECTS_ADD => Ok(projects_add(daemon, request)?.into()),
+        METHOD_PROJECTS_REMOVE => Ok(projects_remove(daemon, request)?.into()),
+        METHOD_SESSIONS_LIST => Ok(sessions_list(daemon, request)?.into()),
+        METHOD_SESSIONS_CREATE => Ok(sessions_create(daemon, request).await?.into()),
+        METHOD_SESSIONS_RESUME => Ok(sessions_resume(daemon, request).await?.into()),
+        METHOD_SESSIONS_PROMPT => Ok(sessions_prompt(daemon, request).await?.into()),
+        METHOD_SESSIONS_STEER => Ok(sessions_steer(daemon, request, false).await?.into()),
+        METHOD_SESSIONS_FOLLOW_UP => Ok(sessions_steer(daemon, request, true).await?.into()),
+        METHOD_SESSIONS_ABORT => Ok(sessions_abort(daemon, request).await?.into()),
+        METHOD_SESSIONS_CLOSE => Ok(sessions_close(daemon, request)?.into()),
+        METHOD_SESSIONS_MESSAGES => Ok(sessions_messages(daemon, request).await?.into()),
+        METHOD_SESSIONS_SET_MODEL => Ok(sessions_set_model(daemon, request).await?.into()),
+        METHOD_SESSIONS_SET_THINKING => Ok(sessions_set_thinking(daemon, request).await?.into()),
+        METHOD_SESSIONS_RENAME => Ok(sessions_rename(daemon, request).await?.into()),
+        METHOD_SESSIONS_UI_RESPONSE => Ok(sessions_ui_response(daemon, request)?.into()),
+        METHOD_STATE_SNAPSHOT => Ok(state_snapshot(daemon)?.into()),
+        METHOD_EVENTS_SUBSCRIBE => events_subscribe(daemon, request),
+        METHOD_SUBS_STATUS => Ok(json!({
+            "active": null,
+            "backup": null,
+            "providers": [],
+        })
+        .into()),
+        METHOD_NOTIFY_TEST => Ok(json!({}).into()),
+        METHOD_DAEMON_SHUTDOWN => Ok(json!({}).into()),
+        other => {
+            if is_known_method(other) {
+                Err(IpcError::new(
+                    hive_ipc::ErrorCode::NotImplemented,
+                    format!("method `{other}` is not implemented yet"),
+                ))
+            } else {
+                Err(IpcError::unknown_method(other))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct HelloParamsIn {
+    #[allow(dead_code)]
+    client: String,
+    #[allow(dead_code)]
+    version: String,
+    protocol: u32,
+}
+
+#[derive(Deserialize)]
+struct PathParams {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct SessionsListParams {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct CreateParams {
+    project: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    initial_prompt: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResumeParams {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    pi_session_file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PromptParams {
+    session_id: String,
+    text: String,
+    #[serde(default)]
+    images: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+struct CloseParams {
+    session_id: String,
+    #[serde(default)]
+    kill_process: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct MessagesParams {
+    session_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct SetModelParams {
+    session_id: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetThinkingParams {
+    session_id: String,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenameParams {
+    session_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UiResponseParams {
+    session_id: String,
+    request_id: String,
+    #[serde(default)]
+    answer: Value,
+}
+
+#[derive(Deserialize)]
+struct SubscribeParams {
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+fn parse_params<T: for<'de> Deserialize<'de>>(request: &Request) -> Result<T, IpcError> {
+    serde_json::from_value(request.params.clone()).map_err(|err| {
+        IpcError::invalid_request(format!("invalid params for `{}`: {err}", request.method))
+    })
+}
+
+fn internal(err: impl std::fmt::Display) -> IpcError {
+    IpcError::new(hive_ipc::ErrorCode::Internal, err.to_string())
+}
+
+fn live_session(daemon: &Arc<Daemon>, id: &str) -> Result<Arc<Session>, IpcError> {
+    lock(&daemon.sessions)
+        .get(&SessionId::new(id))
+        .cloned()
+        .ok_or_else(|| IpcError::not_found(format!("session `{id}` is not running")))
+}
+
+fn summary_json(daemon: &Arc<Daemon>, id: &SessionId) -> Result<Value, IpcError> {
+    match lock(&daemon.store).session(id).map_err(internal)? {
+        Some(summary) => serde_json::to_value(&summary).map_err(internal),
+        None => Err(IpcError::not_found(format!("session `{id}` not found"))),
+    }
+}
+
+// -- projects -------------------------------------------------------------------------------
+
+fn project_json(project: &Project) -> Value {
+    json!({
+        "path": project.path.to_string_lossy(),
+        "name": project.name,
+        "added_at": project.added_at,
+        "last_used": project.last_used_at,
+        "valid": project.path.is_dir(),
+    })
+}
+
+fn projects_list(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {
+    let projects = lock(&daemon.store).projects().map_err(internal)?;
+    Ok(Value::Array(projects.iter().map(project_json).collect()))
+}
+
+fn projects_add(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: PathParams = parse_params(request)?;
+    let path = hive_core::Paths::expand_tilde(&params.path);
+    if !path.is_dir() {
+        return Err(IpcError::invalid_request(format!(
+            "project directory does not exist: {}",
+            path.display()
+        )));
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let project = Project {
+        path: path.clone(),
+        name,
+        added_at: now_unix(),
+        last_used_at: None,
+    };
+    lock(&daemon.store)
+        .upsert_project(&project)
+        .map_err(internal)?;
+    Ok(project_json(&project))
+}
+
+fn projects_remove(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: PathParams = parse_params(request)?;
+    let path = hive_core::Paths::expand_tilde(&params.path);
+    lock(&daemon.store)
+        .remove_project(&path.to_string_lossy())
+        .map_err(internal)?;
+    Ok(json!({}))
+}
+
+// -- sessions -------------------------------------------------------------------------------
+
+fn sessions_list(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: SessionsListParams = parse_params(request)?;
+    let state =
+        match params.state.as_deref() {
+            Some(text) => Some(text.parse::<SessionState>().map_err(|err| {
+                IpcError::invalid_request(format!("invalid session state: {err}"))
+            })?),
+            None => None,
+        };
+    let filter = SessionFilter {
+        project: params.project.map(|p| {
+            hive_core::Paths::expand_tilde(&p)
+                .to_string_lossy()
+                .into_owned()
+        }),
+        state,
+        limit: params.limit,
+    };
+    let sessions = lock(&daemon.store).sessions(&filter).map_err(internal)?;
+    serde_json::to_value(&sessions).map_err(internal)
+}
+
+async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: CreateParams = parse_params(request)?;
+    let project_path = hive_core::Paths::expand_tilde(&params.project);
+    if !project_path.is_dir() {
+        return Err(IpcError::invalid_request(format!(
+            "project directory does not exist: {}",
+            project_path.display()
+        )));
+    }
+    let now = now_unix();
+    let project_path_str = project_path.to_string_lossy().into_owned();
+    {
+        let store = lock(&daemon.store);
+        if store
+            .project(&project_path_str)
+            .map_err(internal)?
+            .is_none()
+        {
+            let name = project_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| project_path_str.clone());
+            store
+                .upsert_project(&Project {
+                    path: project_path.clone(),
+                    name,
+                    added_at: now,
+                    last_used_at: None,
+                })
+                .map_err(internal)?;
+        }
+    }
+
+    let model = params
+        .model
+        .unwrap_or_else(|| daemon.config.general.default_model.clone());
+    let thinking = params
+        .thinking
+        .unwrap_or_else(|| daemon.config.general.default_thinking.clone());
+    let id = new_session_id();
+    let summary = SessionSummary {
+        id: id.clone(),
+        project_path: project_path.clone(),
+        title: params.name.clone(),
+        preset: params.preset.clone(),
+        model: Some(model.clone()),
+        thinking: Some(thinking.clone()),
+        state: SessionState::Starting,
+        pi_session_id: None,
+        pi_session_file: None,
+        created_at: now,
+        updated_at: now,
+        ended_at: None,
+        last_error: None,
+    };
+    {
+        let store = lock(&daemon.store);
+        store.insert_session(&summary).map_err(internal)?;
+        let _ = store.touch_project(&project_path_str, now);
+    }
+    daemon.publish(event_names::SESSIONS_CREATED, json!({"session": summary}));
+
+    let binary = daemon
+        .options
+        .pi_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&daemon.config.pi.binary));
+    let extra_args = if daemon.options.pi_extra_args.is_empty() {
+        daemon.config.pi.extra_args.clone()
+    } else {
+        daemon.options.pi_extra_args.clone()
+    };
+    let spawn_options = SpawnOptions {
+        binary,
+        cwd: project_path,
+        session_id: Some(id.as_str().to_owned()),
+        session_file: None,
+        name: params.name.clone(),
+        model: Some(model),
+        provider: None,
+        thinking: Some(thinking),
+        preset: params.preset.clone(),
+        session_dir: None,
+        extra_args,
+    };
+    let session = supervisor::start(id.clone(), &spawn_options, daemon.updates.clone())
+        .map_err(|err| internal(format!("cannot spawn pi: {err}")))?;
+    lock(&daemon.sessions).insert(id.clone(), Arc::clone(&session));
+    publish_state(daemon, &id, SessionState::Starting);
+
+    let handshake = session
+        .request(Command::GetState, PI_REQUEST_TIMEOUT)
+        .await
+        .map_err(|err| internal(format!("pi did not answer get_state: {err}")))?;
+    {
+        let store = lock(&daemon.store);
+        if let Ok(Some(mut summary)) = store.session(&id) {
+            summary.pi_session_id = handshake
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            summary.pi_session_file = handshake
+                .get("sessionFile")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            summary.state = SessionState::Idle;
+            summary.updated_at = now_unix();
+            store.update_session(&summary).map_err(internal)?;
+        }
+    }
+    if session.set_state(SessionState::Idle) {
+        publish_state(daemon, &id, SessionState::Idle);
+    }
+
+    if let Some(prompt) = params.initial_prompt.filter(|text| !text.is_empty()) {
+        if session.set_state(SessionState::Running) {
+            persist_state(daemon, &id, SessionState::Running, None);
+            publish_state(daemon, &id, SessionState::Running);
+        }
+        if let Err(err) = session
+            .request(Command::prompt(prompt), PI_REQUEST_TIMEOUT)
+            .await
+        {
+            session.set_state(SessionState::Error);
+            persist_state(daemon, &id, SessionState::Error, Some(&err.to_string()));
+            publish_state(daemon, &id, SessionState::Error);
+            return Err(internal(format!("pi rejected prompt: {err}")));
+        }
+    }
+
+    summary_json(daemon, &id)
+}
+
+async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: ResumeParams = parse_params(request)?;
+    let summary = if let Some(id) = &params.session_id {
+        lock(&daemon.store)
+            .session(&SessionId::new(id.clone()))
+            .map_err(internal)?
+    } else if let Some(file) = &params.pi_session_file {
+        lock(&daemon.store)
+            .sessions(&SessionFilter::default())
+            .map_err(internal)?
+            .into_iter()
+            .find(|summary| {
+                summary
+                    .pi_session_file
+                    .as_ref()
+                    .is_some_and(|path| path.to_string_lossy() == file.as_str())
+            })
+    } else {
+        return Err(IpcError::invalid_request(
+            "sessions.resume needs `session_id` or `pi_session_file`",
+        ));
+    }
+    .ok_or_else(|| IpcError::not_found("session not found"))?;
+
+    if lock(&daemon.sessions).contains_key(&summary.id) {
+        return summary_json(daemon, &summary.id);
+    }
+
+    let binary = daemon
+        .options
+        .pi_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&daemon.config.pi.binary));
+    let extra_args = if daemon.options.pi_extra_args.is_empty() {
+        daemon.config.pi.extra_args.clone()
+    } else {
+        daemon.options.pi_extra_args.clone()
+    };
+    let (provider, _model_id) = split_model(summary.model.as_deref());
+    let spawn_options = SpawnOptions {
+        binary,
+        cwd: summary.project_path.clone(),
+        session_id: Some(summary.id.as_str().to_owned()),
+        session_file: summary.pi_session_file.clone(),
+        name: summary.title.clone(),
+        model: summary.model.clone(),
+        provider,
+        thinking: summary.thinking.clone(),
+        preset: summary.preset.clone(),
+        session_dir: None,
+        extra_args,
+    };
+    let session = supervisor::start(summary.id.clone(), &spawn_options, daemon.updates.clone())
+        .map_err(|err| internal(format!("cannot spawn pi: {err}")))?;
+    lock(&daemon.sessions).insert(summary.id.clone(), Arc::clone(&session));
+    if session.set_state(SessionState::Starting) {
+        publish_state(daemon, &summary.id, SessionState::Starting);
+    }
+
+    let handshake = session
+        .request(Command::GetState, PI_REQUEST_TIMEOUT)
+        .await
+        .map_err(|err| internal(format!("pi did not answer get_state: {err}")))?;
+    {
+        let store = lock(&daemon.store);
+        let _ = store.update_session_state(&summary.id, SessionState::Idle, now_unix());
+        if let Ok(Some(mut updated)) = store.session(&summary.id) {
+            if updated.pi_session_file.is_none() {
+                updated.pi_session_file = handshake
+                    .get("sessionFile")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+            }
+            if updated.pi_session_id.is_none() {
+                updated.pi_session_id = handshake
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            updated.updated_at = now_unix();
+            let _ = store.update_session(&updated);
+        }
+    }
+    session.set_state(SessionState::Idle);
+    publish_state(daemon, &summary.id, SessionState::Idle);
+    summary_json(daemon, &summary.id)
+}
+
+async fn sessions_prompt(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: PromptParams = parse_params(request)?;
+    if params.text.trim().is_empty() {
+        return Err(IpcError::invalid_request("prompt text is empty"));
+    }
+    let session = live_session(daemon, &params.session_id)?;
+    let id = SessionId::new(params.session_id.clone());
+    if session.state() != SessionState::Running && session.set_state(SessionState::Running) {
+        persist_state(daemon, &id, SessionState::Running, None);
+        publish_state(daemon, &id, SessionState::Running);
+    }
+    session
+        .request(
+            Command::Prompt {
+                message: params.text,
+                images: params.images,
+            },
+            PI_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|err| {
+            session.set_state(SessionState::Error);
+            persist_state(daemon, &id, SessionState::Error, Some(&err.to_string()));
+            publish_state(daemon, &id, SessionState::Error);
+            internal(format!("pi rejected prompt: {err}"))
+        })?;
+    Ok(json!({}))
+}
+
+async fn sessions_steer(
+    daemon: &Arc<Daemon>,
+    request: &Request,
+    follow_up: bool,
+) -> Result<Value, IpcError> {
+    let params: PromptParams = parse_params(request)?;
+    let session = live_session(daemon, &params.session_id)?;
+    let command = if follow_up {
+        Command::FollowUp {
+            message: params.text,
+            images: params.images,
+        }
+    } else {
+        Command::Steer {
+            message: params.text,
+            images: params.images,
+        }
+    };
+    session
+        .request(command, PI_REQUEST_TIMEOUT)
+        .await
+        .map_err(|err| internal(format!("pi rejected command: {err}")))?;
+    Ok(json!({}))
+}
+
+async fn sessions_abort(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    #[derive(Deserialize)]
+    struct AbortParams {
+        session_id: String,
+    }
+    let params: AbortParams = parse_params(request)?;
+    let session = live_session(daemon, &params.session_id)?;
+    let id = SessionId::new(params.session_id);
+    session
+        .request(Command::Abort, PI_REQUEST_TIMEOUT)
+        .await
+        .map_err(|err| internal(format!("pi rejected abort: {err}")))?;
+    if !session.state().is_terminal() && session.set_state(SessionState::Stopped) {
+        persist_state(daemon, &id, SessionState::Stopped, None);
+        publish_state(daemon, &id, SessionState::Stopped);
+    }
+    Ok(json!({}))
+}
+
+fn sessions_close(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: CloseParams = parse_params(request)?;
+    let id = SessionId::new(params.session_id.clone());
+    let session = lock(&daemon.sessions).remove(&id);
+    if let Some(session) = session {
+        let signal = if params.kill_process == Some(true) {
+            libc::SIGKILL
+        } else {
+            libc::SIGTERM
+        };
+        session.signal_group(signal);
+        if !session.state().is_terminal() {
+            session.set_state(SessionState::Stopped);
+            persist_state(daemon, &id, SessionState::Stopped, None);
+            publish_state(daemon, &id, SessionState::Stopped);
+        }
+    } else if lock(&daemon.store)
+        .session(&id)
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(IpcError::not_found(format!(
+            "session `{}` not found",
+            params.session_id
+        )));
+    }
+    daemon.publish(
+        event_names::SESSIONS_REMOVED,
+        json!({"session_id": id.as_str()}),
+    );
+    Ok(json!({}))
+}
+
+async fn sessions_messages(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: MessagesParams = parse_params(request)?;
+    let id = SessionId::new(params.session_id.clone());
+    if let Ok(session) = live_session(daemon, &params.session_id) {
+        let data = session
+            .request(Command::GetMessages, PI_REQUEST_TIMEOUT)
+            .await
+            .map_err(|err| internal(format!("pi rejected get_messages: {err}")))?;
+        return Ok(data);
+    }
+    if lock(&daemon.store)
+        .session(&id)
+        .map_err(internal)?
+        .is_some()
+    {
+        return Ok(json!({"messages": []}));
+    }
+    Err(IpcError::not_found(format!(
+        "session `{}` not found",
+        params.session_id
+    )))
+}
+
+async fn sessions_set_model(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: SetModelParams = parse_params(request)?;
+    let session = live_session(daemon, &params.session_id)?;
+    let (provider, model_id) = match (params.provider, params.model_id, params.model) {
+        (Some(provider), Some(model_id), _) => (provider, model_id),
+        (_, _, Some(model)) => {
+            let (provider, model_id) = model
+                .split_once('/')
+                .ok_or_else(|| IpcError::invalid_request("`model` must be `provider/model`"))?;
+            (provider.to_owned(), model_id.to_owned())
+        }
+        _ => {
+            return Err(IpcError::invalid_request(
+                "sessions.set_model needs `model` or `provider` + `model_id`",
+            ))
+        }
+    };
+    session
+        .request(
+            Command::set_model(provider.clone(), model_id.clone()),
+            PI_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|err| internal(format!("pi rejected set_model: {err}")))?;
+    let id = SessionId::new(params.session_id);
+    update_summary(daemon, &id, |summary| {
+        summary.model = Some(format!("{provider}/{model_id}"));
+    })?;
+    summary_json(daemon, &id)
+}
+
+async fn sessions_set_thinking(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: SetThinkingParams = parse_params(request)?;
+    let level = params
+        .thinking
+        .or(params.level)
+        .ok_or_else(|| IpcError::invalid_request("sessions.set_thinking needs `thinking`"))?;
+    let session = live_session(daemon, &params.session_id)?;
+    session
+        .request(
+            Command::set_thinking_level(level.clone()),
+            PI_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|err| internal(format!("pi rejected set_thinking_level: {err}")))?;
+    let id = SessionId::new(params.session_id);
+    update_summary(daemon, &id, |summary| {
+        summary.thinking = Some(level);
+    })?;
+    summary_json(daemon, &id)
+}
+
+async fn sessions_rename(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: RenameParams = parse_params(request)?;
+    let name = params
+        .name
+        .or(params.title)
+        .ok_or_else(|| IpcError::invalid_request("sessions.rename needs `name`"))?;
+    let session = live_session(daemon, &params.session_id)?;
+    session
+        .request(Command::set_session_name(name.clone()), PI_REQUEST_TIMEOUT)
+        .await
+        .map_err(|err| internal(format!("pi rejected set_session_name: {err}")))?;
+    let id = SessionId::new(params.session_id);
+    update_summary(daemon, &id, |summary| {
+        summary.title = Some(name);
+    })?;
+    summary_json(daemon, &id)
+}
+
+fn sessions_ui_response(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: UiResponseParams = parse_params(request)?;
+    let session = live_session(daemon, &params.session_id)?;
+    let id = params.request_id;
+    let response = if let Some(confirmed) = params.answer.get("confirmed").and_then(Value::as_bool)
+    {
+        ExtensionUiResponse::confirmed(id, confirmed)
+    } else if params.answer.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        ExtensionUiResponse::cancelled(id)
+    } else if let Some(value) = params.answer.get("value") {
+        ExtensionUiResponse::value(
+            id,
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string()),
+        )
+    } else if let Some(text) = params.answer.as_str() {
+        ExtensionUiResponse::value(id, text)
+    } else {
+        ExtensionUiResponse::cancelled(id)
+    };
+    session
+        .respond_ui(&response)
+        .map_err(|err| internal(format!("cannot answer extension UI request: {err}")))?;
+    let session_id = SessionId::new(params.session_id);
+    if session.state() == SessionState::WaitingUser && session.set_state(SessionState::Running) {
+        persist_state(daemon, &session_id, SessionState::Running, None);
+        publish_state(daemon, &session_id, SessionState::Running);
+    }
+    Ok(json!({}))
+}
+
+fn state_snapshot(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {
+    let projects = projects_list(daemon)?;
+    let sessions = lock(&daemon.store)
+        .sessions(&SessionFilter::default())
+        .map_err(internal)?;
+    let seq = lock(&daemon.bus).latest_seq();
+    Ok(json!({
+        "projects": projects,
+        "sessions": sessions,
+        "seq": seq,
+        "daemon_version": hive_ipc::DAEMON_VERSION,
+        "protocol": PROTOCOL_VERSION,
+    }))
+}
+
+fn events_subscribe(daemon: &Arc<Daemon>, request: &Request) -> Result<Dispatch, IpcError> {
+    let params: SubscribeParams = parse_params(request)?;
+    let (replay, receiver) = lock(&daemon.bus).subscribe(params.since)?;
+    Ok(Dispatch::Subscribe(Subscription { replay, receiver }))
+}
+
+fn update_summary(
+    daemon: &Arc<Daemon>,
+    id: &SessionId,
+    update: impl FnOnce(&mut SessionSummary),
+) -> Result<(), IpcError> {
+    let store = lock(&daemon.store);
+    if let Some(mut summary) = store.session(id).map_err(internal)? {
+        update(&mut summary);
+        summary.updated_at = now_unix();
+        store.update_session(&summary).map_err(internal)?;
+        daemon.publish(event_names::SESSIONS_UPDATED, json!({"session": summary}));
+    }
+    Ok(())
+}
+
+fn split_model(model: Option<&str>) -> (Option<String>, Option<String>) {
+    match model.and_then(|model| model.split_once('/')) {
+        Some((provider, model_id)) => (Some(provider.to_owned()), Some(model_id.to_owned())),
+        None => (None, None),
+    }
+}
+
+fn new_session_id() -> SessionId {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    SessionId::new(format!("{nanos:x}-{:x}-{counter:x}", std::process::id()))
+}

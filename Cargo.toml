@@ -18,6 +18,8 @@ license = "MIT"
 [workspace.dependencies]
 hive-core = { path = "crates/hive-core" }
 hive-ipc = { path = "crates/hive-ipc" }
+hive-pi = { path = "crates/hive-pi" }
+hive-store = { path = "crates/hive-store" }
 hive-testkit = { path = "crates/hive-testkit" }
 
 serde = { version = "1", features = ["derive"] }
@@ -25,4 +27,6 @@ serde_json = "1"
 toml = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+libc = "0.2"
 tempfile = "3"

@@ -20,9 +20,11 @@ pub const METHOD_SESSIONS_UI_RESPONSE: &str = "sessions.ui_response";
 pub const METHOD_STATE_SNAPSHOT: &str = "state.snapshot";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
 pub const METHOD_SUBS_STATUS: &str = "subs.status";
-pub const METHOD_TRACKERS_TASKS: &str = "trackers.tasks";
-pub const METHOD_TRACKERS_TASK: &str = "trackers.task";
-pub const METHOD_TRACKERS_WRITE: &str = "trackers.write";
+pub const METHOD_MODULES_LIST: &str = "modules.list";
+pub const METHOD_MODULES_ITEMS: &str = "modules.items";
+pub const METHOD_MODULES_ITEM: &str = "modules.item";
+pub const METHOD_MODULES_ACT: &str = "modules.act";
+pub const METHOD_MODULES_CONFIGURE: &str = "modules.configure";
 pub const METHOD_NOTIFY_TEST: &str = "notify.test";
 pub const METHOD_DAEMON_SHUTDOWN: &str = "daemon.shutdown";
 
@@ -48,9 +50,11 @@ pub const METHODS: &[&str] = &[
     METHOD_STATE_SNAPSHOT,
     METHOD_EVENTS_SUBSCRIBE,
     METHOD_SUBS_STATUS,
-    METHOD_TRACKERS_TASKS,
-    METHOD_TRACKERS_TASK,
-    METHOD_TRACKERS_WRITE,
+    METHOD_MODULES_LIST,
+    METHOD_MODULES_ITEMS,
+    METHOD_MODULES_ITEM,
+    METHOD_MODULES_ACT,
+    METHOD_MODULES_CONFIGURE,
     METHOD_NOTIFY_TEST,
     METHOD_DAEMON_SHUTDOWN,
 ];

@@ -15,10 +15,15 @@ path = "src/main.rs"
 
 [dependencies]
 hive-core = { workspace = true }
+hive-ipc = { workspace = true }
+hive-pi = { workspace = true }
+hive-store = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
-hive-ipc = { workspace = true }
 hive-testkit = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }

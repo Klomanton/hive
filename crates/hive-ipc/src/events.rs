@@ -15,7 +15,8 @@ pub mod event_names {
     pub const SESSION_QUEUE: &str = "session.queue";
     pub const SESSION_STATS: &str = "session.stats";
     pub const SESSION_UI_REQUEST: &str = "session.ui_request";
-    pub const TRACKERS_TASKS_UPDATED: &str = "trackers.tasks_updated";
+    pub const MODULES_ITEMS_UPDATED: &str = "modules.items_updated";
+    pub const MODULES_STATE: &str = "modules.state";
     pub const SUBS_CHANGED: &str = "subs.changed";
     pub const DAEMON_ERROR: &str = "daemon.error";
 
@@ -31,7 +32,8 @@ pub mod event_names {
         SESSION_QUEUE,
         SESSION_STATS,
         SESSION_UI_REQUEST,
-        TRACKERS_TASKS_UPDATED,
+        MODULES_ITEMS_UPDATED,
+        MODULES_STATE,
         SUBS_CHANGED,
         DAEMON_ERROR,
     ];

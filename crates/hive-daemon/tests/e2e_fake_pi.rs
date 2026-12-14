@@ -3,13 +3,12 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use hive_ipc::{decode_line, encode_line, Event, HelloResult, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::binary_path;
+use hive_testkit::{binary_path, scenario_path};
 use serde_json::json;
 
 /// Spec §4 / T6: the daemon serves the unix socket, creates a session with fake-pi and streams
-/// its events to a subscriber. Red skeleton until T6.
+/// its events to a subscriber.
 #[test]
-#[ignore = "blocked by T6"]
 fn creates_session_over_unix_socket_and_streams_events() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket_path = dir.path().join("hived.sock");
@@ -17,6 +16,10 @@ fn creates_session_over_unix_socket_and_streams_events() {
         socket_path: Some(socket_path.clone()),
         db_path: Some(dir.path().join("hive.db")),
         pi_bin: Some(binary_path().expect("fake-pi binary")),
+        pi_extra_args: vec![
+            "--scenario".to_owned(),
+            scenario_path("basic_run").to_string_lossy().into_owned(),
+        ],
     };
 
     let handle = std::thread::spawn(move || hive_daemon::run(options));
@@ -70,6 +73,11 @@ fn creates_session_over_unix_socket_and_streams_events() {
 
     let subscribe = Request::new("sub-1", "events.subscribe", json!({}));
     write_request(&mut writer, &subscribe);
+    let subscribed = read_response(&mut reader);
+    assert!(
+        subscribed.is_ok(),
+        "events.subscribe failed: {subscribed:?}"
+    );
 
     let mut saw_done = false;
     for _ in 0..50 {
@@ -81,7 +89,17 @@ fn creates_session_over_unix_socket_and_streams_events() {
     }
     assert!(saw_done, "no terminal session.state event observed");
 
-    let _ = handle.join();
+    // Stop the daemon through the protocol and wait for its thread to finish.
+    let shutdown = Request::new("shutdown-1", "daemon.shutdown", json!({}));
+    write_request(&mut writer, &shutdown);
+    let response = read_response(&mut reader);
+    assert!(response.is_ok(), "daemon.shutdown failed: {response:?}");
+    let result = handle.join().expect("daemon thread");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    assert!(
+        !socket_path.exists(),
+        "socket file must be removed on shutdown"
+    );
 }
 
 fn write_request(stream: &mut UnixStream, request: &Request) {
