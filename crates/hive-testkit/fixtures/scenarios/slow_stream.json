@@ -1,0 +1,20 @@
+{
+  "name": "slow_stream",
+  "state": {
+    "thinkingLevel": "high"
+  },
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending", "timestamp": 1765000000000}}},
+    {"kind": "event", "delay_ms": 100, "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "slow "}}},
+    {"kind": "event", "delay_ms": 100, "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "stream "}}},
+    {"kind": "event", "delay_ms": 100, "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "delta "}}},
+    {"kind": "event", "delay_ms": 100, "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "number "}}},
+    {"kind": "event", "delay_ms": 100, "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "five"}}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "slow stream delta number five"}], "stopReason": "stop", "timestamp": 1765000001000}}},
+    {"kind": "event", "event": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "slow stream delta number five"}], "stopReason": "stop", "timestamp": 1765000001000}, "toolResults": []}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

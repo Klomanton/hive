@@ -1,0 +1,23 @@
+{
+  "source": "nexus",
+  "task": {
+    "id": 26530,
+    "key": "HIVE-1",
+    "title": "Волна 1 автотестов",
+    "description": "Каркас workspace, тесткит и зелёные фундаментные тесты.",
+    "status": "in_progress",
+    "priority": "high",
+    "project": { "id": 12, "name": "hive" },
+    "assignee": { "id": 3, "name": "owner" },
+    "reporter": { "id": 4, "name": "owner" },
+    "created_at": "2026-12-13T10:00:00Z",
+    "updated_at": "2026-12-14T09:00:00Z",
+    "due_date": "2026-12-15",
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26530",
+    "tags": ["tests", "rust"],
+    "attachments": [],
+    "comments": [
+      { "id": 1, "author": "owner", "text": "Начать с fake-pi.", "created_at": "2026-12-14T08:00:00Z" }
+    ]
+  }
+}

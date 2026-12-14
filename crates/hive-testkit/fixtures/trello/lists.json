@@ -1,0 +1,8 @@
+{
+  "board_id": "board-1",
+  "lists": [
+    { "id": "list-1", "name": "Backlog", "pos": 1, "closed": false },
+    { "id": "list-2", "name": "Doing", "pos": 2, "closed": false },
+    { "id": "list-3", "name": "Done", "pos": 3, "closed": false }
+  ]
+}

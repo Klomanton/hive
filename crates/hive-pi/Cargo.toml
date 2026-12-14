@@ -1,0 +1,16 @@
+[package]
+name = "hive-pi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "pi RPC client types: commands, events, extension UI, state mapping"
+
+[dependencies]
+hive-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+hive-testkit = { workspace = true }
+tempfile = { workspace = true }

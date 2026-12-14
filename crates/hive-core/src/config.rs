@@ -1,0 +1,250 @@
+//! hive configuration, see spec §8.3.
+//!
+//! Secrets are never stored in the config: any key that names a token, password, secret or key and
+//! carries a value is rejected before the config is deserialized.
+
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub general: General,
+    #[serde(default)]
+    pub pi: Pi,
+    #[serde(default)]
+    pub notifications: Notifications,
+    #[serde(default)]
+    pub bar: Bar,
+    #[serde(default)]
+    pub trackers: Trackers,
+    #[serde(default)]
+    pub pipelines: Pipelines,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct General {
+    pub project_roots: Vec<String>,
+    pub max_concurrent_sessions: u32,
+    pub default_model: String,
+    pub default_thinking: String,
+    pub ui_policy: UiPolicy,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            project_roots: vec!["~/work".to_owned()],
+            max_concurrent_sessions: 3,
+            default_model: "qwen-token-plan-individual/deepseek-v4.1-flash-1017".to_owned(),
+            default_thinking: "high".to_owned(),
+            ui_policy: UiPolicy::Ask,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiPolicy {
+    #[default]
+    Ask,
+    AutoTrustSafe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Pi {
+    pub binary: String,
+    pub agent_dir: String,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for Pi {
+    fn default() -> Self {
+        Self {
+            binary: "pi".to_owned(),
+            agent_dir: "~/.pi/agent".to_owned(),
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub enabled: bool,
+    pub only_when_unfocused: bool,
+    pub on: Vec<String>,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            only_when_unfocused: true,
+            on: vec![
+                "waiting_user".to_owned(),
+                "done".to_owned(),
+                "error".to_owned(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    pub status_file: String,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            status_file: "~/.local/state/hive/status.json".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Trackers {
+    pub nexus: NexusTracker,
+    pub trello: TrelloTracker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NexusTracker {
+    pub cli: String,
+    pub enabled: bool,
+    pub week_filters: Vec<String>,
+}
+
+impl Default for NexusTracker {
+    fn default() -> Self {
+        Self {
+            cli: "nexus".to_owned(),
+            enabled: true,
+            week_filters: vec![
+                "week".to_owned(),
+                "overdue".to_owned(),
+                "favorites".to_owned(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TrelloTracker {
+    pub cli: String,
+    pub enabled: bool,
+    pub links_file: String,
+}
+
+impl Default for TrelloTracker {
+    fn default() -> Self {
+        Self {
+            cli: "trello".to_owned(),
+            enabled: false,
+            links_file: "~/.config/trello-sync/links.json".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Pipelines {
+    pub default_mode: PipelineMode,
+    pub max_fix_rounds: u32,
+    pub max_parallel_coders: u32,
+}
+
+impl Default for Pipelines {
+    fn default() -> Self {
+        Self {
+            default_mode: PipelineMode::Inside,
+            max_fix_rounds: 2,
+            max_parallel_coders: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipelineMode {
+    #[default]
+    Inside,
+    Hive,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid config TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("secret key `{key}` must not carry a value; hive does not store secrets")]
+    SecretKey { key: String },
+}
+
+impl Config {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::parse(&text)
+    }
+
+    /// Parses and validates config text: unknown keys are ignored, secret keys are rejected.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let value: toml::Value = toml::from_str(text)?;
+        reject_secrets(&value)?;
+        let config: Config = value.try_into()?;
+        Ok(config)
+    }
+}
+
+const SECRET_KEY_PARTS: [&str; 4] = ["token", "password", "secret", "key"];
+
+fn reject_secrets(value: &toml::Value) -> Result<(), ConfigError> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                if is_secret_key(key) && carries_value(value) {
+                    return Err(ConfigError::SecretKey { key: key.clone() });
+                }
+                reject_secrets(value)?;
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                reject_secrets(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| SECRET_KEY_PARTS.contains(&part))
+}
+
+fn carries_value(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(text) => !text.is_empty(),
+        toml::Value::Array(items) => !items.is_empty(),
+        toml::Value::Table(table) => !table.is_empty(),
+        _ => true,
+    }
+}

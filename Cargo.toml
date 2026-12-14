@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hive-core",
+    "crates/hive-store",
+    "crates/hive-pi",
+    "crates/hive-ipc",
+    "crates/hive-daemon",
+    "crates/hive-cli",
+    "crates/hive-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+hive-core = { path = "crates/hive-core" }
+hive-ipc = { path = "crates/hive-ipc" }
+hive-testkit = { path = "crates/hive-testkit" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror = "2"
+tempfile = "3"

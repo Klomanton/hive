@@ -1,0 +1,4 @@
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Provider error: insufficient balance on subscription qwen-token-plan-individual","timestamp":1765000000001}}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

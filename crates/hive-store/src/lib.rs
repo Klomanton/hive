@@ -1,0 +1,196 @@
+//! SQLite storage for hive: projects, sessions, events and tracker writes, see spec §8.2.
+//!
+//! The database is opened in WAL mode, foreign keys are enforced, and migrations are driven by
+//! `PRAGMA user_version`. Every migration is additive and idempotent on re-run.
+
+pub mod error;
+pub mod events;
+pub mod migrations;
+pub mod projects;
+pub mod sessions;
+pub mod tracker;
+
+use std::path::Path;
+
+use rusqlite::Connection;
+use rusqlite::OpenFlags;
+
+pub use error::StoreError;
+pub use events::StoredEvent;
+pub use migrations::SCHEMA_VERSION;
+pub use sessions::SessionFilter;
+pub use tracker::{NewTrackerWrite, TrackerWrite, TrackerWriteStatus};
+
+/// A handle to the hive database.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens (and creates) the database at `path`, configures pragmas and runs migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::from_connection(conn)
+    }
+
+    /// In-memory database, used by tests that do not need WAL.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+        configure(&conn)?;
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Applies pending migrations. Running it twice is a no-op.
+    pub fn migrate(&mut self) -> Result<(), StoreError> {
+        migrations::migrate(&mut self.conn)
+    }
+
+    pub fn user_version(&self) -> Result<u32, StoreError> {
+        migrations::user_version(&self.conn)
+    }
+
+    /// Current `PRAGMA journal_mode`, normally `wal` for file databases.
+    pub fn journal_mode(&self) -> Result<String, StoreError> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    // -- projects -------------------------------------------------------------------------
+
+    pub fn upsert_project(&self, project: &hive_core::Project) -> Result<(), StoreError> {
+        projects::upsert(&self.conn, project)
+    }
+
+    pub fn project(&self, path: &str) -> Result<Option<hive_core::Project>, StoreError> {
+        projects::get(&self.conn, path)
+    }
+
+    pub fn projects(&self) -> Result<Vec<hive_core::Project>, StoreError> {
+        projects::list(&self.conn)
+    }
+
+    pub fn remove_project(&self, path: &str) -> Result<bool, StoreError> {
+        projects::remove(&self.conn, path)
+    }
+
+    pub fn touch_project(&self, path: &str, last_used_at: i64) -> Result<(), StoreError> {
+        projects::touch_last_used(&self.conn, path, last_used_at)
+    }
+
+    // -- sessions -------------------------------------------------------------------------
+
+    pub fn insert_session(&self, session: &hive_core::SessionSummary) -> Result<(), StoreError> {
+        sessions::insert(&self.conn, session)
+    }
+
+    pub fn session(
+        &self,
+        id: &hive_core::SessionId,
+    ) -> Result<Option<hive_core::SessionSummary>, StoreError> {
+        sessions::get(&self.conn, id)
+    }
+
+    pub fn sessions(
+        &self,
+        filter: &SessionFilter,
+    ) -> Result<Vec<hive_core::SessionSummary>, StoreError> {
+        sessions::list(&self.conn, filter)
+    }
+
+    pub fn update_session(&self, session: &hive_core::SessionSummary) -> Result<(), StoreError> {
+        sessions::update(&self.conn, session)
+    }
+
+    pub fn update_session_state(
+        &self,
+        id: &hive_core::SessionId,
+        state: hive_core::SessionState,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        sessions::update_state(&self.conn, id, state, updated_at)
+    }
+
+    pub fn delete_session(&self, id: &hive_core::SessionId) -> Result<bool, StoreError> {
+        sessions::delete(&self.conn, id)
+    }
+
+    // -- events ---------------------------------------------------------------------------
+
+    pub fn append_event(
+        &self,
+        session_id: Option<&hive_core::SessionId>,
+        kind: &str,
+        payload: &serde_json::Value,
+        ts: i64,
+    ) -> Result<i64, StoreError> {
+        events::append(&self.conn, session_id, kind, payload, ts)
+    }
+
+    pub fn events_for_session(
+        &self,
+        session_id: &hive_core::SessionId,
+        limit: Option<u32>,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        events::list_for_session(&self.conn, session_id, limit)
+    }
+
+    // -- tracker writes -------------------------------------------------------------------
+
+    pub fn insert_tracker_write(&self, write: &NewTrackerWrite) -> Result<i64, StoreError> {
+        tracker::insert(&self.conn, write)
+    }
+
+    pub fn tracker_write(&self, id: i64) -> Result<Option<TrackerWrite>, StoreError> {
+        tracker::get(&self.conn, id)
+    }
+
+    pub fn tracker_writes(&self) -> Result<Vec<TrackerWrite>, StoreError> {
+        tracker::list(&self.conn)
+    }
+
+    pub fn set_tracker_write_status(
+        &self,
+        id: i64,
+        status: TrackerWriteStatus,
+    ) -> Result<(), StoreError> {
+        tracker::set_status(&self.conn, id, status)
+    }
+}
+
+/// Opens the database at `path` and runs migrations.
+pub fn open(path: impl AsRef<Path>) -> Result<Store, StoreError> {
+    Store::open(path)
+}
+
+/// Opens a second connection that retries `SQLITE_BUSY` with backoff (T4).
+///
+/// Expected behaviour: concurrent daemon and CLI writers wait up to 2 s with backoff instead of
+/// failing, see spec §14.
+pub fn open_with_busy_retry(_path: impl AsRef<Path>) -> Result<Store, StoreError> {
+    todo!("T4: two connections and SQLITE_BUSY retry with backoff are not implemented")
+}
+
+fn configure(conn: &Connection) -> Result<(), StoreError> {
+    // In-memory databases cannot switch to WAL; that is fine for tests.
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if journal_mode != "memory" {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
+    Ok(())
+}

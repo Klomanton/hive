@@ -1,0 +1,32 @@
+{
+  "source": "nexus",
+  "filter": "week",
+  "truncated": false,
+  "generated_at": "2026-12-14T09:00:00Z",
+  "tasks": [
+    {
+      "id": 26530,
+      "key": "HIVE-1",
+      "title": "Волна 1 автотестов",
+      "status": "in_progress",
+      "priority": "high",
+      "project": { "id": 12, "name": "hive" },
+      "assignee": { "id": 3, "name": "owner" },
+      "due_date": "2026-12-15",
+      "url": "https://nexus.dnt-digital.ru/tracker/task/26530",
+      "tags": ["tests", "rust"]
+    },
+    {
+      "id": 26531,
+      "key": "HIVE-2",
+      "title": "Демон и сокет",
+      "status": "open",
+      "priority": "normal",
+      "project": { "id": 12, "name": "hive" },
+      "assignee": { "id": 3, "name": "owner" },
+      "due_date": null,
+      "url": "https://nexus.dnt-digital.ru/tracker/task/26531",
+      "tags": []
+    }
+  ]
+}

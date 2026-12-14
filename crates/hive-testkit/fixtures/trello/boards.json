@@ -1,0 +1,6 @@
+{
+  "boards": [
+    { "id": "board-1", "name": "hive", "url": "https://trello.com/b/board1/hive", "closed": false },
+    { "id": "board-2", "name": "personal", "url": "https://trello.com/b/board2/personal", "closed": false }
+  ]
+}

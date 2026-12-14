@@ -1,0 +1,1 @@
+{"id":"req-2","method":"sessions.create","params":{"project":"/home/user/work/hive","model":"qwen-token-plan-individual/deepseek-v4.1-flash-1017","thinking":"high","initial_prompt":"Fix PVZ"}}

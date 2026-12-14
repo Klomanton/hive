@@ -1,0 +1,9 @@
+{
+  "name": "echo_state",
+  "state": {},
+  "messages": [],
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

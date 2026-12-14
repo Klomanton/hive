@@ -1,0 +1,20 @@
+[package]
+name = "hive-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "fake-pi and shared fixtures for hive tests"
+
+[lib]
+name = "hive_testkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fake-pi"
+path = "src/bin/fake-pi.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }

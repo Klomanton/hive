@@ -1,0 +1,14 @@
+{
+  "name": "quota_error",
+  "state": {
+    "thinkingLevel": "high"
+  },
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending", "timestamp": 1765000000000}}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Provider error: insufficient balance on subscription qwen-token-plan-individual", "timestamp": 1765000000001}}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

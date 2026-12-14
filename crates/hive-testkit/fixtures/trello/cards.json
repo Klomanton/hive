@@ -1,0 +1,25 @@
+{
+  "list_id": "list-2",
+  "cards": [
+    {
+      "id": "card-1",
+      "name": "Fix PVZ",
+      "desc": "Проверить выдачу ПВЗ после обновления.",
+      "idList": "list-2",
+      "closed": false,
+      "due": "2026-12-15T12:00:00Z",
+      "labels": [{ "id": "label-1", "name": "bug", "color": "red" }],
+      "url": "https://trello.com/c/card1/fix-pvz"
+    },
+    {
+      "id": "card-2",
+      "name": "Update README",
+      "desc": "",
+      "idList": "list-2",
+      "closed": false,
+      "due": null,
+      "labels": [],
+      "url": "https://trello.com/c/card2/update-readme"
+    }
+  ]
+}

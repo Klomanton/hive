@@ -1,0 +1,24 @@
+[package]
+name = "hive-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hive daemon (hived): owns pi processes, the database and the unix socket"
+
+[lib]
+name = "hive_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hived"
+path = "src/main.rs"
+
+[dependencies]
+hive-core = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+hive-ipc = { workspace = true }
+hive-testkit = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

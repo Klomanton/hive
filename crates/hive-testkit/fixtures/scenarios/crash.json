@@ -1,0 +1,10 @@
+{
+  "name": "crash",
+  "state": {
+    "thinkingLevel": "high"
+  },
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "exit", "code": 3}
+  ]
+}

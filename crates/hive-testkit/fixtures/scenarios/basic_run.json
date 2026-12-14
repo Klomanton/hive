@@ -1,0 +1,21 @@
+{
+  "name": "basic_run",
+  "state": {
+    "thinkingLevel": "high",
+    "sessionName": "basic run",
+    "messageCount": 2
+  },
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "user", "content": "Say hello", "timestamp": 1765000000000}}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending", "timestamp": 1765000000001}}},
+    {"kind": "event", "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello"}}},
+    {"kind": "event", "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": ", "}}},
+    {"kind": "event", "event": {"type": "message_update", "usage": {}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "world"}}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello, world"}], "stopReason": "stop", "timestamp": 1765000000002}}},
+    {"kind": "event", "event": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello, world"}], "stopReason": "stop", "timestamp": 1765000000002}, "toolResults": []}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}
