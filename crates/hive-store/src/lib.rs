@@ -175,12 +175,39 @@ pub fn open(path: impl AsRef<Path>) -> Result<Store, StoreError> {
     Store::open(path)
 }
 
-/// Opens a second connection that retries `SQLITE_BUSY` with backoff (T4).
+/// Opens a connection that retries `SQLITE_BUSY` with backoff for up to 2 s, see spec §14.
 ///
-/// Expected behaviour: concurrent daemon and CLI writers wait up to 2 s with backoff instead of
-/// failing, see spec §14.
-pub fn open_with_busy_retry(_path: impl AsRef<Path>) -> Result<Store, StoreError> {
-    todo!("T4: two connections and SQLITE_BUSY retry with backoff are not implemented")
+/// Besides the per-connection `busy_timeout`, opening and migrating a second connection while the
+/// daemon holds a write lock is retried with exponential backoff instead of failing.
+pub fn open_with_busy_retry(path: impl AsRef<Path>) -> Result<Store, StoreError> {
+    let path = path.as_ref();
+    let deadline = std::time::Instant::now() + BUSY_RETRY_LIMIT;
+    let mut delay = std::time::Duration::from_millis(5);
+    loop {
+        match Store::open(path) {
+            Ok(store) => return Ok(store),
+            Err(err) if is_busy(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Upper bound for `SQLITE_BUSY` retries, see spec §14.
+pub const BUSY_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// True when the error is SQLite reporting a busy/locked database.
+pub fn is_busy(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(sqlite_err, _))
+            if matches!(
+                sqlite_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 fn configure(conn: &Connection) -> Result<(), StoreError> {

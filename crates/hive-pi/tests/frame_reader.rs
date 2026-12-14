@@ -32,7 +32,6 @@ impl Read for OneByteReader {
 /// Spec §5 / pi `rpc.md`: records are split only on `\n`, CRLF is tolerated, partial reads are
 /// buffered and Unicode line separators inside JSON strings are not boundaries (T3). Red skeleton.
 #[test]
-#[ignore = "blocked by T3"]
 fn reads_partial_lines_and_tolerates_crlf() {
     let line_separator = '\u{2028}';
     let data = format!(

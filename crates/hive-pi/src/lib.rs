@@ -1,9 +1,9 @@
 //! Integration with `pi --mode rpc`, see spec §5.
 //!
 //! This crate currently contains the wire types (commands, events, extension UI records), the
-//! state mapping signature and the transport/spawn skeletons. T3 implements the transport and
-//! T12 the extension UI bridge.
+//! JSONL transport, spawn and the synchronous client (T3). T12 adds the extension UI bridge.
 
+pub mod client;
 pub mod command;
 pub mod event;
 pub mod protocol;
@@ -12,6 +12,7 @@ pub mod state;
 pub mod transport;
 pub mod ui;
 
+pub use client::PiClient;
 pub use command::{Command, ALLOWED_COMMANDS};
 pub use event::Event;
 pub use protocol::{parse_record, PiResponse, Record};
