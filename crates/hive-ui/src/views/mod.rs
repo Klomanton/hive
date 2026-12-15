@@ -10,6 +10,7 @@ pub mod message;
 pub mod model_picker;
 pub mod palette;
 pub mod projects;
+pub mod prompt_dialog;
 pub mod session_tabs;
 pub mod status;
 pub mod status_badge;

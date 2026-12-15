@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use hive_core::SessionId;
+use hive_core::config::UiPolicy;
+use hive_core::{SessionId, SessionState};
 use hive_pi::ui::{ExtensionUiRequest, ExtensionUiResponse};
+use hive_pi::ui_bridge::{SubmitOutcome, UiBridge};
 use hive_pi::{parse_record, Command, Event, FrameReader, PiError, Record, SpawnOptions};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -46,6 +48,7 @@ pub struct Session {
     next_id: AtomicU64,
     state: Mutex<hive_core::SessionState>,
     last_error: Mutex<Option<String>>,
+    ui_bridge: Mutex<UiBridge>,
 }
 
 impl Session {
@@ -78,6 +81,48 @@ impl Session {
 
     pub fn set_last_error(&self, error: Option<String>) {
         *lock(&self.last_error) = error;
+    }
+
+    /// Submits an extension UI request; returns its outcome and, for a queued dialog, the
+    /// absolute deadline in milliseconds derived from the request `timeout`.
+    pub fn submit_ui_request(
+        &self,
+        request: ExtensionUiRequest,
+        now_ms: u64,
+        policy: UiPolicy,
+    ) -> (SubmitOutcome, Option<u64>) {
+        let deadline_ms = if request.is_blocking() {
+            request
+                .timeout_ms()
+                .map(|timeout| now_ms.saturating_add(timeout))
+        } else {
+            None
+        };
+        let outcome = lock(&self.ui_bridge).submit(request, now_ms, policy);
+        let deadline_ms = if outcome == SubmitOutcome::Dialog {
+            deadline_ms
+        } else {
+            None
+        };
+        (outcome, deadline_ms)
+    }
+
+    /// Removes a pending dialog from the UI queue; `false` when it is unknown or already gone.
+    pub fn answer_ui_request(&self, request_id: &str, response: ExtensionUiResponse) -> bool {
+        lock(&self.ui_bridge).answer(request_id, response)
+    }
+
+    /// Expires queued dialogs whose deadline passed and returns the `cancelled` responses.
+    pub fn expire_ui_requests(&self, now_ms: u64) -> Vec<ExtensionUiResponse> {
+        lock(&self.ui_bridge).expire(now_ms)
+    }
+
+    pub fn ui_pending_len(&self) -> usize {
+        lock(&self.ui_bridge).pending_len()
+    }
+
+    pub fn ui_state(&self, base: SessionState) -> SessionState {
+        lock(&self.ui_bridge).state(base)
     }
 
     /// Sends one command, waits for the response with the same `id` and returns its `data`.
@@ -150,6 +195,7 @@ pub fn start(
         next_id: AtomicU64::new(0),
         state: Mutex::new(hive_core::SessionState::Starting),
         last_error: Mutex::new(None),
+        ui_bridge: Mutex::new(UiBridge::new()),
     });
 
     // Reader thread: responses resolve pending requests, events go to the daemon actor.

@@ -1,0 +1,21 @@
+{
+  "name": "ask_user_timeout",
+  "state": {},
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "ui_request", "request": {
+      "type": "extension_ui_request",
+      "id": "ui-timeout-1",
+      "method": "confirm",
+      "title": "Clear session?",
+      "message": "All messages will be lost.",
+      "timeout": 150
+    }},
+    {"kind": "wait_response", "timeout_ms": 5000},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Timed out"}], "stopReason": "stop", "timestamp": 1765000000100}}},
+    {"kind": "event", "event": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Timed out"}], "stopReason": "stop", "timestamp": 1765000000100}, "toolResults": []}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

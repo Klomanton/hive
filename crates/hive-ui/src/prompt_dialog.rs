@@ -50,8 +50,33 @@ impl PromptDialog {
     ///
     /// `select` copies the request options with no selection; `confirm` starts unconfirmed;
     /// `input` and `editor` start with the payload `value` (or empty) and empty editor state.
-    pub fn from_request(_request: &ExtensionUiRequest) -> Self {
-        todo!("T12: build a PromptDialog from an extension_ui_request")
+    pub fn from_request(request: &ExtensionUiRequest) -> Self {
+        let kind = match request.method.as_str() {
+            "select" => PromptDialogKind::Select {
+                options: request.options().into_iter().map(str::to_owned).collect(),
+                selected: None,
+            },
+            "confirm" => PromptDialogKind::Confirm { confirmed: false },
+            "input" => PromptDialogKind::Input {
+                text: payload_value(request),
+                submit: false,
+            },
+            "editor" => PromptDialogKind::Editor {
+                text: payload_value(request),
+            },
+            _ => PromptDialogKind::Input {
+                text: String::new(),
+                submit: false,
+            },
+        };
+        Self {
+            id: request.id.clone(),
+            method: request.method.clone(),
+            title: request.title().map(str::to_owned),
+            message: request.message().map(str::to_owned),
+            kind,
+            state: DialogState::Open,
+        }
     }
 
     /// Builds the response for the current dialog state.
@@ -60,55 +85,89 @@ impl PromptDialog {
     /// returns `confirmed`. For `select` the selected option text is used (empty when nothing
     /// is selected).
     pub fn submit(&self) -> ExtensionUiResponse {
-        todo!("T12: produce the extension_ui_response for the current dialog state")
+        match &self.kind {
+            PromptDialogKind::Select { options, selected } => {
+                let value = selected
+                    .and_then(|index| options.get(index))
+                    .cloned()
+                    .unwrap_or_default();
+                ExtensionUiResponse::value(&self.id, value)
+            }
+            PromptDialogKind::Confirm { confirmed } => {
+                ExtensionUiResponse::confirmed(&self.id, *confirmed)
+            }
+            PromptDialogKind::Input { text, .. } => {
+                ExtensionUiResponse::value(&self.id, text.clone())
+            }
+            PromptDialogKind::Editor { text } => ExtensionUiResponse::value(&self.id, text.clone()),
+        }
     }
 
     /// Builds the cancelled response for this dialog.
     pub fn cancel(&self) -> ExtensionUiResponse {
-        todo!("T12: produce a cancelled extension_ui_response")
+        ExtensionUiResponse::cancelled(&self.id)
     }
 
     /// Marks the dialog as expired (timeout elapsed) so the UI shows that state.
     pub fn mark_expired(&mut self) {
-        todo!("T12: mark the dialog state as Expired")
+        self.state = DialogState::Expired;
     }
+}
+
+fn payload_value(request: &ExtensionUiRequest) -> String {
+    request
+        .payload
+        .get("value")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// FIFO queue of prompt dialogs; the front dialog is the one shown in the UI.
 #[derive(Debug, Clone, Default)]
 pub struct DialogQueue {
-    #[allow(dead_code)]
     queue: VecDeque<PromptDialog>,
 }
 
 impl DialogQueue {
     /// Creates an empty dialog queue.
     pub fn new() -> Self {
-        todo!("T12: create an empty DialogQueue")
+        Self::default()
     }
 
     /// Appends a dialog at the tail of the queue.
-    pub fn push(&mut self, _dialog: PromptDialog) {
-        todo!("T12: push a dialog onto the queue")
+    pub fn push(&mut self, dialog: PromptDialog) {
+        self.queue.push_back(dialog);
     }
 
     /// The dialog currently shown (FIFO head).
     pub fn front(&self) -> Option<&PromptDialog> {
-        todo!("T12: return the front dialog")
+        self.queue.front()
+    }
+
+    /// Mutable access to the dialog currently shown (FIFO head).
+    pub fn front_mut(&mut self) -> Option<&mut PromptDialog> {
+        self.queue.front_mut()
+    }
+
+    /// Mutable access to a queued dialog by request id.
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut PromptDialog> {
+        self.queue.iter_mut().find(|dialog| dialog.id == id)
     }
 
     /// Number of queued dialogs.
     pub fn len(&self) -> usize {
-        todo!("T12: return the dialog queue length")
+        self.queue.len()
     }
 
     /// True when no dialog is queued.
     pub fn is_empty(&self) -> bool {
-        todo!("T12: report whether the dialog queue is empty")
+        self.queue.is_empty()
     }
 
     /// Removes and returns the dialog with `id`, if present.
-    pub fn remove(&mut self, _id: &str) -> Option<PromptDialog> {
-        todo!("T12: remove a dialog by request id")
+    pub fn remove(&mut self, id: &str) -> Option<PromptDialog> {
+        let position = self.queue.iter().position(|dialog| dialog.id == id)?;
+        self.queue.remove(position)
     }
 }

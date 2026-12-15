@@ -21,7 +21,7 @@ use hive_ipc::{
     METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT, METHOD_SESSIONS_CLOSE,
     METHOD_SESSIONS_CREATE, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT,
     METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING,
-    METHOD_SESSIONS_STEER, METHOD_STATE_SNAPSHOT, PROTOCOL_VERSION,
+    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -279,6 +279,23 @@ impl DaemonClient {
             json!({ "session_id": session_id, "thinking": thinking }),
         )?;
         Ok(serde_json::from_value(result)?)
+    }
+
+    /// `sessions.ui_response`: answers a blocking extension UI dialog request.
+    pub fn sessions_ui_response(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        answer: Value,
+    ) -> Result<(), ClientError> {
+        self.request_unit(
+            METHOD_SESSIONS_UI_RESPONSE,
+            json!({
+                "session_id": session_id,
+                "request_id": request_id,
+                "answer": answer,
+            }),
+        )
     }
 
     /// `sessions.messages`: returns the messages payload for the UI.

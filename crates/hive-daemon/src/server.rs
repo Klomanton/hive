@@ -19,6 +19,7 @@ use hive_ipc::{
     PROTOCOL_VERSION,
 };
 use hive_pi::ui::ExtensionUiResponse;
+use hive_pi::ui_bridge::{safe_log_line, SubmitOutcome};
 use hive_pi::{provider_error_reason, state_transition, Command, Event as PiEvent, SpawnOptions};
 use hive_store::SessionFilter;
 use serde::Deserialize;
@@ -241,20 +242,85 @@ fn on_ui_request(
     session_id: &SessionId,
     request: hive_pi::ExtensionUiRequest,
 ) {
+    daemon.log("info", &safe_log_line(&request));
     let Some(session) = lock(&daemon.sessions).get(session_id).cloned() else {
         return;
     };
-    if request.is_blocking() && session.set_state(SessionState::WaitingUser) {
-        persist_state(daemon, session_id, SessionState::WaitingUser, None);
-        publish_state(daemon, session_id, SessionState::WaitingUser);
+    let now_ms = now_unix_ms();
+    let policy = daemon.config.general.ui_policy;
+    let (outcome, deadline_ms) = session.submit_ui_request(request.clone(), now_ms, policy);
+    match outcome {
+        SubmitOutcome::Dialog => {
+            let current = session.state();
+            if session.ui_state(current) == SessionState::WaitingUser
+                && session.set_state(SessionState::WaitingUser)
+            {
+                persist_state(daemon, session_id, SessionState::WaitingUser, None);
+                publish_state(daemon, session_id, SessionState::WaitingUser);
+            }
+            daemon.publish(
+                event_names::SESSION_UI_REQUEST,
+                json!({
+                    "session_id": session_id.as_str(),
+                    "request": request,
+                }),
+            );
+            if let Some(deadline_ms) = deadline_ms {
+                schedule_ui_expiry(
+                    Arc::clone(daemon),
+                    Arc::clone(&session),
+                    session_id.clone(),
+                    deadline_ms,
+                );
+            }
+        }
+        SubmitOutcome::FireAndForget => {
+            daemon.publish(
+                event_names::SESSION_UI_REQUEST,
+                json!({
+                    "session_id": session_id.as_str(),
+                    "request": request,
+                }),
+            );
+        }
+        SubmitOutcome::AutoAcknowledged => {}
     }
-    daemon.publish(
-        event_names::SESSION_UI_REQUEST,
-        json!({
-            "session_id": session_id.as_str(),
-            "request": request,
-        }),
-    );
+}
+
+fn schedule_ui_expiry(
+    daemon: Arc<Daemon>,
+    session: Arc<Session>,
+    session_id: SessionId,
+    deadline_ms: u64,
+) {
+    tokio::spawn(async move {
+        let wait_ms = deadline_ms.saturating_sub(now_unix_ms());
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        let expired = session.expire_ui_requests(now_unix_ms());
+        for response in &expired {
+            let _ = session.respond_ui(response);
+        }
+        let still_live = lock(&daemon.sessions)
+            .get(&session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &session));
+        if !still_live {
+            return;
+        }
+        if session.ui_pending_len() == 0
+            && session.state() == SessionState::WaitingUser
+            && session.set_state(SessionState::Running)
+        {
+            persist_state(&daemon, &session_id, SessionState::Running, None);
+            publish_state(&daemon, &session_id, SessionState::Running);
+        }
+    });
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn on_exit(
@@ -1146,30 +1212,38 @@ async fn sessions_rename(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
 fn sessions_ui_response(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
     let params: UiResponseParams = parse_params(request)?;
     let session = live_session(daemon, &params.session_id)?;
-    let id = params.request_id;
+    let request_id = params.request_id;
     let response = if let Some(confirmed) = params.answer.get("confirmed").and_then(Value::as_bool)
     {
-        ExtensionUiResponse::confirmed(id, confirmed)
+        ExtensionUiResponse::confirmed(request_id.clone(), confirmed)
     } else if params.answer.get("cancelled").and_then(Value::as_bool) == Some(true) {
-        ExtensionUiResponse::cancelled(id)
+        ExtensionUiResponse::cancelled(request_id.clone())
     } else if let Some(value) = params.answer.get("value") {
         ExtensionUiResponse::value(
-            id,
+            request_id.clone(),
             value
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| value.to_string()),
         )
     } else if let Some(text) = params.answer.as_str() {
-        ExtensionUiResponse::value(id, text)
+        ExtensionUiResponse::value(request_id.clone(), text)
     } else {
-        ExtensionUiResponse::cancelled(id)
+        ExtensionUiResponse::cancelled(request_id.clone())
     };
+    if !session.answer_ui_request(&request_id, response.clone()) {
+        return Err(IpcError::invalid_request(format!(
+            "extension UI request `{request_id}` is not pending (expired, unknown or already answered)"
+        )));
+    }
     session
         .respond_ui(&response)
         .map_err(|err| internal(format!("cannot answer extension UI request: {err}")))?;
     let session_id = SessionId::new(params.session_id);
-    if session.state() == SessionState::WaitingUser && session.set_state(SessionState::Running) {
+    if session.ui_pending_len() == 0
+        && session.state() == SessionState::WaitingUser
+        && session.set_state(SessionState::Running)
+    {
         persist_state(daemon, &session_id, SessionState::Running, None);
         publish_state(daemon, &session_id, SessionState::Running);
     }

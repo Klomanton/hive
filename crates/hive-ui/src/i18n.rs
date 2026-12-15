@@ -215,3 +215,42 @@ pub const DETAILS: &str = "Details";
 
 /// Status line when a prompt is submitted with a daemon connected but no active session.
 pub const NO_ACTIVE_SESSION: &str = "No active session — create a new session first.";
+
+/// Default title of an extension UI prompt dialog without a title.
+pub const PROMPT_DIALOG_TITLE: &str = "Agent request";
+
+/// Label of the prompt dialog queue position/count.
+pub const DIALOG_QUEUE_LABEL: &str = "Dialog";
+
+/// Notice shown on an expired prompt dialog.
+pub const DIALOG_EXPIRED: &str = "This request has expired.";
+
+/// Status line prefix when a dialog answer is rejected because it expired or is unknown.
+pub const DIALOG_EXPIRED_STATUS: &str = "Request expired";
+
+/// Button that submits the prompt dialog answer.
+pub const DIALOG_SUBMIT: &str = "Submit";
+
+/// Button that dismisses an expired prompt dialog.
+pub const DIALOG_DISMISS: &str = "Dismiss";
+
+/// Confirm dialog choice: yes.
+pub const DIALOG_CONFIRM_YES: &str = "Yes";
+
+/// Confirm dialog choice: no.
+pub const DIALOG_CONFIRM_NO: &str = "No";
+
+/// Label shown when the confirm dialog is set to yes.
+pub const DIALOG_CONFIRMED_YES: &str = "Confirmed: yes";
+
+/// Label shown when the confirm dialog is set to no.
+pub const DIALOG_CONFIRMED_NO: &str = "Confirmed: no";
+
+/// Placeholder of the single-line input dialog field.
+pub const DIALOG_INPUT_PLACEHOLDER: &str = "Enter a value";
+
+/// Placeholder of the editor dialog field.
+pub const DIALOG_EDITOR_PLACEHOLDER: &str = "Enter text";
+
+/// Notice shown when a select dialog has no options.
+pub const DIALOG_NO_OPTIONS: &str = "No options available";

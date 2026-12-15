@@ -23,7 +23,6 @@ fn ask_user_request() -> ExtensionUiRequest {
 /// Spec §5.4: `confirm` renders a yes/no dialog with title/message and answers `confirmed`
 /// (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn confirm_dialog_renders_and_submits_confirmed_response() {
     let dialog = PromptDialog::from_request(&ask_user_request());
     assert_eq!(dialog.id, "ui-1");
@@ -49,7 +48,6 @@ fn confirm_dialog_renders_and_submits_confirmed_response() {
 /// Spec §5.4: `select` renders the request options and answers with the chosen option text
 /// (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn select_dialog_renders_options_and_submits_value() {
     let request = request_from_line(
         r#"{"type":"extension_ui_request","id":"ui-sel-1","method":"select","title":"Pick an option","options":["Alpha","Beta"],"timeout":5000}"#,
@@ -86,7 +84,6 @@ fn select_dialog_renders_options_and_submits_value() {
 /// Spec §5.4: `input` and `editor` carry editable text and submit it as the response value
 /// (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn input_and_editor_dialogs_submit_their_text() {
     let input = request_from_line(
         r#"{"type":"extension_ui_request","id":"ui-input-1","method":"input","title":"Your name","placeholder":"Ada"}"#,
@@ -127,7 +124,6 @@ fn input_and_editor_dialogs_submit_their_text() {
 /// Spec §5.4: timeout expiration is shown on the dialog and produces a cancelled response
 /// (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn expired_dialog_shows_expired_state_and_cancel_is_cancelled() {
     let mut dialog = PromptDialog::from_request(&ask_user_request());
     assert_eq!(dialog.state, DialogState::Open);
@@ -139,7 +135,6 @@ fn expired_dialog_shows_expired_state_and_cancel_is_cancelled() {
 
 /// Spec §5.4: multiple dialogs form a FIFO queue with the head shown first (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn dialog_queue_is_fifo() {
     let first = PromptDialog::from_request(&request_from_line(
         r#"{"type":"extension_ui_request","id":"ui-a","method":"confirm","title":"First"}"#,

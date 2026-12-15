@@ -11,8 +11,9 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use hive_core::{Config, Paths, SessionState, SessionSummary};
+use hive_ipc::ErrorCode;
 use hive_pi::resume::ResumeError;
-use hive_pi::Event;
+use hive_pi::{Event, ExtensionUiRequest, ExtensionUiResponse};
 use iced::widget::{button, column, container, pane_grid, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use serde_json::{json, Value};
@@ -23,6 +24,7 @@ use crate::headless::{pi_binary_available, shortcut_for, Action, KeyCombo};
 use crate::history::HistoryView;
 use crate::i18n;
 use crate::projects::ProjectList;
+use crate::prompt_dialog::{DialogQueue, DialogState, PromptDialog, PromptDialogKind};
 use crate::sessions::{ProjectSessions, SessionTabs};
 use crate::theme::{omarchy_colors_path, Appearance, ThemeState};
 use crate::views;
@@ -88,6 +90,12 @@ pub enum Message {
     HistoryStateFilterChanged(Option<SessionState>),
     ClearHistoryFilters,
     OpenHistoryEntry(String),
+    DialogTextChanged(String),
+    DialogSelectOption(usize),
+    DialogToggleConfirm,
+    DialogConfirmSelected(bool),
+    DialogSubmit,
+    DialogCancel,
     Tick,
 }
 
@@ -124,6 +132,8 @@ pub struct App {
     page: AppPage,
     history: HistoryView,
     known_sessions: BTreeMap<String, SessionSummary>,
+    dialogs: BTreeMap<String, DialogQueue>,
+    dialog_deadlines: BTreeMap<(String, String), Instant>,
 }
 
 impl App {
@@ -203,6 +213,8 @@ impl App {
             page: AppPage::Workspace,
             history: HistoryView::default(),
             known_sessions: BTreeMap::new(),
+            dialogs: BTreeMap::new(),
+            dialog_deadlines: BTreeMap::new(),
         }
     }
 
@@ -280,6 +292,21 @@ impl App {
     /// Open session tabs and the active selection.
     pub fn session_tabs(&self) -> &SessionTabs {
         &self.session_tabs
+    }
+
+    /// Head prompt dialog displayed as an overlay, if any is pending.
+    pub fn pending_dialog(&self) -> Option<&PromptDialog> {
+        self.visible_dialog().map(|(dialog, _)| dialog)
+    }
+
+    /// Number of dialogs queued for the session that owns the visible dialog.
+    pub fn pending_dialog_count(&self) -> usize {
+        self.visible_dialog().map(|(_, total)| total).unwrap_or(0)
+    }
+
+    /// Front dialog queued for a specific session.
+    pub fn session_dialog(&self, session_id: &str) -> Option<&PromptDialog> {
+        self.dialogs.get(session_id).and_then(|queue| queue.front())
     }
 
     /// Handles one message, mutating state in place.
@@ -420,6 +447,52 @@ impl App {
             Message::OpenHistoryEntry(id) => {
                 self.open_history_entry(&id);
             }
+            Message::DialogTextChanged(value) => {
+                if let Some((session_id, request_id)) = self.visible_dialog_context() {
+                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
+                        match &mut dialog.kind {
+                            PromptDialogKind::Input { text, .. }
+                            | PromptDialogKind::Editor { text } => *text = value,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Message::DialogSelectOption(index) => {
+                if let Some((session_id, request_id)) = self.visible_dialog_context() {
+                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
+                        if let PromptDialogKind::Select { options, selected } = &mut dialog.kind {
+                            if index < options.len() {
+                                *selected = Some(index);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::DialogToggleConfirm => {
+                if let Some((session_id, request_id)) = self.visible_dialog_context() {
+                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
+                        if let PromptDialogKind::Confirm { confirmed } = &mut dialog.kind {
+                            *confirmed = !*confirmed;
+                        }
+                    }
+                }
+            }
+            Message::DialogConfirmSelected(value) => {
+                if let Some((session_id, request_id)) = self.visible_dialog_context() {
+                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
+                        if let PromptDialogKind::Confirm { confirmed } = &mut dialog.kind {
+                            *confirmed = value;
+                        }
+                    }
+                }
+            }
+            Message::DialogSubmit => {
+                self.submit_dialog();
+            }
+            Message::DialogCancel => {
+                self.cancel_dialog();
+            }
             Message::Tick => {
                 self.tick();
             }
@@ -495,7 +568,7 @@ impl App {
                 .into()
         };
 
-        if self.palette_open {
+        let mut root: Element<'_, Message> = if self.palette_open {
             let overlay = views::palette::view(
                 &self.projects,
                 self.selected_project.as_deref(),
@@ -504,7 +577,13 @@ impl App {
             iced::widget::stack![base, overlay].into()
         } else {
             base
+        };
+
+        if let Some((dialog, total)) = self.visible_dialog() {
+            let overlay = views::prompt_dialog::view(dialog, 1, total);
+            root = iced::widget::stack![root, overlay].into();
         }
+        root
     }
 
     /// Returns the cached active Iced theme without touching the filesystem.
@@ -608,6 +687,10 @@ impl App {
                 }
             }
             Action::CloseDialog => {
+                if self.visible_dialog_context().is_some() {
+                    self.cancel_dialog();
+                    return;
+                }
                 if self.page == AppPage::History {
                     self.page = AppPage::Workspace;
                 }
@@ -984,6 +1067,7 @@ impl App {
             self.daemon = None;
             self.set_unavailable_status(None);
         }
+        self.expire_dialogs();
     }
 
     /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
@@ -1218,6 +1302,34 @@ impl App {
                 };
                 self.apply_chat_event(id, &pi_event);
             }
+            event_names::SESSION_UI_REQUEST => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(request_value) = event.data.get("request").cloned() else {
+                    return;
+                };
+                let Ok(request) = serde_json::from_value::<ExtensionUiRequest>(request_value)
+                else {
+                    return;
+                };
+                if request.is_fire_and_forget() {
+                    return;
+                }
+                let session_id = id.to_owned();
+                let request_id = request.id.clone();
+                let timeout_ms = request.timeout_ms();
+                let dialog = PromptDialog::from_request(&request);
+                self.dialogs
+                    .entry(session_id.clone())
+                    .or_default()
+                    .push(dialog);
+                if let Some(timeout_ms) = timeout_ms {
+                    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                    self.dialog_deadlines
+                        .insert((session_id, request_id), deadline);
+                }
+            }
             event_names::SESSION_QUEUE => {
                 let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
                     return;
@@ -1373,6 +1485,9 @@ impl App {
         let was_active = self.session_tabs.active() == Some(id);
         self.session_panes.remove(id);
         self.messages_loaded.remove(id);
+        self.dialogs.remove(id);
+        self.dialog_deadlines
+            .retain(|(session_id, _), _| session_id != id);
         self.session_tabs.close(id);
         self.project_sessions.close(id);
         if was_active {
@@ -1491,6 +1606,152 @@ impl App {
         }
     }
 
+    fn visible_dialog(&self) -> Option<(&PromptDialog, usize)> {
+        if let Some(active) = self.session_tabs.active() {
+            if let Some(queue) = self.dialogs.get(active) {
+                if let Some(dialog) = queue.front() {
+                    return Some((dialog, queue.len()));
+                }
+            }
+        }
+        self.dialogs
+            .iter()
+            .find_map(|(_, queue)| queue.front().map(|dialog| (dialog, queue.len())))
+    }
+
+    fn visible_dialog_context(&self) -> Option<(String, String)> {
+        if let Some(active) = self.session_tabs.active() {
+            if let Some(queue) = self.dialogs.get(active) {
+                if let Some(dialog) = queue.front() {
+                    return Some((active.to_owned(), dialog.id.clone()));
+                }
+            }
+        }
+        self.dialogs.iter().find_map(|(session_id, queue)| {
+            queue
+                .front()
+                .map(|dialog| (session_id.clone(), dialog.id.clone()))
+        })
+    }
+
+    fn dialog_mut(&mut self, session_id: &str, request_id: &str) -> Option<&mut PromptDialog> {
+        self.dialogs
+            .get_mut(session_id)
+            .and_then(|queue| queue.get_mut(request_id))
+    }
+
+    fn remove_dialog(&mut self, session_id: &str, request_id: &str) {
+        let mut empty = false;
+        if let Some(queue) = self.dialogs.get_mut(session_id) {
+            queue.remove(request_id);
+            empty = queue.is_empty();
+        }
+        if empty {
+            self.dialogs.remove(session_id);
+        }
+        self.dialog_deadlines
+            .remove(&(session_id.to_owned(), request_id.to_owned()));
+    }
+
+    fn mark_dialog_expired(&mut self, session_id: &str, request_id: &str) {
+        if let Some(dialog) = self.dialog_mut(session_id, request_id) {
+            dialog.mark_expired();
+        }
+        self.dialog_deadlines
+            .remove(&(session_id.to_owned(), request_id.to_owned()));
+    }
+
+    fn expire_dialogs(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(String, String)> = self
+            .dialog_deadlines
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (session_id, request_id) in expired {
+            self.mark_dialog_expired(&session_id, &request_id);
+        }
+    }
+
+    fn submit_dialog(&mut self) {
+        let Some((session_id, request_id)) = self.visible_dialog_context() else {
+            return;
+        };
+        let dialog = match self
+            .dialogs
+            .get(&session_id)
+            .and_then(|queue| queue.front())
+        {
+            Some(dialog) if dialog.id == request_id => dialog.clone(),
+            _ => return,
+        };
+        if dialog.state == DialogState::Expired {
+            return;
+        }
+        if self.daemon.is_none() {
+            self.remove_dialog(&session_id, &request_id);
+            return;
+        }
+        let answer = answer_value(&dialog.submit());
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn
+                .client
+                .sessions_ui_response(&session_id, &request_id, answer),
+            None => Ok(()),
+        };
+        self.finish_dialog_response(&session_id, &request_id, result);
+    }
+
+    fn cancel_dialog(&mut self) {
+        let Some((session_id, request_id)) = self.visible_dialog_context() else {
+            return;
+        };
+        let dialog = match self
+            .dialogs
+            .get(&session_id)
+            .and_then(|queue| queue.front())
+        {
+            Some(dialog) if dialog.id == request_id => dialog.clone(),
+            _ => return,
+        };
+        if dialog.state == DialogState::Expired || self.daemon.is_none() {
+            self.remove_dialog(&session_id, &request_id);
+            return;
+        }
+        let answer = answer_value(&dialog.cancel());
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn
+                .client
+                .sessions_ui_response(&session_id, &request_id, answer),
+            None => Ok(()),
+        };
+        self.finish_dialog_response(&session_id, &request_id, result);
+    }
+
+    fn finish_dialog_response(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        result: Result<(), ClientError>,
+    ) {
+        match result {
+            Ok(()) => self.remove_dialog(session_id, request_id),
+            Err(err) if dialog_answer_gone(&err) => {
+                self.mark_dialog_expired(session_id, request_id);
+                self.set_error_status(
+                    format!(
+                        "{}: {}",
+                        i18n::DIALOG_EXPIRED_STATUS,
+                        one_line(&err.summary())
+                    ),
+                    &err.details(),
+                );
+            }
+            Err(err) => self.record_error(&err),
+        }
+    }
+
     fn handle_link(&mut self, url: &str) {
         if !is_web_link(url) {
             return;
@@ -1560,6 +1821,40 @@ fn load_config(paths: Option<&Paths>) -> Config {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn answer_value(response: &ExtensionUiResponse) -> Value {
+    if let Some(confirmed) = response.confirmed {
+        json!({ "confirmed": confirmed })
+    } else if response.cancelled == Some(true) {
+        json!({ "cancelled": true })
+    } else {
+        json!({ "value": response.value.clone().unwrap_or_default() })
+    }
+}
+
+fn dialog_answer_gone(err: &ClientError) -> bool {
+    match err {
+        ClientError::Daemon(error) => {
+            if matches!(
+                error.code,
+                ErrorCode::NotFound
+                    | ErrorCode::Conflict
+                    | ErrorCode::InvalidRequest
+                    | ErrorCode::Timeout
+            ) {
+                return true;
+            }
+            let message = error.message.to_ascii_lowercase();
+            message.contains("unknown")
+                || message.contains("expired")
+                || message.contains("not found")
+                || message.contains("not running")
+                || message.contains("no pending")
+                || message.contains("already")
+        }
+        _ => false,
+    }
 }
 
 /// Periodic tick stream for draining daemon events (50–100 ms).
