@@ -1,5 +1,6 @@
 //! Chat session view model (T9).
 
+use hive_core::SessionState;
 use hive_pi::Event;
 use iced::widget::markdown;
 use serde_json::Value;
@@ -62,12 +63,28 @@ impl ChatModel {
                 self.streaming_text.clear();
                 self.streaming_markdown.clear();
             }
-            Event::MessageUpdate { .. } => {
-                if let Some(delta) = event.text_delta() {
-                    self.streaming_text.push_str(delta);
+            Event::MessageUpdate {
+                assistant_message_event,
+                ..
+            } => match assistant_message_event.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(delta) =
+                        assistant_message_event.get("delta").and_then(Value::as_str)
+                    {
+                        self.streaming_text.push_str(delta);
+                        self.streaming_markdown = markdown::parse(&self.streaming_text).collect();
+                    }
+                }
+                Some("text_end") => {
+                    self.streaming_text = assistant_message_event
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     self.streaming_markdown = markdown::parse(&self.streaming_text).collect();
                 }
-            }
+                _ => {}
+            },
             Event::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
@@ -136,6 +153,8 @@ impl ChatModel {
             Event::AgentSettled { .. } => {
                 self.running = false;
                 self.stop_requested = false;
+                self.streaming_text.clear();
+                self.streaming_markdown.clear();
             }
             // `MessageStart` and `TurnEnd` carry the same message as `MessageEnd`; committing
             // only on `MessageEnd` keeps the authoritative message from being added twice.
@@ -235,6 +254,29 @@ impl ChatModel {
     pub fn request_stop(&mut self) {
         if self.running {
             self.stop_requested = true;
+        }
+    }
+
+    /// Synchronizes the run state with a daemon `session.state` value (spec §7).
+    ///
+    /// `running`, `waiting_user` and `compacting` are active runs that can be stopped; any other
+    /// state settles the chat, clears a pending stop request and discards live streaming text so
+    /// it cannot stick when no `message_end` follows.
+    pub fn apply_session_state(&mut self, state: SessionState) {
+        let active = matches!(
+            state,
+            SessionState::Running | SessionState::WaitingUser | SessionState::Compacting
+        );
+        if active {
+            if !self.running {
+                self.stop_requested = false;
+            }
+            self.running = true;
+        } else {
+            self.running = false;
+            self.stop_requested = false;
+            self.streaming_text.clear();
+            self.streaming_markdown.clear();
         }
     }
 }

@@ -313,9 +313,13 @@ impl DaemonClient {
         let thread_stop = Arc::clone(&stop);
         let (sender, receiver) = mpsc::channel();
         let reader = conn.reader;
+        let guard = match since {
+            Some(seq) => SeqGuard::from_last(seq),
+            None => SeqGuard::new(),
+        };
         let handle = thread::Builder::new()
             .name("hive-ui-events".to_owned())
-            .spawn(move || event_reader_loop(reader, sender, thread_stop))
+            .spawn(move || event_reader_loop(reader, sender, thread_stop, guard))
             .map_err(ClientError::Io)?;
         Ok(EventSubscription {
             receiver,
@@ -334,8 +338,8 @@ fn event_reader_loop(
     mut reader: BufReader<UnixStream>,
     sender: mpsc::Sender<ClientEvent>,
     stop: Arc<AtomicBool>,
+    mut guard: SeqGuard,
 ) {
-    let mut guard = SeqGuard::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return;

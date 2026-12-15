@@ -1,15 +1,16 @@
 //! Iced application state and update logic for the hive GUI (T8).
 //!
 //! The app is intentionally split into small modules: [`crate::theme`] owns theming,
-//! [`crate::views`] renders the layout and [`crate::projects`] owns the project list. Later tasks
-//! add chat/session-tab/history fields and modules to [`App`] (T9–T11).
+//! [`crate::views`] renders the layout and [`crate::projects`] owns the project list. Chat,
+//! session tabs and history live in their own modules.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hive_core::{Config, Paths, SessionState, SessionSummary};
+use hive_pi::resume::ResumeError;
 use hive_pi::Event;
 use iced::widget::{button, column, container, pane_grid, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
@@ -22,8 +23,11 @@ use crate::history::HistoryView;
 use crate::i18n;
 use crate::projects::ProjectList;
 use crate::sessions::SessionTabs;
-use crate::theme::{self, Appearance};
+use crate::theme::{Appearance, ThemeState};
 use crate::views;
+
+/// Minimum delay between daemon reconnection attempts from the UI tick.
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Content of one center pane.
 #[derive(Debug, Clone)]
@@ -98,12 +102,13 @@ pub struct App {
     panes: pane_grid::State<PaneContent>,
     active_pane: pane_grid::Pane,
     project_input: Option<String>,
-    appearance: Appearance,
+    theme: ThemeState,
     session_tabs: SessionTabs,
     session_panes: BTreeMap<String, PaneContent>,
     next_session_seq: u64,
     pending_close: Option<String>,
     socket: Option<PathBuf>,
+    last_connect_attempt: Option<Instant>,
     daemon: Option<DaemonConnection>,
     status: Option<String>,
     page: AppPage,
@@ -119,15 +124,37 @@ impl App {
         let paths = Paths::from_env().ok();
         let config = load_config(paths.as_ref());
         let socket = paths.map(|paths| paths.socket_file);
-        Self::with_optional_socket(socket, config)
+        let theme = if hive_paths_overridden() {
+            ThemeState::local()
+        } else {
+            ThemeState::load()
+        };
+        Self::with_optional_socket_and_theme(socket, config, theme)
     }
 
     /// Creates the app for a specific daemon socket and configuration (used by tests).
+    ///
+    /// Uses the built-in theme without reading `$HOME` and never loads the real user config.
     pub fn with_socket(socket: PathBuf, config: Config) -> Self {
-        Self::with_optional_socket(Some(socket), config)
+        Self::with_optional_socket_and_theme(Some(socket), config, ThemeState::local())
     }
 
-    fn with_optional_socket(socket: Option<PathBuf>, config: Config) -> Self {
+    /// Creates a purely local app: no config/theme file reads and no daemon connection.
+    pub fn local(config: Config) -> Self {
+        Self::build(None, config, ThemeState::local())
+    }
+
+    fn with_optional_socket_and_theme(
+        socket: Option<PathBuf>,
+        config: Config,
+        theme: ThemeState,
+    ) -> Self {
+        let mut app = Self::build(socket, config, theme);
+        app.try_connect();
+        app
+    }
+
+    fn build(socket: Option<PathBuf>, config: Config, theme: ThemeState) -> Self {
         let projects = ProjectList::scan(&config);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
         let title = pane_title(selected_project.as_ref());
@@ -140,27 +167,26 @@ impl App {
             chat,
             input: String::new(),
         });
-        let mut app = Self {
+        Self {
             config,
             projects,
             selected_project,
             panes,
             active_pane,
             project_input: None,
-            appearance: theme::current_appearance(),
+            theme,
             session_tabs: SessionTabs::new(),
             session_panes: BTreeMap::new(),
             next_session_seq: 0,
             pending_close: None,
             socket,
+            last_connect_attempt: None,
             daemon: None,
             status: None,
             page: AppPage::Workspace,
             history: HistoryView::default(),
             known_sessions: BTreeMap::new(),
-        };
-        app.try_connect();
-        app
+        }
     }
 
     /// Loaded configuration.
@@ -254,7 +280,7 @@ impl App {
                 self.remove_project_from_daemon(&path);
             }
             Message::ToggleTheme => {
-                self.appearance = self.appearance.toggled();
+                self.theme.toggle();
             }
             Message::PaneDragged(_) => {}
             Message::PaneResized(event) => {
@@ -296,7 +322,7 @@ impl App {
                 self.pending_close = None;
             }
             Message::SessionStateChanged { session_id, state } => {
-                self.session_tabs.apply_state(&session_id, state);
+                self.apply_session_state(&session_id, state);
             }
             Message::SessionEvent { session_id, event } => {
                 self.apply_session_event(&session_id, &event);
@@ -367,9 +393,14 @@ impl App {
             .into()
     }
 
-    /// Returns the active Iced theme.
+    /// Returns the cached active Iced theme without touching the filesystem.
     pub fn theme(&self) -> Theme {
-        theme::theme(self.appearance)
+        self.theme.theme()
+    }
+
+    /// Current light or dark appearance.
+    pub fn appearance(&self) -> Appearance {
+        self.theme.appearance()
     }
 
     /// Window title.
@@ -677,7 +708,8 @@ impl App {
             return;
         };
         let restored = match hive_pi::resume::parse_session_file(&file) {
-            Ok(restored) => restored,
+            Ok(restored) => Some(restored),
+            Err(ResumeError::Unavailable(_)) => None,
             Err(err) => {
                 self.status = Some(format!(
                     "{}: {}",
@@ -689,13 +721,21 @@ impl App {
         };
         let real_id = summary.id.as_str().to_owned();
         self.upsert_daemon_session(summary, true);
+        let restored_messages = restored
+            .as_ref()
+            .map(|restored| restored.messages.as_slice())
+            .unwrap_or(&[]);
         if let Some(pane) = self.session_panes.get_mut(&real_id) {
-            pane.chat.load_history(&restored.messages);
+            pane.chat.load_history(restored_messages);
         }
         if self.session_tabs.active() == Some(real_id.as_str()) {
             self.load_active_session();
         }
-        self.status = None;
+        self.status = if restored.is_some() {
+            None
+        } else {
+            Some(i18n::HISTORY_UNAVAILABLE.to_owned())
+        };
         self.page = AppPage::Workspace;
     }
 
@@ -733,6 +773,13 @@ impl App {
             self.set_unavailable_status(None);
             return;
         };
+        if self
+            .last_connect_attempt
+            .is_some_and(|last| last.elapsed() < CONNECT_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.last_connect_attempt = Some(Instant::now());
         let mut client = match DaemonClient::connect(&socket) {
             Ok(client) => client,
             Err(err) => {
@@ -760,12 +807,17 @@ impl App {
             self.try_connect();
         }
         let mut received = Vec::new();
+        let mut resync = false;
         let mut connection_lost = false;
         if let Some(conn) = self.daemon.as_ref() {
             loop {
                 match conn.subscription.try_recv() {
                     Ok(ClientEvent::SessionEvent { event }) => received.push(event),
-                    Ok(ClientEvent::ResyncRequired) | Ok(ClientEvent::Closed) => {
+                    Ok(ClientEvent::ResyncRequired) => {
+                        resync = true;
+                        break;
+                    }
+                    Ok(ClientEvent::Closed) => {
                         connection_lost = true;
                         break;
                     }
@@ -777,12 +829,91 @@ impl App {
                 }
             }
         }
-        if connection_lost {
+        for event in received {
+            self.handle_daemon_event(event);
+        }
+        if resync {
+            self.resync_events();
+        } else if connection_lost {
             self.daemon = None;
             self.set_unavailable_status(None);
         }
-        for event in received {
-            self.handle_daemon_event(event);
+    }
+
+    /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
+    ///
+    /// The live connection is kept and existing chat messages are preserved, so resync never
+    /// replays already-applied events or claims that the daemon is not running.
+    fn resync_events(&mut self) {
+        let snapshot = match self.daemon.as_mut() {
+            Some(conn) => conn.client.state_snapshot(),
+            None => return,
+        };
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.handle_daemon_connection_error(&err);
+                return;
+            }
+        };
+        let seq = snapshot.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let sessions = match snapshot.get("sessions") {
+            Some(value) => match serde_json::from_value::<Vec<SessionSummary>>(value.clone()) {
+                Ok(sessions) => sessions,
+                Err(err) => {
+                    self.status = Some(format!(
+                        "{}: {}",
+                        i18n::REQUEST_FAILED,
+                        one_line(&err.to_string())
+                    ));
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_snapshot(sessions);
+        let subscription = match self.daemon.as_mut() {
+            Some(conn) => conn.client.subscribe(Some(seq)),
+            None => return,
+        };
+        match subscription {
+            Ok(subscription) => {
+                if let Some(conn) = self.daemon.as_mut() {
+                    conn.subscription = subscription;
+                }
+            }
+            Err(err) => self.handle_daemon_connection_error(&err),
+        }
+    }
+
+    fn handle_daemon_connection_error(&mut self, err: &ClientError) {
+        self.daemon = None;
+        match err {
+            ClientError::Unavailable(_) | ClientError::Eof | ClientError::Io(_) => {
+                self.set_unavailable_status(Some(&err.summary()));
+            }
+            _ => self.record_error(err),
+        }
+    }
+
+    fn apply_snapshot(&mut self, sessions: Vec<SessionSummary>) {
+        let snapshot_ids: std::collections::BTreeSet<String> = sessions
+            .iter()
+            .map(|summary| summary.id.as_str().to_owned())
+            .collect();
+        let stale: Vec<String> = self
+            .session_tabs
+            .tabs()
+            .iter()
+            .filter(|tab| !snapshot_ids.contains(&tab.id))
+            .map(|tab| tab.id.clone())
+            .collect();
+        for id in stale {
+            self.remove_tab_locally(&id);
+        }
+        self.known_sessions.clear();
+        for summary in sessions {
+            self.upsert_daemon_session(summary, false);
         }
     }
 
@@ -847,6 +978,10 @@ impl App {
             pane.project = Some(summary.project_path.clone());
             pane.title.clone_from(&title);
         }
+        if let Some(pane) = self.session_panes.get_mut(&id) {
+            pane.chat.apply_session_state(summary.state);
+        }
+        self.apply_chat_state(&id, summary.state);
 
         let became_active = self.session_tabs.active() == Some(id.as_str())
             && previous_active.as_deref() != Some(id.as_str());
@@ -885,7 +1020,8 @@ impl App {
                 else {
                     return;
                 };
-                self.session_tabs.apply_state(id, state);
+                let id = id.to_owned();
+                self.apply_session_state(&id, state);
             }
             event_names::SESSION_MESSAGE => {
                 let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
@@ -981,6 +1117,21 @@ impl App {
             }
         } else if let Some(pane) = self.session_panes.get_mut(session_id) {
             pane.chat.apply_event(event);
+        }
+    }
+
+    fn apply_session_state(&mut self, session_id: &str, state: SessionState) {
+        self.session_tabs.apply_state(session_id, state);
+        self.apply_chat_state(session_id, state);
+    }
+
+    fn apply_chat_state(&mut self, session_id: &str, state: SessionState) {
+        if self.session_tabs.active() == Some(session_id) {
+            if let Some(pane) = self.active_pane_mut() {
+                pane.chat.apply_session_state(state);
+            }
+        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
+            pane.chat.apply_session_state(state);
         }
     }
 
@@ -1120,14 +1271,8 @@ impl App {
             return;
         };
         let next = hive_pi::state_transition(current, event);
-        self.session_tabs.apply_state(session_id, next);
-        if self.session_tabs.active() == Some(session_id) {
-            if let Some(pane) = self.active_pane_mut() {
-                pane.chat.apply_event(event);
-            }
-        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
-            pane.chat.apply_event(event);
-        }
+        self.apply_session_state(session_id, next);
+        self.apply_chat_event(session_id, event);
     }
 
     fn sync_placeholder_pane(&mut self) {
@@ -1153,6 +1298,17 @@ pub fn run() -> iced::Result {
         .subscription(App::subscription)
         .window_size(iced::Size::new(1280.0, 800.0))
         .run()
+}
+
+fn hive_paths_overridden() -> bool {
+    [
+        "HIVE_CONFIG_DIR",
+        "HIVE_DATA_DIR",
+        "HIVE_STATE_DIR",
+        "HIVE_RUNTIME_DIR",
+    ]
+    .iter()
+    .all(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
 }
 
 fn load_config(paths: Option<&Paths>) -> Config {

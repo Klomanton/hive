@@ -1,7 +1,5 @@
 //! History view model: session list, filters, search and opening past sessions (T11, spec §3
 //! UC-7, §12).
-//!
-//! Red specification skeleton: the view model types are final, behavior is filled in by T11.
 
 use std::path::Path;
 

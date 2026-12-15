@@ -48,9 +48,6 @@ pub const TOGGLE_THEME: &str = "Toggle theme";
 /// Center pane placeholder until a session is opened.
 pub const SESSION_PLACEHOLDER: &str = "No session selected";
 
-/// Center pane placeholder when a session is running a placeholder shell.
-pub const SESSION_PENDING: &str = "Session view is coming in the next milestone.";
-
 /// Empty state: no projects discovered in configured roots.
 pub const EMPTY_NO_PROJECTS: &str = "No projects yet. Add a project folder to get started.";
 
@@ -206,6 +203,9 @@ pub const HISTORY_EMPTY: &str = "No sessions match your filters.";
 
 /// Status line when a history entry has no pi session file to restore.
 pub const HISTORY_NO_SESSION_FILE: &str = "Session has no history file to resume";
+
+/// Marker shown when the pi session file was deleted and history cannot be restored.
+pub const HISTORY_UNAVAILABLE: &str = "History unavailable — chat continues in a new file";
 
 /// Prefix for a session resume/parse error shown in the status line.
 pub const RESUME_FAILED: &str = "Cannot resume session";

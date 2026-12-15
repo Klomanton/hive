@@ -1,6 +1,7 @@
-//! Iced views of the hive GUI (T8).
+//! Iced views of the hive GUI.
 //!
-//! Later milestones add chat, session tabs, history and module views as sibling modules here.
+//! Sibling modules provide the chat timeline, session tabs, history page, input, message, model
+//! picker, project list and status badge widgets.
 
 pub mod chat;
 pub mod history;

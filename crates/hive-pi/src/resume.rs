@@ -1,6 +1,4 @@
 //! Resuming an existing pi session file (T11, spec §3 UC-7, §5.1, §14).
-//!
-//! Red specification skeleton: types and signatures are final, behavior is filled in by T11.
 
 use std::fs;
 use std::io::ErrorKind;

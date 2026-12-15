@@ -50,7 +50,9 @@ pub fn shortcut_for(key: &KeyCombo) -> Option<Action> {
 /// enough. We do not call `layout`/`draw` here because those would need a renderer backend; the
 /// node count still verifies the genuine application widget tree.
 pub fn headless_smoke_nodes() -> usize {
-    let app = App::new();
+    let mut config = hive_core::Config::default();
+    config.general.project_roots = Vec::new();
+    let app = App::local(config);
     let element = app.view();
     let tree = Tree::new(&element);
     count_nodes(&tree)

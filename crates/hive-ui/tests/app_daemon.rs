@@ -198,3 +198,85 @@ fn app_without_daemon_opens_locally_with_status_line() {
     assert_eq!(app.session_tabs().tabs().len(), 1);
     assert_eq!(app.session_tabs().tabs()[0].id, "session-1");
 }
+
+#[test]
+fn app_can_stop_during_daemon_run_and_not_after_settle() {
+    let (env, socket_path, handle) = start_daemon("slow_stream");
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    let _ = app.update(Message::ProjectInputChanged(
+        project_path.to_string_lossy().into_owned(),
+    ));
+    let _ = app.update(Message::SubmitProject);
+    let _ = app.update(Message::NewSession);
+    let created = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
+    });
+    assert!(created, "daemon session tab did not appear");
+    let session_id = app
+        .session_tabs()
+        .tabs()
+        .last()
+        .expect("created session tab")
+        .id
+        .clone();
+
+    let _ = app.update(Message::ComposerChanged("Say hello".to_owned()));
+    let _ = app.update(Message::SendPrompt);
+    assert!(
+        app.status().is_none(),
+        "sessions.prompt failed: {:?}",
+        app.status()
+    );
+
+    let running = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_chat(&session_id)
+            .is_some_and(|chat| chat.can_stop())
+    });
+    assert!(
+        running,
+        "can_stop must become true while the daemon run is active; status={:?}, chat={:?}",
+        app.status(),
+        app.session_chat(&session_id)
+            .map(|chat| (chat.can_stop(), chat.streaming_text().to_owned()))
+    );
+
+    let settled = pump_until(&mut app, Duration::from_secs(10), |app| {
+        let tab_settled = app
+            .session_tabs()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == session_id)
+            .is_some_and(|tab| tab.state.is_terminal());
+        let chat_settled = app
+            .session_chat(&session_id)
+            .is_some_and(|chat| !chat.can_stop() && chat.streaming_text().is_empty());
+        tab_settled && chat_settled
+    });
+    assert!(
+        settled,
+        "can_stop must become false after settle; status={:?}, tabs={:?}",
+        app.status(),
+        app.session_tabs().tabs()
+    );
+
+    drop(app);
+    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
+    let _ = client.request("daemon.shutdown", serde_json::json!({}));
+    let result = handle.join().expect("daemon thread panicked");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    drop(env);
+}
