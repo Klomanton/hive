@@ -9,7 +9,6 @@ fn combo(ctrl: bool, key: &str) -> KeyCombo {
 
 /// Spec §12: every required v1 shortcut maps to its action. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn required_shortcuts_map_to_actions() {
     let cases = [
         (combo(true, "n"), Action::NewSession),
@@ -29,14 +28,12 @@ fn required_shortcuts_map_to_actions() {
 
 /// T8 acceptance: headless Iced renders the app tree without a window or GPU. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn headless_smoke_renders_nodes_without_window() {
     assert!(headless_smoke_nodes() > 0);
 }
 
 /// Spec §12: each empty state has a non-empty single-line English text. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn empty_state_texts_are_non_empty_single_lines() {
     for state in [
         EmptyState::NoProjects,

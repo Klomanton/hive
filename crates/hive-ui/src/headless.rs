@@ -1,5 +1,10 @@
 //! Headless GUI smoke support, keyboard shortcuts and empty states (T8).
 
+use iced::advanced::widget::Tree;
+
+use crate::app::App;
+use crate::i18n;
+
 /// User actions bound to the required v1 shortcuts (spec §12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -21,13 +26,38 @@ pub struct KeyCombo {
 }
 
 /// Maps a normalized key combo to one of the required v1 actions, if bound.
-pub fn shortcut_for(_key: &KeyCombo) -> Option<Action> {
-    todo!("T8: map Ctrl+N/P/Tab/W, Esc, Ctrl+Enter and Ctrl+. to actions")
+pub fn shortcut_for(key: &KeyCombo) -> Option<Action> {
+    let name = key.key.to_ascii_lowercase();
+    match (key.ctrl, name.as_str()) {
+        (true, "n") => Some(Action::NewSession),
+        (true, "p") => Some(Action::ProjectPalette),
+        (true, "tab") => Some(Action::NextTab),
+        (true, "w") => Some(Action::CloseTab),
+        (false, "esc") => Some(Action::CloseDialog),
+        (true, "enter") => Some(Action::SendPrompt),
+        (true, ".") => Some(Action::Stop),
+        _ => None,
+    }
 }
 
 /// Renders the application tree in headless Iced without a window or GPU and returns node count.
+///
+/// Iced 0.14 can materialize the real widget state tree without initializing a window,
+/// compositor or GPU: we build the same `App::view()` element the window uses and call
+/// `Tree::new(&element)`, which recursively invokes every widget's `children()` (including
+/// `pane_grid` pane contents). This requires the `advanced` feature for `Tree`; no renderer
+/// instance is needed, so the minimal feature set (`tiny-skia` + `wayland` + `thread-pool`) is
+/// enough. We do not call `layout`/`draw` here because those would need a renderer backend; the
+/// node count still verifies the genuine application widget tree.
 pub fn headless_smoke_nodes() -> usize {
-    todo!("T8: headless Iced smoke test requires adding iced to hive-ui")
+    let app = App::new();
+    let element = app.view();
+    let tree = Tree::new(&element);
+    count_nodes(&tree)
+}
+
+fn count_nodes(tree: &Tree) -> usize {
+    1 + tree.children.iter().map(count_nodes).sum::<usize>()
 }
 
 /// Empty-state variants from spec §12.
@@ -42,6 +72,11 @@ pub enum EmptyState {
 impl EmptyState {
     /// Single-line English message shown for this empty state.
     pub fn text(self) -> &'static str {
-        todo!("T8: provide the English empty-state texts")
+        match self {
+            Self::NoProjects => i18n::EMPTY_NO_PROJECTS,
+            Self::NoSessions => i18n::EMPTY_NO_SESSIONS,
+            Self::NoPi => i18n::EMPTY_NO_PI,
+            Self::NoModules => i18n::EMPTY_NO_MODULES,
+        }
     }
 }

@@ -21,7 +21,6 @@ fn sample_messages() -> Vec<serde_json::Value> {
 /// Spec §5.1 / T11: a session file written by `write_session_file` parses back into the header
 /// fields and message list. Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn parses_session_file_written_by_testkit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("sessions/session.jsonl");
@@ -36,7 +35,6 @@ fn parses_session_file_written_by_testkit() {
 
 /// T11: unknown entry types and blank lines between messages are skipped. Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn skips_unknown_entries_and_blank_lines() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("session.jsonl");
@@ -56,7 +54,6 @@ fn skips_unknown_entries_and_blank_lines() {
 /// Spec §14 / T11: a missing or deleted session file is reported as unavailable history.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn missing_session_file_is_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("missing.jsonl");
@@ -67,7 +64,6 @@ fn missing_session_file_is_unavailable() {
 
 /// T11: malformed JSON or a header that is not `type:"session"` is invalid. Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn malformed_header_is_invalid() {
     let dir = tempfile::tempdir().expect("tempdir");
 
@@ -88,7 +84,6 @@ fn malformed_header_is_invalid() {
 
 /// Spec §5.1 / T11: resume uses `--session <path>` instead of `--session-id`. Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn resume_args_use_session_flag() {
     let path = PathBuf::from("/tmp/sessions/s.jsonl");
     assert_eq!(

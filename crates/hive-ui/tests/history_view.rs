@@ -66,7 +66,6 @@ fn ids(view: &HistoryView) -> Vec<&str> {
 
 /// UC-7 / T11: project and state filters combine. Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn filters_by_project_and_state_combine() {
     let mut view = HistoryView::new(sample_sessions());
     assert_eq!(ids(&view), vec!["s-1", "s-2", "s-3"]);
@@ -81,7 +80,6 @@ fn filters_by_project_and_state_combine() {
 /// UC-7 / T11: search narrows entries case-insensitively over title, preset, model and id.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn search_narrows_by_title_preset_model_and_id() {
     let sessions = sample_sessions();
 
@@ -110,7 +108,6 @@ fn search_narrows_by_title_preset_model_and_id() {
 /// UC-7 / T11: opening an entry returns its summary, including `pi_session_file` for resume.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn open_returns_summary_with_pi_session_file() {
     let view = HistoryView::new(sample_sessions());
 
@@ -126,7 +123,6 @@ fn open_returns_summary_with_pi_session_file() {
 /// T11 / spec §12: a search with no matches yields an empty list and empty-state text.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T11"]
 fn missing_search_returns_empty_list_and_empty_text() {
     let mut view = HistoryView::new(sample_sessions());
     view.search("no-such-session");

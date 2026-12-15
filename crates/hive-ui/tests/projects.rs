@@ -23,7 +23,6 @@ fn git_repo(root: &Path, name: &str) -> PathBuf {
 
 /// UC-1: project roots are scanned and git repositories are listed in sorted order. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn scan_finds_git_repos_sorted() {
     let root = tempfile::tempdir().expect("tempdir");
     let zeta = git_repo(root.path(), "zeta");
@@ -41,7 +40,6 @@ fn scan_finds_git_repos_sorted() {
 
 /// UC-1: only directories that contain a `.git` entry are projects. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn scan_ignores_non_repo_dirs_and_files() {
     let root = tempfile::tempdir().expect("tempdir");
     let repo = git_repo(root.path(), "repo");
@@ -58,7 +56,6 @@ fn scan_ignores_non_repo_dirs_and_files() {
 /// UC-1: a missing project directory is marked invalid and a missing root is not fatal. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn missing_project_is_invalid_and_missing_root_does_not_panic() {
     let root = tempfile::tempdir().expect("tempdir");
     let missing_root = root.path().join("no-such-root");
@@ -78,7 +75,6 @@ fn missing_project_is_invalid_and_missing_root_does_not_panic() {
 
 /// UC-1: adding and removing a project updates the in-memory list. Red skeleton.
 #[test]
-#[ignore = "blocked by T8"]
 fn add_and_remove_persist_in_memory() {
     let root = tempfile::tempdir().expect("tempdir");
     let repo = git_repo(root.path(), "repo");
