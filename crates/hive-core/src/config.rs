@@ -18,6 +18,8 @@ pub struct Config {
     #[serde(default)]
     pub trackers: Trackers,
     #[serde(default)]
+    pub modules: Modules,
+    #[serde(default)]
     pub pipelines: Pipelines,
 }
 
@@ -148,6 +150,36 @@ impl Default for TrelloTracker {
             cli: "trello".to_owned(),
             enabled: false,
             links_file: "~/.config/trello-sync/links.json".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Modules {
+    pub enabled: Vec<String>,
+    pub demo: DemoModuleConfig,
+}
+
+impl Default for Modules {
+    fn default() -> Self {
+        Self {
+            enabled: vec!["demo".to_owned()],
+            demo: DemoModuleConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DemoModuleConfig {
+    pub items_per_refresh: u32,
+}
+
+impl Default for DemoModuleConfig {
+    fn default() -> Self {
+        Self {
+            items_per_refresh: 20,
         }
     }
 }

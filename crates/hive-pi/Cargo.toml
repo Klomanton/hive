@@ -13,4 +13,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 hive-testkit = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }

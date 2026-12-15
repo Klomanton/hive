@@ -1,0 +1,18 @@
+[package]
+name = "hive-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hive UI state and view models"
+
+[dependencies]
+hive-core = { workspace = true }
+hive-mod-api = { workspace = true }
+hive-pi = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+hive-mod-demo = { workspace = true }
+hive-testkit = { workspace = true }
+tempfile = { workspace = true }

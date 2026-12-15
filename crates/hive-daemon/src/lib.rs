@@ -4,6 +4,9 @@
 //! JSONL over the socket (`hive-ipc`); pi processes are spawned and supervised here.
 
 pub mod logging;
+pub mod modules;
+pub mod notify;
+pub mod orchestrator_task;
 pub mod server;
 pub mod supervisor;
 

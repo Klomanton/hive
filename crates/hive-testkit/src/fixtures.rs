@@ -35,6 +35,35 @@ pub fn scenario_path(name: &str) -> PathBuf {
     fixture_path("scenarios").join(file)
 }
 
+/// Root of the workspace checkout.
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("hive-testkit crate is inside crates/")
+        .to_path_buf()
+}
+
+/// Path of a file relative to the workspace root.
+pub fn repo_path(relative: impl AsRef<Path>) -> PathBuf {
+    repo_root().join(relative)
+}
+
+/// Path of `fixtures/modules/<name>`.
+pub fn module_fixture(name: &str) -> PathBuf {
+    fixture_path("modules").join(name)
+}
+
+/// Path of `fixtures/subs/<name>`.
+pub fn subs_fixture(name: &str) -> PathBuf {
+    fixture_path("subs").join(name)
+}
+
+/// Path of `fixtures/bar/<name>`.
+pub fn bar_fixture(name: &str) -> PathBuf {
+    fixture_path("bar").join(name)
+}
+
 /// Reads a JSONL fixture into non-empty lines.
 pub fn read_lines(path: impl AsRef<Path>) -> std::io::Result<Vec<String>> {
     let text = std::fs::read_to_string(path)?;

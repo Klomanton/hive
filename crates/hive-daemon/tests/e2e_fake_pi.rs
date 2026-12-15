@@ -3,18 +3,18 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use hive_ipc::{decode_line, encode_line, Event, HelloResult, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::{binary_path, scenario_path};
+use hive_testkit::{binary_path, scenario_path, SandboxEnv};
 use serde_json::json;
 
 /// Spec §4 / T6: the daemon serves the unix socket, creates a session with fake-pi and streams
 /// its events to a subscriber.
 #[test]
 fn creates_session_over_unix_socket_and_streams_events() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let socket_path = dir.path().join("hived.sock");
+    let env = SandboxEnv::new();
+    let socket_path = env.socket_file();
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
-        db_path: Some(dir.path().join("hive.db")),
+        db_path: Some(env.db_file()),
         pi_bin: Some(binary_path().expect("fake-pi binary")),
         pi_extra_args: vec![
             "--scenario".to_owned(),
@@ -61,7 +61,7 @@ fn creates_session_over_unix_socket_and_streams_events() {
         "create-1",
         "sessions.create",
         json!({
-            "project": dir.path().to_string_lossy(),
+            "project": env.root().to_string_lossy(),
             "model": "fake/model",
             "thinking": "high",
             "initial_prompt": "Say hello",

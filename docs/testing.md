@@ -1,0 +1,175 @@
+# Testing
+
+hive has one Cargo test suite that contains both the green foundation tests and the
+red specification skeletons for the rest of v1. Everything compiles today and the
+skeletons turn green task by task as the corresponding v1 tasks are implemented.
+
+## Running tests
+
+```bash
+scripts/test-foundation.sh              # fmt + clippy + green tests (CI gate)
+cargo test --workspace                  # green tests only; ignored skeletons are skipped
+scripts/test-spec.sh                    # all #[ignore] skeletons; ALWAYS exits 0
+cargo test -p hive-ui -- --ignored      # ignored skeletons of one crate
+cargo test -p hive-daemon -- --ignored
+cargo test close_then_resume_preserves_history_and_messages
+cargo test -p hive-pi resume -- --list  # list tests in one binary
+```
+
+- `scripts/test-foundation.sh` runs `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
+  It must stay green at every commit.
+- `cargo test --workspace` counts green tests; the exact number changes as tasks
+  are promoted from skeletons, so do not hard-code expectations in docs or CI.
+- `scripts/test-spec.sh` runs `cargo test --workspace --no-fail-fast -- --ignored`,
+  parses the `test ... ok/FAILED` lines together with the `#[ignore = "blocked by Tn"]`
+  attributes in `crates/*/tests/*.rs` and prints a compact per-task summary
+  (passed/failed for T8, T9, ..., T74). It always exits 0: red skeletons are
+  expected while their tasks are open. If the test build itself fails, the script
+  prints the failure tail and still exits 0, so it is safe to run in CI without
+  gating the build.
+- To run one crate's skeletons use `cargo test -p <crate> -- --ignored`; Cargo
+  exits non-zero because those skeletons are still red.
+
+### Skeleton convention
+
+A test for a task that is not implemented yet is added in the same shape as the
+finished test, but marked with:
+
+```rust
+#[test]
+#[ignore = "blocked by T12"]
+fn confirm_ui_request_waits_for_answer_and_finishes_done() {
+    // calls hive-pi / hive-daemon / hive-ui APIs and asserts the spec behaviour
+}
+```
+
+The API it calls exists and compiles; the owning crate contains a stub with
+`todo!("T12: ...")` (or a minimal placeholder implementation). Consequently:
+
+- `cargo test --workspace` stays green and the workspace always builds.
+- `scripts/test-spec.sh` shows the task as red until its stub is implemented.
+- When the task is implemented, its skeleton tests pass; remove the `#[ignore]`
+  attribute so they become part of the green suite. Do not change the test body
+  when promoting; if the spec changed, update the test in the task itself.
+
+Wave 2 promoted the already-passing gap tests out of the skeleton set (for example
+`close_then_resume_preserves_history_and_messages`, `confirm_ui_request_waits_for_answer_and_finishes_done`,
+`status_file_serializes_with_exact_spec_schema`, `license_is_mit`,
+`upgrade_from_schema_v1_preserves_data_and_adds_module_tables` and
+`kernel_does_not_branch_on_demo_module_id`). Tasks that already have both green
+tests and red skeletons are marked *mixed* in the table below.
+
+## Test layers
+
+| Layer | Crates / files | What it covers |
+|---|---|---|
+| Unit and contract | `hive-core/tests/{config,domain,paths,orchestrator,scheduling,subs}.rs`, `hive-ipc/tests/{methods,protocol,resync}.rs`, `hive-mod-api/tests/contract.rs`, `hive-mod-demo/tests/demo.rs`, `hive-testkit/tests/{fake_pi,fixtures}.rs` | Config defaults/parsing and secret rejection, domain serde, XDG paths, IPC method/event names and round-trips, resync on seq gap, module contract/registry/idempotency, demo module fixture behaviour, fake-pi and fixture contracts |
+| Store | `hive-store/tests/{store,busy_retry,history,modules,upgrade}.rs` | SQLite schema, idempotent migrations (WAL), CRUD/filters/history ordering, busy retry, module tables and idempotency index, v1→v2 upgrade preserving rows |
+| fake-pi transport/client | `hive-pi/tests/{client,frame_reader,state_machine,pipeline_inside,resume,ui_bridge}.rs` | JSONL framing (partial lines, CRLF), RPC commands, id correlation, stream end on crash, state mapping and quota errors |
+| Daemon e2e over the unix socket | `hive-daemon/tests/*.rs` | Real `hived` listening on a temp unix socket with `DaemonOptions.pi_bin = fake-pi` and `DaemonOptions.pi_extra_args = --scenario <path>`. In-process tests use `hive_testkit::SandboxEnv`, which points all four `HIVE_*_DIR` variables at a temp sandbox and serializes env mutation. Covers handshake, session lifecycle, events, shutdown/SIGTERM child cleanup, concurrency, notifications, modules, subs, resume, UI flow |
+| CLI | `hive-cli/tests/{cli,bar_widget,packaging,release}.rs` | `hive-cli` binaries and shell-level lifecycle, bar widget contract, packaging files, release/CI/license contracts |
+| UI view models | `hive-ui/tests/*.rs` | Pure view-model tests (projects, sessions, chat, history, prompt dialogs, modules, action dialogs, pipeline, subs, terminal tabs) with **no iced dependency** in wave 2; the headless Iced smoke test in `gui_smoke.rs` is a red skeleton for T8 |
+| Terminal | `hive-term/tests/terminal.rs` | PTY/shell lifecycle (`echo $PWD`, ordering, resize, close/drop kills process group); all red skeletons for T21 |
+| Shared fixtures and fake-pi | `crates/hive-testkit/` | `fixtures/` tree, the fake-pi binary/scenario runner and the `SandboxEnv` XDG/env isolation guard used by in-process daemon tests |
+
+### Sandbox helper (`hive_testkit::SandboxEnv`)
+
+In-process daemon tests and `hive-daemon/tests/shutdown.rs` construct `SandboxEnv::new()`, which creates a temporary `config/`, `data/`, `state/` and `run/` tree, sets `HIVE_CONFIG_DIR`, `HIVE_DATA_DIR`, `HIVE_STATE_DIR` and `HIVE_RUNTIME_DIR` to it, and holds a process-wide lock until drop while restoring the previous env values. Tests pass `env.socket_file()` / `env.db_file()` in `DaemonOptions` (or as `hived` CLI arguments) so no test reads `~/.config/hive/config.toml` or writes under the real HOME. `hive-cli/tests/cli.rs` sets the same variables per `Command` for its child processes.
+
+### Fixture layout (`crates/hive-testkit/fixtures`)
+
+- `pi/` — pi event streams (`basic_run`, `slow_stream`, `tool_run`, `ask_user`, `quota_error`,
+  `compaction_retry`, `inline_code`, `queue_update`, `pipeline_inside`,
+  `pipeline_request_changes`, `plan_three_tasks`, `review_approve`,
+  `review_request_changes`, `get_state_response`, `unknown_event`).
+- `scenarios/` — fake-pi scenarios driven via `--scenario`: `basic_run`, `ask_user`,
+  `ask_user_select`, `crash`, `slow_stream`, `quota_error`, `echo_state`,
+  `session_history`, `ui_two_requests`, `review_approve`, `review_request_changes`.
+- `modules/` — `demo_items.json` for `hive-mod-demo` (20 items including `demo-error`).
+- `subs/` — `pipeline.json`, `pipeline-model-cache.json`.
+- `bar/` — `status.json` (shared daemon ↔ bar widget schema fixture).
+- `ipc/` — JSONL request/response/event/hello/error line fixtures.
+- `nexus/`, `trello/` — sample tracker payloads kept for the v1.1 module contract
+  (`nexus/task_show.json`, `nexus/tasks_week.json`, `trello/{boards,lists,cards}.json`).
+
+## Task → tests map
+
+Status is **green** (all tests run by `cargo test --workspace`), **red skeleton**
+(all tests are `#[ignore = "blocked by Tn"]`), or **mixed** (some green tests and
+some red skeletons for the same task).
+
+| Task | Title | Status | Test files | Key tests / fixtures | Spec |
+|---|---|---|---|---|---|
+| T1 | Workspace and hygiene | green | `hive-cli/tests/cli.rs`, `hive-daemon/tests/binary.rs`; all crates build/test | `version_and_help_exit_with_zero`, `hived_reports_version`, `hived_help_lists_options`, fmt/clippy/test commands in `test-foundation.sh` | §15, §17 |
+| T2 | hive-core: domain, config, paths | green | `hive-core/tests/{config,domain,paths,orchestrator,scheduling,subs}.rs` | `defaults_match_spec_8_3`, `parses_partial_toml_over_defaults`, `rejects_secret_key_with_value`, `module_defaults_match_spec_8_3`, `project_round_trips_through_json`, `session_state_serde_is_lowercase`, `paths_honour_env_overrides` | §7, §8 |
+| T3 | hive-pi: transport and RPC protocol | green | `hive-pi/tests/{client,frame_reader,state_machine,pipeline_inside,resume,ui_bridge}.rs`, `hive-testkit/tests/{fake_pi,fixtures}.rs` | `prompt_streams_events_and_get_state_answers`, `responses_are_correlated_by_id`, `provider_error_is_reported_with_reason`, `crash_ends_the_stream`, `spawn_arguments_follow_spec`, `reads_partial_lines_and_tolerates_crlf`, `prompt_to_agent_settled_yields_done_state`, `provider_quota_error_becomes_error_with_reason`; `pi/` fixtures | §5.1–5.5 |
+| T4 | hive-store: SQLite schema and repositories | green | `hive-store/tests/{store,busy_retry,history,modules,upgrade}.rs` | `migrations_run_twice_idempotently`, `wal_is_enabled`, `projects_crud`, `sessions_crud_and_filters`, `events_are_stored_per_session`, `tracker_writes_transitions`, `two_connections_retry_instead_of_failing_on_busy`, `history_filters_ordering_round_trip_and_duplicates`, `upgrade_from_schema_v1_preserves_data_and_adds_module_tables` (shared with T24) | §8 |
+| T5 | hive-ipc: daemon ↔ client protocol | green | `hive-ipc/tests/{methods,protocol,resync}.rs`, `hive-testkit/tests/fixtures.rs` | `methods_match_spec_section_6_1_exactly`, `event_names_match_spec_section_6_2_exactly`, `request_round_trips_as_one_line`, `crlf_is_accepted_when_reading`, `protocol_mismatch_is_refused`, `unknown_method_does_not_panic`, `seq_gap_requires_snapshot_resync`; `ipc/` fixtures | §6 |
+| T6 | hive-daemon: `hived` | green | `hive-daemon/tests/{e2e_fake_pi,session_methods,shutdown,binary,resume_flow}.rs` | `creates_session_over_unix_socket_and_streams_events`, `request_before_hello_is_rejected_and_hello_works`, `full_session_method_set_with_fake_pi`, `sigterm_stops_pi_children_and_removes_socket`, `resume_unknown_session_is_not_found`; scenarios `basic_run`, `slow_stream` | §4, §6, §14 |
+| T7 | CLI `hive-cli` | green | `hive-cli/tests/cli.rs` | `status_json_reports_daemon_not_running`, `up_status_down_lifecycle`, `send_without_daemon_fails_with_code_one`, `focus_writes_focus_file_for_known_session`, `sessions_and_projects_json_reflect_daemon_data`, `events_without_daemon_fails_with_not_running`; scenario `basic_run` | §6, §11 |
+| T8 | GUI skeleton (Iced window, projects, shortcuts, theme) | red skeleton `#[ignore = "blocked by T8"]` | `hive-ui/tests/gui_smoke.rs`, `hive-ui/tests/projects.rs` | `required_shortcuts_map_to_actions`, `headless_smoke_renders_nodes_without_window`, `empty_state_texts_are_non_empty_single_lines`, `scan_finds_git_repos_sorted`, `missing_project_is_invalid_and_missing_root_does_not_panic` | §12 |
+| T9 | Chat session | red skeleton `#[ignore = "blocked by T9"]` | `hive-ui/tests/chat.rs` | `basic_run_shows_assistant_message`, `slow_stream_deltas_in_order_and_cleared_after_end`, `inline_code_in_text_is_preserved_verbatim`, `tool_execution_creates_tool_card_with_summary_and_error_flag`, `queue_update_reflects_steer_and_follow_up_counts`, `compaction_start_and_end_toggle_compacting`; `pi/` fixtures | §3 UC-2, §5.3, §12 |
+| T10 | Multiple sessions per project | red skeleton `#[ignore = "blocked by T10"]` | `hive-ui/tests/sessions.rs` | `three_sessions_in_same_project_live_at_once`, `switching_active_tab_updates_active_session`, `state_updates_change_badges`, `counts_match_running_waiting_error_and_queued_states`, `closed_tab_is_removed` | §3 UC-3, §7, §12 |
+| T11 | History and resume | mixed | `hive-pi/tests/resume.rs`, `hive-ui/tests/history_view.rs`, `hive-daemon/tests/resume_flow.rs` | green: `spawn_options_resume_use_session_file`, `close_then_resume_preserves_history_and_messages`, `resume_unknown_session_is_not_found`, `session_file_helper_writes_a_resumable_session`; red: `parses_session_file_written_by_testkit`, `missing_session_file_is_unavailable`, `filters_by_project_and_state_combine`, `search_narrows_by_title_preset_model_and_id`; scenario `session_history` | §3 UC-7, §5.1, §6.1, §14 |
+| T12 | Waiting for user and confirmation dialogs | mixed | `hive-pi/tests/{ui_bridge,state_machine}.rs`, `hive-ui/tests/prompt_dialog.rs`, `hive-daemon/tests/ui_flow.rs` | green: `confirm_ui_request_waits_for_answer_and_finishes_done`, `select_ui_request_accepts_value_answer`; red: `fifo_queue_shows_head_and_rejects_unknown_answer`, `expire_before_deadline_keeps_requests_and_after_deadline_cancels_due_ones`, `all_dialog_methods_queue_and_map_to_waiting_user`, `confirm_dialog_renders_and_submits_confirmed_response`, `extension_ui_request_moves_to_waiting_user_and_back`; scenarios `ask_user`, `ask_user_select` | §3 UC-4, §5.4, §7 |
+| T13 | Notifications and status file | mixed | `hive-daemon/tests/notify.rs` | green: `status_file_serializes_with_exact_spec_schema`, `status_fixture_deserializes_and_round_trips`; red: `dedup_suppresses_within_window_and_allows_after`, `focus_suppresses_notification_for_active_session`, `orchestrated_done_aggregates_to_one_notification`, `write_status_file_is_atomic_and_leaves_no_temp_files`, `status_writer_throttles_and_replaces_content`; `bar/status.json` | §11 |
+| T14 | Subscription status | red skeleton `#[ignore = "blocked by T14"]` | `hive-core/tests/subs.rs`, `hive-daemon/tests/subs_status.rs`, `hive-ui/tests/subs_view.rs` | `parse_model_cache_reads_fixture`, `load_from_agent_dir_reads_active_fallback_and_checked_at`, `parse_auth_check_maps_readiness_states`, `subscache_throttles_checks_to_ttl_and_refresh_bypasses_it`, `subs_status_reports_active_fallback_and_provider_readiness`, `active_badge_is_red_on_quota_error_or_not_ready`; `subs/` fixtures | §3 UC-10, §10 |
+| T18 | Pipeline inside pi | red skeleton `#[ignore = "blocked by T18"]` | `hive-pi/tests/pipeline_inside.rs`, `hive-ui/tests/pipeline_view.rs` | `pipeline_fixture_yields_two_done_steps_and_approve_verdict`, `request_changes_fixture_yields_request_changes_verdict`, `extract_verdict_last_line_wins`, `preset_args_for_known_presets`, `pipeline_fixture_renders_two_step_stepper`, `approve_verdict_is_success`; `pi/pipeline_inside.jsonl`, `pi/pipeline_request_changes.jsonl` | §3 UC-6 (A), §5 |
+| T19 | Orchestration in the app | red skeleton `#[ignore = "blocked by T19"]` | `hive-core/tests/orchestrator.rs`, `hive-daemon/tests/orchestrator.rs` | `parse_numbered_plan_with_three_tasks_and_bodies`, `parse_plan_fallback_parses_bullets_and_headings`, `happy_path_three_tasks_reaches_done`, `failed_coder_is_recorded_without_aborting`, `two_request_changes_rounds_reuse_coder_sessions`, `third_request_changes_fails_with_max_fix_rounds_exceeded`, `happy_path_three_coders_then_approve`, `failed_coder_does_not_abort_run`; scenarios `basic_run`, `crash`, `review_approve`, `review_request_changes`, fixture `pi/plan_three_tasks.jsonl` | §3 UC-6 (B), §8.3 |
+| T20 | Parallel agents and subscriptions | red skeleton `#[ignore = "blocked by T20"]` | `hive-core/tests/scheduling.rs`, `hive-daemon/tests/concurrency.rs` | `six_submissions_with_limit_three_start_three_and_queue_three`, `on_finished_starts_next_queued_request_in_fifo_order`, `override_is_respected_and_unavailable_override_is_queued`, `planner_and_reviewer_prefer_active`, `coders_distribute_active_and_fallback_per_documented_rule`, `concurrency_limit_queues_extra_sessions_and_starts_them_after_slot_frees`; scenario `slow_stream` | §3 UC-3, §10, §13 |
+| T21 | Shell tab | red skeleton `#[ignore = "blocked by T21"]` | `hive-term/tests/terminal.rs`, `hive-ui/tests/terminal_view.rs` | `echo_pwd_prints_project_path`, `output_markers_arrive_in_order`, `resize_before_and_after_output_succeeds`, `close_kills_shell_and_its_children`, `drop_kills_shell_process`, `two_panes_are_independent`, `open_close_and_activate_update_state`, `tabs_remember_project_path_and_title` | §3 UC-9, §12 |
+| T22 | Omarchy bar widget | mixed | `hive-cli/tests/bar_widget.rs` | green: `bar_status_fixture_has_fields_the_widget_needs`; red: `bar_widget_plugin_dir_and_manifest_exist`, `bar_widget_qml_reads_status_and_focuses_session`, `bar_widget_hides_when_daemon_is_absent`, `bar_widget_passes_omarchy_look_plugin_check`; `bar/status.json` | §3 UC-8, §11 |
+| T23 | Packaging | red skeleton `#[ignore = "blocked by T23"]` | `hive-cli/tests/packaging.rs` | `systemd_unit_is_valid_and_has_no_secrets`, `desktop_entry_is_valid`, `icon_is_svg`, `pkgbuild_builds_and_packages_all_binaries`, `pkgbuild_passes_makepkg_printsrcinfo_when_available` | §4, §13, §17 |
+| T24 | Release | mixed | `hive-cli/tests/release.rs`, `hive-store/tests/upgrade.rs` | green: `license_is_mit`, `upgrade_from_schema_v1_preserves_data_and_adds_module_tables`; red: `readme_documents_install_and_limitations`, `architecture_doc_is_present`, `adr_directory_has_at_least_one_record`, `changelog_mentions_release_version_and_date`, `ci_workflow_runs_fmt_clippy_tests_and_build` | §15, §17 |
+| T72 | Module contract and registry | mixed | `hive-mod-api/tests/contract.rs`, `hive-mod-demo/tests/demo.rs`, `hive-store/tests/modules.rs`, `hive-daemon/tests/{modules_host,modules_cache,modules_e2e}.rs` | green: contract/registry/idempotency tests (`registry_register_get_and_enabled_order`, `idempotency_key_is_stable_and_distinct`), `migrations_v2_run_and_are_idempotent`, `module_actions_have_unique_idempotency_index`, `demo.rs` suite; red: `panicking_module_fetch_is_isolated_and_empty_registry_is_empty`, `hanging_module_fetch_times_out_within_deadline`, `unavailable_health_surfaces_in_module_list`, `refresh_stores_demo_items_and_items_reads_them_back`, `failing_module_returns_stale_cached_snapshot_and_reports_error`, `modules_list_items_item_and_configure_over_ipc` | §9.1, §9.2, §13, §14 |
+| T73 | Demo module and universal source tab | mixed | `hive-mod-demo/tests/demo.rs`, `hive-daemon/tests/modules_e2e.rs`, `hive-ui/tests/modules_view.rs` | green: `demo.rs` suite (`fetch_returns_all_fixture_items`, `all_write_actions_require_confirmation`, `demo_error_perform_fails`), `kernel_does_not_branch_on_demo_module_id`; red: `demo_module_items_contract`, `demo_items_render_in_groups_and_preserve_order`, `run_agent_prompt_contains_item_context`, `module_error_is_isolated_per_tab`, `item_row_exposes_module_action_specs`; `modules/demo_items.json` | §3 UC-5, §9.1, §9.3, §12 |
+| T74 | Confirmed actions (shared policy) | red skeleton `#[ignore = "blocked by T74"]` | `hive-daemon/tests/{modules_action_queue,modules_e2e}.rs`, `hive-ui/tests/action_dialog.rs` | `rate_limit_pauses_after_sixty_actions_until_next_minute`, `rejected_action_is_skipped_and_never_calls_perform`, `dry_run_never_records_done_and_does_not_mutate_module_state`, `duplicate_idempotency_key_does_not_call_perform_twice`, `actions_execute_in_submit_order`, `modules_act_dry_run_errors_and_degradation`, `comment_action_requires_text_and_validates`, `dry_run_preview_shows_payload_and_never_becomes_done`, `cancel_yields_cancelled_and_never_done` | §3 UC-5, §9.2, §9.3 |
+
+T25–T35 are v1.1 (`docs/plan-v1.1.md`) and are out of scope of this suite.
+
+## Known gaps and deliberately deferred
+
+- **Headless Iced rendering**: `hive-ui` has no iced dependency in wave 2; view models
+  are tested directly. `headless_smoke_renders_nodes_without_window` in
+  `hive-ui/tests/gui_smoke.rs` is a red skeleton for T8 and only checks the node count
+  once real Iced rendering is wired in M2.
+- **`iced_term` / PTY behaviour of T21**: `hive-term` currently only contains the API
+  surface and `todo!("T21: ...")` stubs. Real PTY spawning, resizing, process-group
+  cleanup and `iced_term` integration are specified but not implemented yet; all
+  `hive-term/tests/terminal.rs` and `hive-ui/tests/terminal_view.rs` tests are red.
+- **External tool checks**: `bar_widget_passes_omarchy_look_plugin_check` and
+  `pkgbuild_passes_makepkg_printsrcinfo_when_available` skip their external command
+  assertion when `omarchy` / `makepkg` is not installed, so the packaging suite still
+  passes on minimal machines.
+- **Soak test**: the 2-hour, 8-session soak from spec §13/§15 is T27 (v1.1) and is not
+  part of `cargo test`; `scripts/soak.sh` is the standalone helper.
+- **Real pi smoke tests**: creating a session, prompting, answering a UI request,
+  stopping and resuming against the real `pi` are a manual checklist before release
+  (spec §15); all automated integration tests use fake-pi.
+- **Tracker modules Nexus/Trello**: only fixture payloads (`fixtures/nexus/`,
+  `fixtures/trello/`) exist in v1; the real modules are v1.1 (T75–T77).
+- **T25–T35** are v1.1 and intentionally have no skeletons in this suite until that
+  plan is started.
+
+## Adding a test for a new task
+
+1. Create or append the test in the owning crate's `tests/` directory, or in the
+   crate that owns the contract (see the layers table above).
+2. Add the API surface in the owning crate with a stub containing
+   `todo!("Tn: ...")` (or a minimal placeholder) so the workspace still compiles.
+3. Mark the test:
+   ```rust
+   #[test]
+   #[ignore = "blocked by Tn"]
+   ```
+   Keep the test body asserting the real spec behaviour so it turns green unchanged
+   when the stub is implemented.
+4. If the test needs a new fake-pi scenario or JSON fixture, add it under
+   `crates/hive-testkit/fixtures/` (scenario files under `scenarios/`, event streams
+   under `pi/`) and expose/use it via `hive-testkit` helpers.
+5. Update the task → tests table in this file. If the task id is new, add it to the
+   `tasks` list at the top of `scripts/test-spec.sh` so the per-task summary groups
+   its tests correctly.
+6. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo test --workspace` and `scripts/test-spec.sh`.

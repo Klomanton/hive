@@ -13,4 +13,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+hive-testkit = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }

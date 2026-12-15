@@ -1,0 +1,10 @@
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"tool_execution_start","toolCallId":"call-1","toolName":"subagent","args":{"agent":"coder","title":"Implement feature"}}
+{"type":"tool_execution_end","toolCallId":"call-1","toolName":"subagent","result":{"agent":"coder","summary":"implemented"},"isError":false,"durationMs":1200}
+{"type":"tool_execution_start","toolCallId":"call-2","toolName":"subagent","args":{"agent":"reviewer","title":"Review changes"}}
+{"type":"tool_execution_end","toolCallId":"call-2","toolName":"subagent","result":{"agent":"reviewer","summary":"needs fixes"},"isError":false,"durationMs":800}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Review comments:\n- Fix the edge case in the parser\n- Add a regression test\nVERDICT: REQUEST_CHANGES\n"}],"stopReason":"stop","timestamp":1765000000002}}
+{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Review comments:\n- Fix the edge case in the parser\n- Add a regression test\nVERDICT: REQUEST_CHANGES\n"}],"stopReason":"stop","timestamp":1765000000002},"toolResults":[]}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

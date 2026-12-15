@@ -4,7 +4,7 @@ use hive_core::{Project, SessionId, SessionState, SessionSummary};
 use hive_store::{open, open_with_busy_retry, SessionFilter};
 
 /// Spec §14: two connections must retry `SQLITE_BUSY` with backoff for up to 2 s instead of
-/// losing session writes (T4). Red skeleton until T4.
+/// losing session writes (T4).
 #[test]
 fn two_connections_retry_instead_of_failing_on_busy() {
     let dir = tempfile::tempdir().expect("tempdir");

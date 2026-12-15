@@ -17,7 +17,7 @@ fn fixture_events(name: &str) -> Vec<Event> {
 }
 
 /// Spec §7: `agent_start` makes the session `running`, and only `agent_settled` makes it `done`.
-/// `agent_end` must not be treated as completion (T3). Red skeleton.
+/// `agent_end` must not be treated as completion (T3).
 #[test]
 fn prompt_to_agent_settled_yields_done_state() {
     let events = fixture_events("basic_run");
@@ -66,7 +66,7 @@ fn extension_ui_request_moves_to_waiting_user_and_back() {
 }
 
 /// Spec §5.5 and UC-10: a provider quota error ends the run as `error` with a human-readable
-/// reason (T3). Red skeleton.
+/// reason (T3).
 #[test]
 fn provider_quota_error_becomes_error_with_reason() {
     let events = fixture_events("quota_error");

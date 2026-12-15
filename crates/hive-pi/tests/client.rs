@@ -192,3 +192,122 @@ fn spawn_arguments_follow_spec() {
         .any(|w| w == ["--session", "/tmp/sessions/s.jsonl"]));
     assert!(!args.iter().any(|arg| arg == "--session-id"));
 }
+
+#[test]
+fn steer_follow_up_and_abort_commands_and_clean_shutdown() {
+    let (mut client, _dir) = client_for("basic_run");
+
+    let steer = client
+        .request(Command::Steer {
+            message: "focus on tests".to_owned(),
+            images: None,
+        })
+        .expect("steer");
+    assert_eq!(steer["disposition"], "queued");
+
+    let follow_up = client
+        .request(Command::FollowUp {
+            message: "then summarize".to_owned(),
+            images: None,
+        })
+        .expect("follow_up");
+    assert_eq!(follow_up["disposition"], "queued");
+
+    let abort = client.request(Command::Abort).expect("abort");
+    assert!(abort.is_null(), "abort has no data, got {abort}");
+
+    let status = client.shutdown().expect("shutdown");
+    assert!(status.success(), "fake-pi exit: {status}");
+}
+
+#[test]
+fn model_thinking_and_metadata_commands() {
+    let (mut client, _dir) = client_for("basic_run");
+
+    let model = client
+        .request(Command::set_model("test-provider", "test-model"))
+        .expect("set_model");
+    assert_eq!(model["provider"], "test-provider");
+    assert_eq!(model["id"], "test-model");
+
+    client
+        .request(Command::set_thinking_level("low"))
+        .expect("set_thinking_level");
+
+    let new_session = client.request(Command::NewSession).expect("new_session");
+    assert_eq!(new_session["cancelled"], false);
+
+    let messages = client.request(Command::GetMessages).expect("get_messages");
+    assert!(messages["messages"].is_array(), "messages = {messages}");
+
+    let stats = client
+        .request(Command::GetSessionStats)
+        .expect("get_session_stats");
+    assert_eq!(stats["sessionId"], "fake-session-id");
+    assert!(stats["sessionFile"].as_str().is_some(), "stats = {stats}");
+
+    let models = client
+        .request(Command::GetAvailableModels)
+        .expect("get_available_models");
+    assert!(models["models"].is_array(), "models = {models}");
+
+    let status = client.shutdown().expect("shutdown");
+    assert!(status.success(), "fake-pi exit: {status}");
+}
+
+#[test]
+fn scenario_messages_models_and_stats_are_returned() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let scenario_path = dir.path().join("metadata.json");
+    let messages = json!([
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello from scenario"}],
+            "timestamp": 1765000000000i64
+        }
+    ]);
+    let models = json!([{"id": "test-model", "provider": "test-provider"}]);
+    std::fs::write(
+        &scenario_path,
+        serde_json::to_string_pretty(&json!({
+            "name": "metadata",
+            "messages": messages,
+            "models": models,
+            "stats": {"totalTokens": 42},
+            "prompt": []
+        }))
+        .expect("serialize scenario"),
+    )
+    .expect("write scenario");
+
+    let options = SpawnOptions {
+        binary: binary_path().expect("fake-pi binary"),
+        cwd: dir.path().to_path_buf(),
+        extra_args: vec![
+            "--scenario".to_owned(),
+            scenario_path.to_string_lossy().into_owned(),
+        ],
+        ..SpawnOptions::default()
+    };
+    let mut client = PiClient::spawn(&options).expect("spawn fake-pi");
+
+    let actual_messages = client.request(Command::GetMessages).expect("get_messages");
+    assert_eq!(actual_messages["messages"], messages);
+
+    let actual_models = client
+        .request(Command::GetAvailableModels)
+        .expect("get_available_models");
+    assert_eq!(actual_models["models"], models);
+
+    let actual_stats = client
+        .request(Command::GetSessionStats)
+        .expect("get_session_stats");
+    assert_eq!(actual_stats["totalTokens"], 42);
+    assert_eq!(actual_stats["sessionId"], "fake-session-id");
+    assert!(actual_stats["sessionFile"].as_str().is_some());
+
+    let status = client.shutdown().expect("shutdown");
+    assert!(status.success(), "fake-pi exit: {status}");
+}

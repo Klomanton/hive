@@ -6,6 +6,7 @@
 pub mod error;
 pub mod events;
 pub mod migrations;
+pub mod modules;
 pub mod projects;
 pub mod sessions;
 pub mod tracker;
@@ -18,6 +19,10 @@ use rusqlite::OpenFlags;
 pub use error::StoreError;
 pub use events::StoredEvent;
 pub use migrations::SCHEMA_VERSION;
+pub use modules::{
+    ModuleActionStatus, ModuleRecord, NewModuleAction, StoredModuleAction,
+    UnknownModuleActionStatus,
+};
 pub use sessions::SessionFilter;
 pub use tracker::{NewTrackerWrite, TrackerWrite, TrackerWriteStatus};
 
@@ -145,6 +150,67 @@ impl Store {
         limit: Option<u32>,
     ) -> Result<Vec<StoredEvent>, StoreError> {
         events::list_for_session(&self.conn, session_id, limit)
+    }
+
+    // -- modules --------------------------------------------------------------------------
+
+    pub fn upsert_module(&self, module: &ModuleRecord) -> Result<(), StoreError> {
+        modules::upsert_module(&self.conn, module)
+    }
+
+    pub fn modules(&self) -> Result<Vec<ModuleRecord>, StoreError> {
+        modules::list_modules(&self.conn)
+    }
+
+    pub fn list_modules(&self) -> Result<Vec<ModuleRecord>, StoreError> {
+        modules::list_modules(&self.conn)
+    }
+
+    pub fn set_module_last_error(
+        &self,
+        id: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        modules::set_module_last_error(&self.conn, id, last_error)
+    }
+
+    pub fn set_module_enabled(&self, id: &str, enabled: bool) -> Result<(), StoreError> {
+        modules::set_module_enabled(&self.conn, id, enabled)
+    }
+
+    pub fn replace_module_items(
+        &self,
+        module: &str,
+        items: &[(String, serde_json::Value)],
+        fetched_at: i64,
+    ) -> Result<(), StoreError> {
+        modules::replace_module_items(&self.conn, module, items, fetched_at)
+    }
+
+    pub fn module_items(
+        &self,
+        module: &str,
+    ) -> Result<Vec<(String, serde_json::Value)>, StoreError> {
+        modules::module_items(&self.conn, module)
+    }
+
+    pub fn module_items_fetched_at(&self, module: &str) -> Result<Option<i64>, StoreError> {
+        modules::module_items_fetched_at(&self.conn, module)
+    }
+
+    pub fn record_module_action(&self, action: &NewModuleAction) -> Result<i64, StoreError> {
+        modules::record_module_action(&self.conn, action)
+    }
+
+    pub fn module_action(&self, id: i64) -> Result<Option<StoredModuleAction>, StoreError> {
+        modules::module_action(&self.conn, id)
+    }
+
+    pub fn module_actions(
+        &self,
+        module: Option<&str>,
+    ) -> Result<Vec<StoredModuleAction>, StoreError> {
+        modules::module_actions(&self.conn, module)
     }
 
     // -- tracker writes -------------------------------------------------------------------

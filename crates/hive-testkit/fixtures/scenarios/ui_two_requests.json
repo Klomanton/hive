@@ -1,0 +1,27 @@
+{
+  "name": "ui_two_requests",
+  "state": {},
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "ui_request", "request": {
+      "type": "extension_ui_request",
+      "id": "ui-a",
+      "method": "confirm",
+      "title": "First confirmation",
+      "message": "Proceed with A?",
+      "timeout": 5000
+    }},
+    {"kind": "ui_request", "request": {
+      "type": "extension_ui_request",
+      "id": "ui-b",
+      "method": "confirm",
+      "title": "Second confirmation",
+      "message": "Proceed with B?",
+      "timeout": 5000
+    }},
+    {"kind": "wait_response", "timeout_ms": 5000},
+    {"kind": "wait_response", "timeout_ms": 5000},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

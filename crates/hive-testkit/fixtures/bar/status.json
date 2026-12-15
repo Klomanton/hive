@@ -1,0 +1,15 @@
+{
+  "updated_at": 1765000000,
+  "daemon": {"pid": 12345, "version": "0.1.0"},
+  "counts": {"running": 2, "waiting": 1, "error": 0, "queued": 0},
+  "sessions": [
+    {"id": "s-wait", "project": "salistica", "title": "Фикс ПВЗ", "state": "waiting_user", "since": 1764999990},
+    {"id": "s-run-1", "project": "salistica", "title": "Прогон тестов", "state": "running", "since": 1764999980},
+    {"id": "s-run-2", "project": "hive", "title": "Уведомления", "state": "running", "since": 1764999995}
+  ],
+  "subs": {
+    "active": {"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
+    "fallback": {"provider": "qwen-token-plan-individual", "model": "deepseek-v4.1-flash-1017"},
+    "checked_at": 1764999000
+  }
+}

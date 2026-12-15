@@ -1,0 +1,246 @@
+[
+  {
+    "id": "demo-1",
+    "title": "Wire module tab into workspace",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "core"
+    ],
+    "updatedAt": 1767000000,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-2",
+    "title": "Add module item cache migration",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "ui",
+      "modules"
+    ],
+    "updatedAt": 1767003600,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26502",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-3",
+    "title": "Review action confirmation dialog",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "backend"
+    ],
+    "updatedAt": 1767007200,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-4",
+    "title": "Fix session restart on daemon reload",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "tests"
+    ],
+    "updatedAt": 1767010800,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26504",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-5",
+    "title": "Document idempotency key format",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "docs"
+    ],
+    "updatedAt": 1767014400,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-6",
+    "title": "Polish pipeline stepper spacing",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "infra"
+    ],
+    "updatedAt": 1767018000,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26506",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-7",
+    "title": "Handle quota error banner",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "bug"
+    ],
+    "updatedAt": 1767021600,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-8",
+    "title": "Investigate stale subscription cache",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "core"
+    ],
+    "updatedAt": 1767025200,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26508",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-9",
+    "title": "Add tracker write audit list",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "ui",
+      "modules"
+    ],
+    "updatedAt": 1767028800,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-10",
+    "title": "Ship demo module fixture",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "backend"
+    ],
+    "updatedAt": 1767032400,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26510",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-11",
+    "title": "Check notification focus detection",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "tests"
+    ],
+    "updatedAt": 1767036000,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-12",
+    "title": "Refine terminal resize handling",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "docs"
+    ],
+    "updatedAt": 1767039600,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26512",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-13",
+    "title": "Tune SQLite busy retry backoff",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "infra"
+    ],
+    "updatedAt": 1767043200,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-14",
+    "title": "Verify event resync sequence",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "bug"
+    ],
+    "updatedAt": 1767046800,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26514",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-15",
+    "title": "Clean up config secret validation",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "core"
+    ],
+    "updatedAt": 1767050400,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-16",
+    "title": "Prepare release checklist",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "ui",
+      "modules"
+    ],
+    "updatedAt": 1767054000,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26516",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-17",
+    "title": "Cover module action rate limiting",
+    "subtitle": "salistica",
+    "state": "in_progress",
+    "labels": [
+      "backend"
+    ],
+    "updatedAt": 1767057600,
+    "url": null,
+    "truncatedGroup": true
+  },
+  {
+    "id": "demo-18",
+    "title": "Test scheduler overlap guard",
+    "subtitle": "infra",
+    "state": "review",
+    "labels": [
+      "tests"
+    ],
+    "updatedAt": 1767061200,
+    "url": "https://nexus.dnt-digital.ru/tracker/task/26518",
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-19",
+    "title": "Validate path expansion edge cases",
+    "subtitle": "hive",
+    "state": "todo",
+    "labels": [
+      "docs"
+    ],
+    "updatedAt": 1767064800,
+    "url": null,
+    "truncatedGroup": false
+  },
+  {
+    "id": "demo-error",
+    "title": "Intentional failure probe",
+    "subtitle": "infra",
+    "state": "todo",
+    "labels": [
+      "error",
+      "degradation"
+    ],
+    "updatedAt": 1767068400,
+    "url": null,
+    "truncatedGroup": false
+  }
+]

@@ -1,7 +1,7 @@
 use hive_ipc::{ErrorCode, SeqGuard};
 
 /// Spec §6: a skipped `seq` means the client has missed events and must refetch
-/// `state.snapshot` before applying further ones (T5). Red skeleton until T5.
+/// `state.snapshot` before applying further ones (T5).
 #[test]
 fn seq_gap_requires_snapshot_resync() {
     let mut guard = SeqGuard::new();

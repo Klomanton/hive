@@ -61,8 +61,46 @@ CREATE INDEX IF NOT EXISTS idx_events_session_ts
     ON events(session_id, ts);
 "#;
 
+/// Migration applied for schema version 2: external source modules, item cache and action audit.
+pub const MIGRATION_002: &str = r#"
+CREATE TABLE IF NOT EXISTS modules(
+    id         TEXT PRIMARY KEY,
+    version    TEXT,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    config     TEXT,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS module_items(
+    module     TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY(module, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS module_actions(
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    module          TEXT NOT NULL,
+    item_id         TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    idempotency_key TEXT,
+    request         TEXT,
+    response        TEXT,
+    ts              INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_module_items_module_fetched
+    ON module_items(module, fetched_at);
+CREATE INDEX IF NOT EXISTS idx_module_actions_module_item_ts
+    ON module_actions(module, item_id, ts);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_module_actions_idempotency_key
+    ON module_actions(idempotency_key) WHERE idempotency_key IS NOT NULL;
+"#;
+
 /// Ordered, additive migrations. Index in this slice is the schema version.
-pub const MIGRATIONS: &[&str] = &[MIGRATION_001];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_001, MIGRATION_002];
 
 /// Schema version produced by all migrations.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

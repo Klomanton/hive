@@ -1,0 +1,3 @@
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Run `cargo test --workspace` before pushing."}],"stopReason":"stop","timestamp":1765000000002}}
+{"type":"agent_settled","aborted":false}

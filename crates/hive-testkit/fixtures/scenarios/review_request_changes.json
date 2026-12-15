@@ -1,0 +1,19 @@
+{
+  "name": "review_request_changes",
+  "state": {
+    "thinkingLevel": "high",
+    "sessionName": "reviewer request changes",
+    "messageCount": 2
+  },
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "user", "content": "Review the integrated changes", "timestamp": 1765000000200}}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "user", "content": "Review the integrated changes", "timestamp": 1765000000200}}},
+    {"kind": "event", "event": {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending", "timestamp": 1765000000201}}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Task 2 needs more test coverage.\nPlease fix the parser edge case.\nVERDICT: REQUEST_CHANGES"}], "stopReason": "stop", "timestamp": 1765000000202}}},
+    {"kind": "event", "event": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Task 2 needs more test coverage.\nPlease fix the parser edge case.\nVERDICT: REQUEST_CHANGES"}], "stopReason": "stop", "timestamp": 1765000000202}, "toolResults": []}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

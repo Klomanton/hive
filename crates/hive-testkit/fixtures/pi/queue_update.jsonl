@@ -1,0 +1,4 @@
+{"type":"agent_start"}
+{"type":"queue_update","steering":[{"text":"steer"}],"followUp":[{"text":"one"},{"text":"two"}]}
+{"type":"queue_update","steering":[],"followUp":[]}
+{"type":"agent_settled","aborted":true}

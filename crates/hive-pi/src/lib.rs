@@ -6,11 +6,14 @@
 pub mod client;
 pub mod command;
 pub mod event;
+pub mod pipeline_inside;
 pub mod protocol;
+pub mod resume;
 pub mod spawn;
 pub mod state;
 pub mod transport;
 pub mod ui;
+pub mod ui_bridge;
 
 pub use client::PiClient;
 pub use command::{Command, ALLOWED_COMMANDS};

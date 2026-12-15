@@ -8,6 +8,10 @@ members = [
     "crates/hive-daemon",
     "crates/hive-cli",
     "crates/hive-testkit",
+    "crates/hive-mod-api",
+    "crates/hive-mod-demo",
+    "crates/hive-ui",
+    "crates/hive-term",
 ]
 
 [workspace.package]
@@ -21,6 +25,8 @@ hive-ipc = { path = "crates/hive-ipc" }
 hive-pi = { path = "crates/hive-pi" }
 hive-store = { path = "crates/hive-store" }
 hive-testkit = { path = "crates/hive-testkit" }
+hive-mod-api = { path = "crates/hive-mod-api" }
+hive-mod-demo = { path = "crates/hive-mod-demo" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

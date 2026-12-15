@@ -1,0 +1,14 @@
+{
+  "name": "session_history",
+  "state": {},
+  "messages": [
+    {"role": "user", "content": "Hello", "timestamp": 1765000000000},
+    {"role": "assistant", "content": [{"type": "text", "text": "Hi there"}], "stopReason": "stop", "timestamp": 1765000000001}
+  ],
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Reply"}], "stopReason": "stop", "timestamp": 1765000000002}}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}

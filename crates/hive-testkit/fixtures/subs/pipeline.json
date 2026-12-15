@@ -1,0 +1,16 @@
+{
+  "providers": [
+    {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash"
+    },
+    {
+      "provider": "qwen-token-plan-individual",
+      "model": "deepseek-v4.1-flash-1017"
+    }
+  ],
+  "fallback": {
+    "provider": "qwen-token-plan-individual",
+    "model": "deepseek-v4.1-flash-1017"
+  }
+}

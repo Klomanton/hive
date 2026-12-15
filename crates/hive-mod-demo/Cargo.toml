@@ -1,0 +1,16 @@
+[package]
+name = "hive-mod-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hive demo module used by tests"
+
+[dependencies]
+hive-mod-api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+hive-testkit = { workspace = true }
+tempfile = { workspace = true }

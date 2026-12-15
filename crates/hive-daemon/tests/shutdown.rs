@@ -5,21 +5,14 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hive_ipc::{decode_line, encode_line, HelloParams, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::{binary_path, scenario_path};
+use hive_testkit::{binary_path, scenario_path, SandboxEnv};
 use serde_json::{json, Value};
 
 /// T6 / A-4: SIGTERM to `hived` terminates pi children and removes the socket.
 #[test]
 fn sigterm_stops_pi_children_and_removes_socket() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path();
-    let runtime = root.join("run");
-    let data = root.join("data");
-    let state = root.join("state");
-    let config = root.join("config");
-    for path in [&runtime, &data, &state, &config] {
-        std::fs::create_dir_all(path).expect("create dir");
-    }
+    let env = SandboxEnv::new();
+    let config = env.config_dir();
     let scenario = scenario_path("slow_stream");
     let fake_pi = binary_path().expect("fake-pi binary");
     std::fs::write(
@@ -32,16 +25,12 @@ fn sigterm_stops_pi_children_and_removes_socket() {
     )
     .expect("write config");
 
-    let socket = runtime.join("hived.sock");
+    let socket = env.socket_file();
     let mut daemon: Child = Command::new(env!("CARGO_BIN_EXE_hived"))
         .arg("--socket")
         .arg(&socket)
         .arg("--db")
-        .arg(data.join("hive.db"))
-        .env("HIVE_RUNTIME_DIR", &runtime)
-        .env("HIVE_DATA_DIR", &data)
-        .env("HIVE_STATE_DIR", &state)
-        .env("HIVE_CONFIG_DIR", &config)
+        .arg(env.db_file())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -75,7 +64,7 @@ fn sigterm_stops_pi_children_and_removes_socket() {
         "c1",
         "sessions.create",
         json!({
-            "project": root.to_string_lossy(),
+            "project": env.root().to_string_lossy(),
             "model": "fake/model",
             "thinking": "high",
             "initial_prompt": "stream slowly",

@@ -98,3 +98,52 @@ token = ""
     .expect("empty secret value is allowed");
     assert_eq!(config.general.max_concurrent_sessions, 3);
 }
+
+#[test]
+fn module_defaults_match_spec_8_3() {
+    let config = Config::default();
+    assert_eq!(config.modules.enabled, vec!["demo".to_owned()]);
+    assert_eq!(config.modules.demo.items_per_refresh, 20);
+}
+
+#[test]
+fn parses_modules_section() {
+    let config = Config::parse(
+        r#"
+[modules]
+enabled = ["demo"]
+
+[modules.demo]
+items_per_refresh = 20
+"#,
+    )
+    .expect("modules config parses");
+    assert_eq!(config.modules.enabled, vec!["demo".to_owned()]);
+    assert_eq!(config.modules.demo.items_per_refresh, 20);
+
+    // Partial module configs keep module defaults.
+    let partial = Config::parse(
+        r#"
+[modules]
+enabled = ["demo", "other"]
+"#,
+    )
+    .expect("partial modules config parses");
+    assert_eq!(
+        partial.modules.enabled,
+        vec!["demo".to_owned(), "other".to_owned()]
+    );
+    assert_eq!(partial.modules.demo.items_per_refresh, 20);
+}
+
+#[test]
+fn rejects_secret_key_inside_modules_table() {
+    let err = Config::parse(
+        r#"
+[modules.demo]
+api_key = "x"
+"#,
+    )
+    .expect_err("secret key in module section must be rejected");
+    assert!(err.to_string().contains("api_key"));
+}

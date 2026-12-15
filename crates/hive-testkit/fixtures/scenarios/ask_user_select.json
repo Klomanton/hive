@@ -1,0 +1,21 @@
+{
+  "name": "ask_user_select",
+  "state": {},
+  "prompt": [
+    {"kind": "event", "event": {"type": "agent_start"}},
+    {"kind": "event", "event": {"type": "turn_start"}},
+    {"kind": "ui_request", "request": {
+      "type": "extension_ui_request",
+      "id": "ui-sel-1",
+      "method": "select",
+      "title": "Pick an option",
+      "options": ["Alpha", "Beta"],
+      "timeout": 5000
+    }},
+    {"kind": "wait_response", "timeout_ms": 5000},
+    {"kind": "event", "event": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Selected"}], "stopReason": "stop", "timestamp": 1765000000100}}},
+    {"kind": "event", "event": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Selected"}], "stopReason": "stop", "timestamp": 1765000000100}, "toolResults": []}},
+    {"kind": "event", "event": {"type": "agent_end", "messages": [], "willRetry": false}},
+    {"kind": "event", "event": {"type": "agent_settled", "aborted": false}}
+  ]
+}
