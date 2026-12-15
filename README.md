@@ -7,12 +7,33 @@ confirmed writes.
 **Status: pre-alpha.** M0, M1 and M2 are implemented: the Rust workspace, the SQLite store, the pi
 RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event
 stream with `seq`, graceful shutdown), the `hive-cli` client (`up`, `down`, `status`, `projects`,
-`sessions`, `send`, `focus`, `events`) and the `hive` GUI binary (Iced 0.14 window with project
-panel, session tabs, native markdown chat with tool cards, history page and resume) on top of
-`hived`/`hive-cli`. The GUI binary is `hive` (its crate is `hive-ui`, which holds the view models;
-the binary is not named `hive-ui`), and the daemon binary is `hived`. The v1 test suite for the
-remaining tasks (M3–M6 and T72–T74) still exists as red specification skeletons
-(`#[ignore = "blocked by Tn"]`); next is M3 (statuses, notifications, subscriptions).
+`sessions`, `send`, `focus`, `events`) and the `hive` GUI binary on top of `hived`/`hive-cli`. The
+GUI binary is `hive` (its crate is `hive-ui`, which holds the view models; the binary is not named
+`hive-ui`), and the daemon binary is `hived`.
+
+The M2 GUI (Iced 0.14) provides:
+
+- project panel with add/remove, missing-directory marker and a per-project session tree, plus a
+  Ctrl+P project palette with filter and keyboard selection;
+- session tabs with status badges and counts, a New session button (Ctrl+N), and close
+  confirmation for live pi states (`Starting`, `Waiting user`, `Running`, `Compacting`);
+- native markdown chat with tool cards, chronological timeline ordering, streaming text that
+  settles on `text_end` / `agent_settled` / session-state transitions, steer/follow-up queue,
+  model and thinking-level pickers, and a Stop action while a run is active;
+- empty states for no projects and no sessions, and a pi-missing banner when the configured
+  binary cannot be found;
+- history page with search and project/state filters, resume of closed sessions with restored
+  messages (also when opening an existing daemon session), and a one-line marker when the pi
+  session file is missing (the tab still opens with an empty chat);
+- one-line status area with expandable error details (`Details`), link clicks restricted to
+  `http`/`https` and opened via `xdg-open`, and a cached light/dark theme toggle that follows the
+  current Omarchy palette;
+- daemon event subscription with seq-gap resync (`state.snapshot` + resubscribe from the snapshot
+  `seq`, no duplicate messages), throttled reconnects, and a local-mode fallback status line when
+  `hived` is not running.
+
+The v1 test suite for the remaining tasks (M3–M6 and T72–T74) still exists as red specification
+skeletons (`#[ignore = "blocked by Tn"]`); next is M3 (statuses, notifications, subscriptions).
 
 ## Documents
 
