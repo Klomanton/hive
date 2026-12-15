@@ -4,7 +4,7 @@ use iced::widget::{column, container, scrollable, text};
 use iced::{Element, Length, Theme};
 
 use crate::app::Message;
-use crate::chat::ChatModel;
+use crate::chat::{ChatModel, TimelineEntry, TimelineIndicator};
 use crate::i18n;
 use crate::views::{input, message, model_picker};
 
@@ -27,15 +27,30 @@ pub fn view<'a>(model: &'a ChatModel, input_text: &'a str, theme: &Theme) -> Ele
     .into()
 }
 
-/// Renders only the scrollable timeline entries of a session.
+/// Renders only the scrollable timeline entries of a session in chronological order.
 pub fn timeline<'a>(model: &'a ChatModel, theme: &Theme) -> Element<'a, Message> {
     let mut entries = column![].spacing(8).width(Length::Fill);
 
     let messages = model.messages();
     let parsed = model.message_markdown();
-    for (index, chat_message) in messages.iter().enumerate() {
-        let items = parsed.get(index).map(Vec::as_slice).unwrap_or(&[]);
-        entries = entries.push(message::view(chat_message, items, theme));
+    let cards = model.tool_cards();
+    for entry in model.timeline() {
+        match *entry {
+            TimelineEntry::Message(index) => {
+                if let Some(chat_message) = messages.get(index) {
+                    let items = parsed.get(index).map(Vec::as_slice).unwrap_or(&[]);
+                    entries = entries.push(message::view(chat_message, items, theme));
+                }
+            }
+            TimelineEntry::ToolCard(index) => {
+                if let Some(card) = cards.get(index) {
+                    entries = entries.push(message::tool_card(card));
+                }
+            }
+            TimelineEntry::Indicator(TimelineIndicator::Compacting) => {
+                entries = entries.push(text(i18n::COMPACTING).size(12));
+            }
+        }
     }
 
     if !model.streaming_text().is_empty() {
@@ -44,14 +59,6 @@ pub fn timeline<'a>(model: &'a ChatModel, theme: &Theme) -> Element<'a, Message>
             model.streaming_markdown(),
             theme,
         ));
-    }
-
-    for card in model.tool_cards() {
-        entries = entries.push(message::tool_card(card));
-    }
-
-    if model.is_compacting() {
-        entries = entries.push(text(i18n::COMPACTING).size(12));
     }
 
     let (steering, follow_up) = model.queue_counts();
@@ -66,7 +73,7 @@ pub fn timeline<'a>(model: &'a ChatModel, theme: &Theme) -> Element<'a, Message>
         );
     }
 
-    if messages.is_empty() && model.streaming_text().is_empty() && model.tool_cards().is_empty() {
+    if model.timeline().is_empty() && model.streaming_text().is_empty() {
         entries = entries.push(text(i18n::CHAT_EMPTY).size(14));
     }
 

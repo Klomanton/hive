@@ -1,5 +1,6 @@
-//! Left projects panel: scanned project folders, selection, add/remove and empty state.
+//! Left projects panel: scanned project folders, per-project sessions, add/remove and empty states.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
@@ -8,12 +9,25 @@ use iced::{Alignment, Element, Length, Theme};
 use crate::app::Message;
 use crate::i18n;
 use crate::projects::ProjectList;
+use crate::sessions::{ProjectSessions, SessionTab};
+use crate::views::status_badge;
 
-/// Renders the projects panel.
+/// Renders the projects panel without session groups.
 pub fn view<'a>(
     projects: &'a ProjectList,
     selected: Option<&'a Path>,
     project_input: Option<&'a str>,
+) -> Element<'a, Message> {
+    view_with_sessions(projects, selected, project_input, None, None)
+}
+
+/// Renders the projects panel with sessions grouped per project (spec §12).
+pub fn view_with_sessions<'a>(
+    projects: &'a ProjectList,
+    selected: Option<&'a Path>,
+    project_input: Option<&'a str>,
+    sessions: Option<&'a ProjectSessions>,
+    active_session: Option<&'a str>,
 ) -> Element<'a, Message> {
     let header = row![
         text(i18n::PROJECTS_TITLE).size(18),
@@ -24,7 +38,8 @@ pub fn view<'a>(
     .align_y(Alignment::Center);
 
     let mut entries = column![].spacing(4);
-    if projects.entries().is_empty() {
+    let mut listed_paths = BTreeSet::new();
+    if projects.entries().is_empty() && sessions.is_none_or(|groups| groups.project_count() == 0) {
         entries = entries.push(
             container(text(i18n::EMPTY_NO_PROJECTS))
                 .padding(8)
@@ -32,6 +47,7 @@ pub fn view<'a>(
         );
     } else {
         for entry in projects.entries() {
+            listed_paths.insert(entry.path.clone());
             let is_selected = selected == Some(entry.path.as_path());
             let label = if entry.valid {
                 entry.name.clone()
@@ -51,7 +67,51 @@ pub fn view<'a>(
             let remove = button(text(i18n::REMOVE_PROJECT))
                 .on_press(Message::RemoveProject(entry.path.clone()))
                 .style(button::text);
-            entries = entries.push(row![select, remove].spacing(4));
+            let mut group = column![row![select, remove].spacing(4)].spacing(2);
+
+            if let Some(sessions) = sessions {
+                let project_sessions = sessions.sessions_for(&entry.path);
+                if project_sessions.is_empty() {
+                    if is_selected {
+                        group = group.push(
+                            container(text(i18n::EMPTY_NO_SESSIONS).size(11)).padding([2, 12]),
+                        );
+                    }
+                } else {
+                    for tab in project_sessions {
+                        group = group.push(session_row(tab, active_session));
+                    }
+                }
+            }
+            entries = entries.push(group);
+        }
+
+        if let Some(sessions) = sessions {
+            for (path, tabs) in sessions.groups() {
+                if listed_paths.contains(path) || tabs.is_empty() {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let is_selected = selected == Some(path.as_path());
+                let select = button(text(name))
+                    .width(Length::Fill)
+                    .on_press(Message::ProjectSelected(path.clone()))
+                    .style(move |theme: &Theme, status| {
+                        if is_selected {
+                            button::primary(theme, status)
+                        } else {
+                            button::secondary(theme, status)
+                        }
+                    });
+                let mut group = column![select].spacing(2);
+                for tab in tabs {
+                    group = group.push(session_row(tab, active_session));
+                }
+                entries = entries.push(group);
+            }
         }
     }
 
@@ -85,4 +145,25 @@ pub fn view<'a>(
         .padding(12)
         .style(container::bordered_box)
         .into()
+}
+
+fn session_row<'a>(tab: &'a SessionTab, active_session: Option<&'a str>) -> Element<'a, Message> {
+    let is_active = active_session == Some(tab.id.as_str());
+    let label = row![
+        text(tab.title.as_str()).size(12),
+        status_badge::view(tab.badge),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    let button = button(label)
+        .width(Length::Fill)
+        .on_press(Message::ActivateTab(tab.id.clone()))
+        .style(move |theme: &Theme, status| {
+            if is_active {
+                button::primary(theme, status)
+            } else {
+                button::text(theme, status)
+            }
+        });
+    container(button).padding([0, 12]).into()
 }

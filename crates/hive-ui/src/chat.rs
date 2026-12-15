@@ -25,6 +25,24 @@ pub struct ToolCard {
     pub running: bool,
 }
 
+/// Indicator entries in the chronological chat timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineIndicator {
+    /// Context compaction is in progress.
+    Compacting,
+}
+
+/// One entry in the chronological chat timeline (spec §5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineEntry {
+    /// Index into [`ChatModel::messages`].
+    Message(usize),
+    /// Index into [`ChatModel::tool_cards`].
+    ToolCard(usize),
+    /// Transient indicator rendered in arrival order.
+    Indicator(TimelineIndicator),
+}
+
 /// View model for a single session's chat timeline and composer state.
 #[derive(Debug, Clone, Default)]
 pub struct ChatModel {
@@ -33,6 +51,7 @@ pub struct ChatModel {
     streaming_text: String,
     streaming_markdown: Vec<markdown::Item>,
     tool_cards: Vec<ToolCard>,
+    timeline: Vec<TimelineEntry>,
     queue_counts: (usize, usize),
     is_compacting: bool,
     selected_model: String,
@@ -58,8 +77,10 @@ impl ChatModel {
                     .to_owned();
                 let text = message_text(message.get("content"));
                 let items: Vec<markdown::Item> = markdown::parse(&text).collect();
+                let index = self.messages.len();
                 self.messages.push(ChatMessage { role, text });
                 self.message_markdown.push(items);
+                self.timeline.push(TimelineEntry::Message(index));
                 self.streaming_text.clear();
                 self.streaming_markdown.clear();
             }
@@ -105,7 +126,9 @@ impl ChatModel {
                 {
                     *existing = card;
                 } else {
+                    let index = self.tool_cards.len();
                     self.tool_cards.push(card);
+                    self.timeline.push(TimelineEntry::ToolCard(index));
                 }
             }
             Event::ToolExecutionEnd {
@@ -122,6 +145,7 @@ impl ChatModel {
                     card.running = false;
                     card.is_error = *is_error;
                 } else {
+                    let index = self.tool_cards.len();
                     self.tool_cards.push(ToolCard {
                         call_id: tool_call_id.clone(),
                         name: tool_name.clone(),
@@ -129,6 +153,7 @@ impl ChatModel {
                         is_error: *is_error,
                         running: false,
                     });
+                    self.timeline.push(TimelineEntry::ToolCard(index));
                 }
             }
             Event::QueueUpdate {
@@ -139,9 +164,24 @@ impl ChatModel {
             }
             Event::CompactionStart { .. } => {
                 self.is_compacting = true;
+                if !self.timeline.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        TimelineEntry::Indicator(TimelineIndicator::Compacting)
+                    )
+                }) {
+                    self.timeline
+                        .push(TimelineEntry::Indicator(TimelineIndicator::Compacting));
+                }
             }
             Event::CompactionEnd { .. } => {
                 self.is_compacting = false;
+                self.timeline.retain(|entry| {
+                    !matches!(
+                        entry,
+                        TimelineEntry::Indicator(TimelineIndicator::Compacting)
+                    )
+                });
             }
             Event::ThinkingLevelChanged { level } => {
                 self.thinking_level = level.clone();
@@ -172,6 +212,7 @@ impl ChatModel {
         self.streaming_text.clear();
         self.streaming_markdown.clear();
         self.tool_cards.clear();
+        self.timeline.clear();
         for message in messages {
             let role = message
                 .get("role")
@@ -180,8 +221,10 @@ impl ChatModel {
                 .to_owned();
             let text = message_text(message.get("content"));
             let items: Vec<markdown::Item> = markdown::parse(&text).collect();
+            let index = self.messages.len();
             self.messages.push(ChatMessage { role, text });
             self.message_markdown.push(items);
+            self.timeline.push(TimelineEntry::Message(index));
         }
     }
 
@@ -208,6 +251,11 @@ impl ChatModel {
     /// Tool cards in call order.
     pub fn tool_cards(&self) -> &[ToolCard] {
         &self.tool_cards
+    }
+
+    /// Chronological timeline entries in arrival order.
+    pub fn timeline(&self) -> &[TimelineEntry] {
+        &self.timeline
     }
 
     /// Pending `(steering, follow_up)` queue counts.

@@ -1,5 +1,8 @@
 //! Headless GUI smoke support, keyboard shortcuts and empty states (T8).
 
+use std::env;
+use std::path::Path;
+
 use iced::advanced::widget::Tree;
 
 use crate::app::App;
@@ -69,6 +72,25 @@ pub enum EmptyState {
     NoSessions,
     NoPi,
     NoModules,
+}
+
+/// Resolves the configured pi binary without panicking.
+///
+/// An absolute or path-like value must point to an existing file; a bare binary name is looked up
+/// in every `PATH` entry. Missing `PATH` or unreadable entries simply resolve to `false`.
+pub fn pi_binary_available(binary: &str) -> bool {
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return false;
+    }
+    let path = Path::new(binary);
+    if path.is_absolute() || binary.contains('/') {
+        return path.is_file();
+    }
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
 }
 
 impl EmptyState {

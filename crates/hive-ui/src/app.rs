@@ -4,8 +4,9 @@
 //! [`crate::views`] renders the layout and [`crate::projects`] owns the project list. Chat,
 //! session tabs and history live in their own modules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,11 @@ use serde_json::{json, Value};
 
 use crate::chat::ChatModel;
 use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
-use crate::headless::{shortcut_for, Action, KeyCombo};
+use crate::headless::{pi_binary_available, shortcut_for, Action, KeyCombo};
 use crate::history::HistoryView;
 use crate::i18n;
 use crate::projects::ProjectList;
-use crate::sessions::SessionTabs;
+use crate::sessions::{ProjectSessions, SessionTabs};
 use crate::theme::{Appearance, ThemeState};
 use crate::views;
 
@@ -55,6 +56,12 @@ pub enum Message {
     CancelAddProject,
     ProjectSelected(PathBuf),
     RemoveProject(PathBuf),
+    OpenProjectPalette,
+    CloseProjectPalette,
+    PaletteFilterChanged(String),
+    PaletteProjectSelected(PathBuf),
+    PaletteSubmit,
+    ToggleDetails,
     ToggleTheme,
     PaneDragged(pane_grid::DragEvent),
     PaneResized(pane_grid::ResizeEvent),
@@ -104,13 +111,20 @@ pub struct App {
     project_input: Option<String>,
     theme: ThemeState,
     session_tabs: SessionTabs,
+    project_sessions: ProjectSessions,
     session_panes: BTreeMap<String, PaneContent>,
+    messages_loaded: BTreeSet<String>,
     next_session_seq: u64,
     pending_close: Option<String>,
     socket: Option<PathBuf>,
     last_connect_attempt: Option<Instant>,
     daemon: Option<DaemonConnection>,
     status: Option<String>,
+    error_details: Option<String>,
+    details_open: bool,
+    palette_open: bool,
+    palette_filter: String,
+    pi_available: bool,
     page: AppPage,
     history: HistoryView,
     known_sessions: BTreeMap<String, SessionSummary>,
@@ -156,6 +170,7 @@ impl App {
 
     fn build(socket: Option<PathBuf>, config: Config, theme: ThemeState) -> Self {
         let projects = ProjectList::scan(&config);
+        let pi_available = pi_binary_available(&config.pi.binary);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
         let title = pane_title(selected_project.as_ref());
         let mut chat = ChatModel::new();
@@ -176,13 +191,20 @@ impl App {
             project_input: None,
             theme,
             session_tabs: SessionTabs::new(),
+            project_sessions: ProjectSessions::new(),
             session_panes: BTreeMap::new(),
+            messages_loaded: BTreeSet::new(),
             next_session_seq: 0,
             pending_close: None,
             socket,
             last_connect_attempt: None,
             daemon: None,
             status: None,
+            error_details: None,
+            details_open: false,
+            palette_open: false,
+            palette_filter: String::new(),
+            pi_available,
             page: AppPage::Workspace,
             history: HistoryView::default(),
             known_sessions: BTreeMap::new(),
@@ -197,6 +219,38 @@ impl App {
     /// One-line status shown for daemon availability and request errors.
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// Detailed error text kept alongside the human-readable status line (spec §12).
+    pub fn error_details(&self) -> Option<&str> {
+        self.error_details.as_deref()
+    }
+
+    /// Whether the error details toggle is expanded.
+    pub fn details_open(&self) -> bool {
+        self.details_open
+    }
+
+    /// Whether the configured pi binary resolves to an executable path.
+    pub fn pi_available(&self) -> bool {
+        self.pi_available
+    }
+
+    /// Whether the Ctrl+P project palette overlay is open.
+    pub fn project_palette_open(&self) -> bool {
+        self.palette_open
+    }
+
+    /// Input of the active pane.
+    pub fn active_input(&self) -> Option<&str> {
+        self.panes
+            .get(self.active_pane)
+            .map(|pane| pane.input.as_str())
+    }
+
+    /// Chat model shown in the active pane.
+    pub fn active_chat(&self) -> Option<&ChatModel> {
+        self.panes.get(self.active_pane).map(|pane| &pane.chat)
     }
 
     /// Currently visible top-level page.
@@ -263,9 +317,28 @@ impl App {
                 self.project_input = None;
             }
             Message::ProjectSelected(path) => {
-                self.selected_project = Some(path);
-                self.project_input = None;
-                self.sync_placeholder_pane();
+                self.select_project(path);
+            }
+            Message::OpenProjectPalette => {
+                self.open_project_palette();
+            }
+            Message::CloseProjectPalette => {
+                self.close_project_palette();
+            }
+            Message::PaletteFilterChanged(value) => {
+                self.palette_filter = value;
+            }
+            Message::PaletteProjectSelected(path) => {
+                self.select_project(path);
+                self.close_project_palette();
+            }
+            Message::PaletteSubmit => {
+                self.submit_project_palette();
+            }
+            Message::ToggleDetails => {
+                if self.error_details.is_some() {
+                    self.details_open = !self.details_open;
+                }
             }
             Message::RemoveProject(path) => {
                 self.projects.remove(path.clone());
@@ -306,7 +379,9 @@ impl App {
             Message::ThinkingLevelSelected(level) => {
                 self.select_thinking_level(level);
             }
-            Message::LinkClicked(_) => {}
+            Message::LinkClicked(url) => {
+                self.handle_link(&url);
+            }
             Message::ActivateTab(id) => {
                 self.activate_tab(&id);
             }
@@ -363,34 +438,81 @@ impl App {
     /// Renders the complete application view tree.
     pub fn view(&self) -> Element<'_, Message> {
         let toolbar = match self.page {
-            AppPage::Workspace => row![button(text(i18n::HISTORY_BUTTON))
-                .on_press(Message::OpenHistory)
-                .style(button::secondary)],
+            AppPage::Workspace => {
+                let mut close_tab = button(text(i18n::CLOSE_TAB)).style(button::secondary);
+                if let Some(id) = self.session_tabs.active() {
+                    close_tab = close_tab.on_press(Message::RequestCloseTab(id.to_owned()));
+                }
+                row![
+                    button(text(i18n::NEW_SESSION))
+                        .on_press(Message::NewSession)
+                        .style(button::primary),
+                    button(text(i18n::PROJECT_PALETTE))
+                        .on_press(Message::OpenProjectPalette)
+                        .style(button::secondary),
+                    close_tab,
+                    iced::widget::Space::new().width(Length::Fill),
+                    button(text(i18n::HISTORY_BUTTON))
+                        .on_press(Message::OpenHistory)
+                        .style(button::secondary),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            }
             AppPage::History => row![button(text(i18n::HISTORY_BACK))
                 .on_press(Message::CloseHistory)
-                .style(button::secondary)],
-        }
-        .spacing(8);
+                .style(button::secondary)]
+            .spacing(8),
+        };
 
         let body: Element<'_, Message> = match self.page {
             AppPage::Workspace => {
-                let sidebar = views::projects::view(
+                let sidebar = views::projects::view_with_sessions(
                     &self.projects,
                     self.selected_project.as_deref(),
                     self.project_input.as_deref(),
+                    Some(&self.project_sessions),
+                    self.session_tabs.active(),
                 );
                 let workspace = self.workspace_view();
                 row![sidebar, workspace].height(Length::Fill).into()
             }
-            AppPage::History => views::history::view(&self.history, self.status.as_deref()),
+            AppPage::History => views::history::view_with_details(
+                &self.history,
+                self.status.as_deref(),
+                self.error_details.as_deref(),
+                self.details_open,
+            ),
         };
 
-        let layout = column![toolbar, body].spacing(8);
-        container(layout)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(8)
-            .into()
+        let base: Element<'_, Message> = {
+            let mut layout = column![toolbar].spacing(8);
+            if !self.pi_available {
+                layout = layout.push(
+                    container(text(i18n::EMPTY_NO_PI).size(12))
+                        .padding(6)
+                        .width(Length::Fill)
+                        .style(container::rounded_box),
+                );
+            }
+            layout = layout.push(body);
+            container(layout)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(8)
+                .into()
+        };
+
+        if self.palette_open {
+            let overlay = views::palette::view(
+                &self.projects,
+                self.selected_project.as_deref(),
+                &self.palette_filter,
+            );
+            iced::widget::stack![base, overlay].into()
+        } else {
+            base
+        }
     }
 
     /// Returns the cached active Iced theme without touching the filesystem.
@@ -434,7 +556,11 @@ impl App {
         .spacing(4);
 
         if let Some(status) = &self.status {
-            workspace = workspace.push(text(status).size(12));
+            workspace = workspace.push(views::status::view(
+                status,
+                self.error_details.as_deref(),
+                self.details_open,
+            ));
         }
 
         if let Some(id) = &self.pending_close {
@@ -473,7 +599,7 @@ impl App {
                 self.open_new_session();
             }
             Action::ProjectPalette => {
-                self.project_input = Some(String::new());
+                self.open_project_palette();
             }
             Action::SendPrompt => {
                 self.submit_prompt(false);
@@ -495,6 +621,7 @@ impl App {
                 }
                 self.project_input = None;
                 self.pending_close = None;
+                self.close_project_palette();
             }
         }
     }
@@ -518,22 +645,24 @@ impl App {
         };
 
         if self.daemon.is_some() {
-            if let Some(session_id) = active_id {
-                let result = match self.daemon.as_mut() {
-                    Some(conn) if steer => conn.client.sessions_steer(&session_id, &text),
-                    Some(conn) => conn.client.sessions_prompt(&session_id, &text),
-                    None => Ok(()),
-                };
-                match result {
-                    Ok(()) => {
-                        if let Some(pane) = self.active_pane_mut() {
-                            pane.input.clear();
-                        }
-                    }
-                    Err(err) => self.record_error(&err),
-                }
+            let Some(session_id) = active_id else {
+                self.set_plain_status(i18n::NO_ACTIVE_SESSION.to_owned());
                 return;
+            };
+            let result = match self.daemon.as_mut() {
+                Some(conn) if steer => conn.client.sessions_steer(&session_id, &text),
+                Some(conn) => conn.client.sessions_prompt(&session_id, &text),
+                None => Ok(()),
+            };
+            match result {
+                Ok(()) => {
+                    if let Some(pane) = self.active_pane_mut() {
+                        pane.input.clear();
+                    }
+                }
+                Err(err) => self.record_error(&err),
             }
+            return;
         }
 
         if let Some(pane) = self.active_pane_mut() {
@@ -634,6 +763,8 @@ impl App {
         let id = format!("session-{seq}");
         self.session_tabs
             .open(id.clone(), project_path.clone(), title.clone());
+        self.project_sessions
+            .open(id.clone(), project_path.clone(), title.clone());
 
         let mut chat = ChatModel::new();
         chat.set_model(&self.config.general.default_model);
@@ -704,14 +835,14 @@ impl App {
             .clone()
             .or_else(|| entry.pi_session_file.clone())
         else {
-            self.status = Some(i18n::HISTORY_NO_SESSION_FILE.to_owned());
+            self.set_plain_status(i18n::HISTORY_NO_SESSION_FILE.to_owned());
             return;
         };
         let restored = match hive_pi::resume::parse_session_file(&file) {
             Ok(restored) => Some(restored),
             Err(ResumeError::Unavailable(_)) => None,
             Err(err) => {
-                self.status = Some(format!(
+                self.set_plain_status(format!(
                     "{}: {}",
                     i18n::RESUME_FAILED,
                     one_line(&err.to_string())
@@ -720,6 +851,7 @@ impl App {
             }
         };
         let real_id = summary.id.as_str().to_owned();
+        self.messages_loaded.insert(real_id.clone());
         self.upsert_daemon_session(summary, true);
         let restored_messages = restored
             .as_ref()
@@ -731,11 +863,11 @@ impl App {
         if self.session_tabs.active() == Some(real_id.as_str()) {
             self.load_active_session();
         }
-        self.status = if restored.is_some() {
-            None
+        if restored.is_some() {
+            self.clear_status();
         } else {
-            Some(i18n::HISTORY_UNAVAILABLE.to_owned())
-        };
+            self.set_plain_status(i18n::HISTORY_UNAVAILABLE.to_owned());
+        }
         self.page = AppPage::Workspace;
     }
 
@@ -798,7 +930,7 @@ impl App {
             client,
             subscription,
         });
-        self.status = None;
+        self.clear_status();
         self.load_daemon_sessions();
     }
 
@@ -861,11 +993,10 @@ impl App {
             Some(value) => match serde_json::from_value::<Vec<SessionSummary>>(value.clone()) {
                 Ok(sessions) => sessions,
                 Err(err) => {
-                    self.status = Some(format!(
-                        "{}: {}",
-                        i18n::REQUEST_FAILED,
-                        one_line(&err.to_string())
-                    ));
+                    self.set_error_status(
+                        format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
+                        &err.to_string(),
+                    );
                     return;
                 }
             },
@@ -944,12 +1075,15 @@ impl App {
 
         self.session_tabs
             .open(id.clone(), summary.project_path.clone(), title.clone());
+        self.project_sessions
+            .open(id.clone(), summary.project_path.clone(), title.clone());
         if !activate {
             if let Some(previous) = previous_active.as_deref() {
                 self.session_tabs.activate(previous);
             }
         }
         self.session_tabs.apply_state(&id, summary.state);
+        self.project_sessions.apply_state(&id, summary.state);
 
         if !self.session_panes.contains_key(&id) {
             let mut chat = ChatModel::new();
@@ -982,6 +1116,7 @@ impl App {
             pane.chat.apply_session_state(summary.state);
         }
         self.apply_chat_state(&id, summary.state);
+        self.load_session_messages(&id);
 
         let became_active = self.session_tabs.active() == Some(id.as_str())
             && previous_active.as_deref() != Some(id.as_str());
@@ -1122,6 +1257,7 @@ impl App {
 
     fn apply_session_state(&mut self, session_id: &str, state: SessionState) {
         self.session_tabs.apply_state(session_id, state);
+        self.project_sessions.apply_state(session_id, state);
         self.apply_chat_state(session_id, state);
     }
 
@@ -1136,11 +1272,28 @@ impl App {
     }
 
     fn record_error(&mut self, err: &ClientError) {
-        self.status = Some(format!(
-            "{}: {}",
-            i18n::REQUEST_FAILED,
-            one_line(&err.summary())
-        ));
+        self.set_error_status(
+            format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.summary())),
+            &err.details(),
+        );
+    }
+
+    fn set_error_status(&mut self, status: String, details: &str) {
+        self.status = Some(status);
+        self.error_details = Some(one_line(details));
+        self.details_open = false;
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.error_details = None;
+        self.details_open = false;
+    }
+
+    fn set_plain_status(&mut self, status: String) {
+        self.status = Some(status);
+        self.error_details = None;
+        self.details_open = false;
     }
 
     fn set_unavailable_status(&mut self, detail: Option<&str>) {
@@ -1150,6 +1303,13 @@ impl App {
                 None => i18n::DAEMON_UNAVAILABLE.to_owned(),
             },
         );
+        self.error_details = detail
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(one_line);
+        if self.error_details.is_none() {
+            self.details_open = false;
+        }
     }
 
     fn activate_tab(&mut self, id: &str) {
@@ -1162,6 +1322,7 @@ impl App {
         self.stash_active_session();
         self.session_tabs.activate(id);
         self.load_active_session();
+        self.load_session_messages(id);
     }
 
     fn activate_next_tab(&mut self) {
@@ -1184,7 +1345,13 @@ impl App {
         let Some(tab) = self.session_tabs.tabs().iter().find(|tab| tab.id == id) else {
             return;
         };
-        if matches!(tab.state, SessionState::Running | SessionState::Compacting) {
+        if matches!(
+            tab.state,
+            SessionState::Starting
+                | SessionState::Running
+                | SessionState::WaitingUser
+                | SessionState::Compacting
+        ) {
             self.pending_close = Some(id);
         } else {
             self.pending_close = None;
@@ -1208,7 +1375,9 @@ impl App {
     fn remove_tab_locally(&mut self, id: &str) {
         let was_active = self.session_tabs.active() == Some(id);
         self.session_panes.remove(id);
+        self.messages_loaded.remove(id);
         self.session_tabs.close(id);
+        self.project_sessions.close(id);
         if was_active {
             self.load_active_session();
         }
@@ -1273,6 +1442,78 @@ impl App {
         let next = hive_pi::state_transition(current, event);
         self.apply_session_state(session_id, next);
         self.apply_chat_event(session_id, event);
+    }
+
+    fn select_project(&mut self, path: PathBuf) {
+        self.selected_project = Some(path);
+        self.project_input = None;
+        self.sync_placeholder_pane();
+    }
+
+    fn open_project_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_filter.clear();
+    }
+
+    fn close_project_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_filter.clear();
+    }
+
+    fn submit_project_palette(&mut self) {
+        let path = views::palette::matching(&self.projects, &self.palette_filter)
+            .first()
+            .map(|entry| entry.path.clone());
+        if let Some(path) = path {
+            self.select_project(path);
+            self.close_project_palette();
+        }
+    }
+
+    fn load_session_messages(&mut self, id: &str) {
+        if self.messages_loaded.contains(id) || self.daemon.is_none() {
+            return;
+        }
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_messages(id),
+            None => return,
+        };
+        let Ok(value) = result else {
+            return;
+        };
+        let messages = match value {
+            Value::Array(items) => items,
+            other => other
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        self.messages_loaded.insert(id.to_owned());
+        let chat = match self.session_panes.get_mut(id) {
+            Some(pane) => {
+                pane.chat.load_history(&messages);
+                pane.chat.clone()
+            }
+            None => return,
+        };
+        if self.session_tabs.active() == Some(id) {
+            if let Some(active) = self.active_pane_mut() {
+                active.chat = chat;
+            }
+        }
+    }
+
+    fn handle_link(&mut self, url: &str) {
+        if !is_web_link(url) {
+            return;
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 
     fn sync_placeholder_pane(&mut self) {
@@ -1380,5 +1621,33 @@ fn key_name(key: &iced::keyboard::Key) -> Option<String> {
         iced::keyboard::Key::Named(Named::Enter) => Some("enter".to_owned()),
         iced::keyboard::Key::Character(character) => Some(character.to_lowercase()),
         _ => None,
+    }
+}
+
+fn is_web_link(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|character| character.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && rest.starts_with("//")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_web_link;
+
+    #[test]
+    fn only_http_and_https_links_are_supported() {
+        assert!(is_web_link("https://example.com/path?q=1"));
+        assert!(is_web_link("HTTP://example.com"));
+        assert!(!is_web_link("javascript:alert(1)"));
+        assert!(!is_web_link("file:///etc/passwd"));
+        assert!(!is_web_link("mailto:user@example.com"));
+        assert!(!is_web_link("https://example.com\nmalicious"));
+        assert!(!is_web_link(""));
+        assert!(!is_web_link("not a link"));
     }
 }

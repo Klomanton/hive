@@ -13,7 +13,7 @@ use crate::app::Message;
 use crate::history::HistoryView;
 use crate::i18n;
 use crate::sessions::StatusBadge;
-use crate::views::status_badge;
+use crate::views::{status, status_badge};
 
 /// All session states offered by the state filter, in display order.
 const STATES: &[SessionState] = &[
@@ -41,14 +41,18 @@ impl fmt::Display for StateChoice {
 }
 
 /// Renders the history page with its filters, status line and entry list.
-pub fn view<'a>(history: &'a HistoryView, status: Option<&'a str>) -> Element<'a, Message> {
-    let header = row![
-        text(i18n::HISTORY_TITLE).size(18),
-        Space::new().width(Length::Fill),
-        button(text(i18n::HISTORY_BACK)).on_press(Message::CloseHistory),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+pub fn view<'a>(history: &'a HistoryView, status_line: Option<&'a str>) -> Element<'a, Message> {
+    view_with_details(history, status_line, None, false)
+}
+
+/// Renders the history page with the status line and optional expandable error details.
+pub fn view_with_details<'a>(
+    history: &'a HistoryView,
+    status_line: Option<&'a str>,
+    details: Option<&'a str>,
+    details_open: bool,
+) -> Element<'a, Message> {
+    let header = row![text(i18n::HISTORY_TITLE).size(18)].spacing(8);
 
     let search = text_input(i18n::HISTORY_SEARCH_PLACEHOLDER, history.search_query())
         .on_input(Message::HistorySearchChanged)
@@ -98,8 +102,8 @@ pub fn view<'a>(history: &'a HistoryView, status: Option<&'a str>) -> Element<'a
     }
 
     let mut page = column![header, filters].spacing(10);
-    if let Some(status) = status {
-        page = page.push(text(status).size(12));
+    if let Some(status_line) = status_line {
+        page = page.push(status::view(status_line, details, details_open));
     }
     page = page.push(scrollable(entries).height(Length::Fill));
 
@@ -146,7 +150,7 @@ fn entry_row(entry: &SessionSummary) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let details = row![
+    let meta_row = row![
         text(entry.id.as_str()).size(11),
         text(entry.project_path.display().to_string()).size(11),
         text(meta.join(" · ")).size(11),
@@ -154,7 +158,20 @@ fn entry_row(entry: &SessionSummary) -> Element<'_, Message> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    container(column![header, details].spacing(4).width(Length::Fill))
+    let mut content = column![header, meta_row].spacing(4).width(Length::Fill);
+    if entry.state == SessionState::Error {
+        if let Some(reason) = entry
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            content = content.push(text(reason).size(11));
+        }
+    }
+
+    container(content)
         .padding(8)
         .width(Length::Fill)
         .style(container::rounded_box)

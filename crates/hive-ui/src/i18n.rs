@@ -209,3 +209,9 @@ pub const HISTORY_UNAVAILABLE: &str = "History unavailable — chat continues in
 
 /// Prefix for a session resume/parse error shown in the status line.
 pub const RESUME_FAILED: &str = "Cannot resume session";
+
+/// Toggle/line label shown next to an error status for the detailed error text.
+pub const DETAILS: &str = "Details";
+
+/// Status line when a prompt is submitted with a daemon connected but no active session.
+pub const NO_ACTIVE_SESSION: &str = "No active session — create a new session first.";

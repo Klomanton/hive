@@ -238,3 +238,31 @@ impl ProjectSessions {
         self.groups.len()
     }
 }
+
+impl ProjectSessions {
+    /// Removes a closed session from its project group.
+    pub fn close(&mut self, id: &str) {
+        for tabs in self.groups.values_mut() {
+            tabs.retain(|tab| tab.id != id);
+        }
+        self.groups.retain(|_, tabs| !tabs.is_empty());
+    }
+
+    /// Updates the state and badge of one session in its project group.
+    pub fn apply_state(&mut self, id: &str, state: SessionState) {
+        for tabs in self.groups.values_mut() {
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                tab.state = state;
+                tab.badge = StatusBadge::from_state(state);
+                return;
+            }
+        }
+    }
+
+    /// Project groups with their sessions, ordered by project path.
+    pub fn groups(&self) -> impl Iterator<Item = (&PathBuf, &[SessionTab])> {
+        self.groups
+            .iter()
+            .map(|(path, tabs)| (path, tabs.as_slice()))
+    }
+}
