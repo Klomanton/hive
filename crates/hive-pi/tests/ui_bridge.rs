@@ -25,7 +25,6 @@ fn dialog(id: &str, method: &str) -> ExtensionUiRequest {
 /// Spec §5.4: several requests form a FIFO queue; the first is shown, answering it reveals the
 /// next, and answering an unknown id is rejected (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn fifo_queue_shows_head_and_rejects_unknown_answer() {
     let mut bridge = UiBridge::new();
     let first = dialog("ui-1", "confirm");
@@ -62,7 +61,6 @@ fn fifo_queue_shows_head_and_rejects_unknown_answer() {
 
 /// Spec §5.4: the request timeout expires only due requests and answers them `cancelled` (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn expire_before_deadline_keeps_requests_and_after_deadline_cancels_due_ones() {
     let mut bridge = UiBridge::new();
     let first = request(
@@ -106,7 +104,6 @@ fn expire_before_deadline_keeps_requests_and_after_deadline_cancels_due_ones() {
 
 /// Spec §5.4: a request without a timeout never expires (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn request_without_timeout_never_expires() {
     let mut bridge = UiBridge::new();
     let request = request("ui-notimeout", "confirm", json!({"title": "Wait forever"}));
@@ -125,7 +122,6 @@ fn request_without_timeout_never_expires() {
 
 /// Spec §5.4: fire-and-forget methods never enter the queue and never make the session wait (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn fire_and_forget_methods_never_queue_or_wait_for_user() {
     let mut bridge = UiBridge::new();
     for (index, method) in ["notify", "setStatus", "setTitle", "set_editor_text"]
@@ -145,7 +141,6 @@ fn fire_and_forget_methods_never_queue_or_wait_for_user() {
 
 /// Spec §5.4: all four dialog methods queue and move the session to `waiting_user` (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn all_dialog_methods_queue_and_map_to_waiting_user() {
     assert_eq!(blocking_methods(), ["select", "confirm", "input", "editor"]);
 
@@ -171,7 +166,6 @@ fn all_dialog_methods_queue_and_map_to_waiting_user() {
 /// Spec §5.4: `ui_policy = auto-trust-safe` only trusts notify/setStatus/setTitle and never
 /// auto-answers an untrusted dialog (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn auto_trust_safe_does_not_auto_answer_untrusted_dialogs() {
     assert!(is_trusted_method("notify"));
     assert!(is_trusted_method("setStatus"));
@@ -202,7 +196,6 @@ fn auto_trust_safe_does_not_auto_answer_untrusted_dialogs() {
 
 /// Spec §5.4 and §7: base state is preserved while the queue is empty (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn state_is_waiting_user_iff_queue_non_empty() {
     let mut bridge = UiBridge::new();
     assert_eq!(bridge.state(SessionState::Running), SessionState::Running);
@@ -224,7 +217,6 @@ fn state_is_waiting_user_iff_queue_non_empty() {
 
 /// Spec §5.4 and §13: info logs only contain id, method and payload field names, never text (T12).
 #[test]
-#[ignore = "blocked by T12"]
 fn safe_log_line_hides_request_content() {
     let request = request(
         "ui-secret-id",

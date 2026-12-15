@@ -40,13 +40,21 @@ pub fn state_transition(current: SessionState, event: &Event) -> SessionState {
 }
 
 /// A blocking extension UI request moves the session to `waiting_user`.
-pub fn apply_ui_request(_current: SessionState, _request: &ExtensionUiRequest) -> SessionState {
-    todo!("T12: blocking extension_ui_request must move the session to waiting_user")
+pub fn apply_ui_request(current: SessionState, request: &ExtensionUiRequest) -> SessionState {
+    if request.is_blocking() {
+        SessionState::WaitingUser
+    } else {
+        current
+    }
 }
 
 /// An answered or cancelled extension UI request returns the session to `running`.
-pub fn apply_ui_response(_current: SessionState, _response: &ExtensionUiResponse) -> SessionState {
-    todo!("T12: extension_ui_response must clear waiting_user")
+pub fn apply_ui_response(current: SessionState, _response: &ExtensionUiResponse) -> SessionState {
+    if current == SessionState::WaitingUser {
+        SessionState::Running
+    } else {
+        current
+    }
 }
 
 /// Human-readable provider failure reason (quota, balance, network) found in an error message.

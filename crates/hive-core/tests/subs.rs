@@ -32,7 +32,6 @@ fn copy_subs_fixtures(dir: &Path) {
 /// Spec §10: `pipeline-model-cache.json` carries the active provider, model and checkedAt.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn parse_model_cache_reads_fixture() {
     let text =
         fs::read_to_string(subs_fixture("pipeline-model-cache.json")).expect("read model cache");
@@ -43,7 +42,6 @@ fn parse_model_cache_reads_fixture() {
 /// Spec §10: `pipeline.json` tolerates array, providers, fallback/backup and route table shapes.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn parse_pipeline_accepts_documented_shapes() {
     let array = r#"[
         {"provider": "a", "model": "m1"},
@@ -104,7 +102,6 @@ fn parse_pipeline_accepts_documented_shapes() {
 
 /// Spec §10: loading a temp agent dir gives active + fallback + checked_at. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn load_from_agent_dir_reads_active_fallback_and_checked_at() {
     let dir = tempfile::tempdir().expect("tempdir");
     copy_subs_fixtures(dir.path());
@@ -117,7 +114,6 @@ fn load_from_agent_dir_reads_active_fallback_and_checked_at() {
 
 /// Spec §10 / plan T14: missing files yield an unknown state and never fail. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn load_from_agent_dir_missing_files_is_unknown_without_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let subs = load_from_agent_dir(dir.path());
@@ -130,7 +126,6 @@ fn load_from_agent_dir_missing_files_is_unknown_without_error() {
 /// Spec §10 / plan T14: invalid JSON yields no active subscription and never panics. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn load_from_agent_dir_invalid_json_is_unknown_without_panic() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("pipeline-model-cache.json"), "{not json").expect("write cache");
@@ -144,7 +139,6 @@ fn load_from_agent_dir_invalid_json_is_unknown_without_panic() {
 
 /// Spec §10: auth check JSON maps to ready/not_ready/invalid/unknown. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn parse_auth_check_maps_readiness_states() {
     let ready = parse_auth_check(r#"{"ready": true}"#);
     assert_eq!(ready.readiness, Readiness::Ready);
@@ -205,7 +199,6 @@ impl AuthCheck for CountingChecker {
 /// Spec §10: display auth checks are throttled to once per 60 s per provider, `refresh`
 /// bypasses the throttle and active/fallback readiness is included. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn subscache_throttles_checks_to_ttl_and_refresh_bypasses_it() {
     assert_eq!(AUTH_CHECK_TTL_SECS, 60);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -243,7 +236,6 @@ fn subscache_throttles_checks_to_ttl_and_refresh_bypasses_it() {
 /// Spec §10: quota errors are kept for 24 h and drive the red active badge (UC-10). Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn quota_log_keeps_errors_for_24_hours() {
     assert_eq!(QUOTA_WINDOW_SECS, 86_400);
     let ts = 10_000;

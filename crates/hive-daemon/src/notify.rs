@@ -5,7 +5,9 @@
 //! also maintains `~/.local/state/hive/status.json`, an atomic snapshot read by the bar widget.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hive_core::config::Notifications;
 use hive_core::{SessionId, SessionState};
@@ -86,26 +88,96 @@ pub struct Notifier {
 
 impl Notifier {
     /// Builds a notifier from the `[notifications]` configuration.
-    pub fn new(_config: Notifications) -> Self {
-        todo!("T13: build a notifier from the notifications config")
+    pub fn new(config: Notifications) -> Self {
+        Self {
+            config,
+            window_focused: false,
+            active_session: None,
+            last_notified: HashMap::new(),
+            orchestration_done: HashSet::new(),
+        }
     }
 
     /// Updates the UI focus state: whether the main window is focused and which session tab is
     /// active. Called on window focus changes and tab switches.
-    pub fn set_ui_focus(&mut self, _window_focused: bool, _active_session: Option<SessionId>) {
-        todo!("T13: update UI focus state")
+    pub fn set_ui_focus(&mut self, window_focused: bool, active_session: Option<SessionId>) {
+        self.window_focused = window_focused;
+        self.active_session = active_session;
     }
 
     /// Marks an orchestrated run as finished so a later run may notify again, even if it reuses
     /// the same orchestration id.
-    pub fn finish_orchestration(&mut self, _orchestration_id: &str) {
-        todo!("T13: finish orchestration aggregation")
+    pub fn finish_orchestration(&mut self, orchestration_id: &str) {
+        self.orchestration_done.remove(orchestration_id);
     }
 
     /// Applies all notification rules to a state transition and returns a notification when one
     /// should be shown at `now_ms` (milliseconds, monotonic clock of the caller).
-    pub fn on_state_change(&mut self, _event: &NotifyEvent, _now_ms: u64) -> Option<Notification> {
-        todo!("T13: apply notification rules and emit a notification")
+    pub fn on_state_change(&mut self, event: &NotifyEvent, now_ms: u64) -> Option<Notification> {
+        // 1. Global switch.
+        if !self.config.enabled {
+            return None;
+        }
+
+        // 2. State must be in config.on (ASCII case-insensitive on the snake_case name).
+        let state_name = event.state.as_str();
+        if !self
+            .config
+            .on
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(state_name))
+        {
+            return None;
+        }
+
+        // 3. `done` is restricted to UI-launched sessions; pipeline steps aggregate per run.
+        let mut new_orchestration_id: Option<String> = None;
+        if event.state == SessionState::Done {
+            if !event.orchestrated {
+                if !event.launched_from_ui {
+                    return None;
+                }
+            } else if let Some(id) = &event.orchestration_id {
+                if self.orchestration_done.contains(id) {
+                    return None;
+                }
+                // A different orchestration id starts a fresh group.
+                if !self.orchestration_done.is_empty() {
+                    self.orchestration_done.clear();
+                }
+                new_orchestration_id = Some(id.clone());
+            }
+        }
+
+        // 4. Focus rule: suppress only the focused window's active tab.
+        if self.config.only_when_unfocused
+            && self.window_focused
+            && self.active_session.as_ref() == Some(&event.session_id)
+        {
+            return None;
+        }
+
+        // 5. Dedup window per (session, state).
+        let key = (event.session_id.clone(), event.state);
+        if let Some(&last) = self.last_notified.get(&key) {
+            if now_ms.saturating_sub(last) < DEDUP_WINDOW_MS {
+                return None;
+            }
+        }
+
+        if let Some(id) = new_orchestration_id {
+            self.orchestration_done.insert(id);
+        }
+        self.last_notified.insert(key, now_ms);
+
+        let title = event.title.clone().unwrap_or_else(|| event.project.clone());
+        let body = format!("{} is now {}", event.project, state_name);
+        Some(Notification {
+            session_id: event.session_id.clone(),
+            state: event.state,
+            title,
+            body,
+        })
     }
 }
 
@@ -169,19 +241,52 @@ pub struct StatusWriter {
 
 impl StatusWriter {
     /// Creates a writer for `path`.
-    pub fn new(_path: impl Into<PathBuf>) -> Self {
-        todo!("T13: create a status writer")
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            last_written_ms: None,
+        }
     }
 
     /// Writes `status` when at least [`STATUS_WRITE_INTERVAL_MS`] have passed since the last
     /// write (or when nothing has been written yet). Returns whether a write happened.
-    pub fn maybe_write(&mut self, _now_ms: u64, _status: &StatusFile) -> Result<bool, NotifyError> {
-        todo!("T13: throttle and write the status file")
+    pub fn maybe_write(&mut self, now_ms: u64, status: &StatusFile) -> Result<bool, NotifyError> {
+        if let Some(last) = self.last_written_ms {
+            if now_ms.saturating_sub(last) < STATUS_WRITE_INTERVAL_MS {
+                return Ok(false);
+            }
+        }
+        write_status_file(&self.path, status)?;
+        self.last_written_ms = Some(now_ms);
+        Ok(true)
     }
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Writes `status` to `path` atomically: serialize to JSON, write a temporary file in the same
 /// directory, then rename it over `path`. No temporary file is left behind on success.
-pub fn write_status_file(_path: &Path, _status: &StatusFile) -> Result<(), NotifyError> {
-    todo!("T13: atomically write the status file")
+pub fn write_status_file(path: &Path, status: &StatusFile) -> Result<(), NotifyError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(status)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "status.json".to_owned());
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path =
+        path.with_file_name(format!(".{}.tmp-{}-{}", file_name, std::process::id(), seq));
+    if let Err(err) = fs::write(&temp_path, json) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }

@@ -42,7 +42,6 @@ fn prompt_to_agent_settled_yields_done_state() {
 /// Spec §5.4: a blocking `extension_ui_request` puts the session into `waiting_user`, and the
 /// answer returns it to `running` (T12). Red skeleton.
 #[test]
-#[ignore = "blocked by T12"]
 fn extension_ui_request_moves_to_waiting_user_and_back() {
     let request = read_lines(pi_fixture("ask_user"))
         .expect("read fixture")

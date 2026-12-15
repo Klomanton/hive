@@ -86,7 +86,6 @@ fn dir_entries(path: &std::path::Path) -> Vec<String> {
 
 /// Spec §11: at most one notification per (session_id, state) within 30 s.
 #[test]
-#[ignore = "blocked by T13"]
 fn dedup_suppresses_within_window_and_allows_after() {
     let mut notifier = default_notifier();
     let waiting = event("s1", SessionState::WaitingUser);
@@ -103,7 +102,6 @@ fn dedup_suppresses_within_window_and_allows_after() {
 
 /// Spec §11: dedup is keyed by (session_id, state), so other states and sessions notify.
 #[test]
-#[ignore = "blocked by T13"]
 fn dedup_does_not_suppress_different_state_or_session() {
     let mut notifier = default_notifier();
 
@@ -122,7 +120,6 @@ fn dedup_does_not_suppress_different_state_or_session() {
 
 /// Spec §11: no notification for the active tab while the window is focused.
 #[test]
-#[ignore = "blocked by T13"]
 fn focus_suppresses_notification_for_active_session() {
     let mut notifier = default_notifier();
     notifier.set_ui_focus(true, Some(SessionId::new("s1")));
@@ -134,7 +131,6 @@ fn focus_suppresses_notification_for_active_session() {
 
 /// Spec §11: another active tab or an unfocused window still notifies.
 #[test]
-#[ignore = "blocked by T13"]
 fn focus_allows_other_tab_and_unfocused_window() {
     let mut notifier = default_notifier();
     notifier.set_ui_focus(true, Some(SessionId::new("s2")));
@@ -151,7 +147,6 @@ fn focus_allows_other_tab_and_unfocused_window() {
 
 /// Spec §11: with only_when_unfocused=false even the focused active tab notifies.
 #[test]
-#[ignore = "blocked by T13"]
 fn only_when_unfocused_false_notifies_focused_active_session() {
     let mut notifier = Notifier::new(Notifications {
         only_when_unfocused: false,
@@ -166,7 +161,6 @@ fn only_when_unfocused_false_notifies_focused_active_session() {
 
 /// Spec §11: enabled=false disables all notifications.
 #[test]
-#[ignore = "blocked by T13"]
 fn disabled_notifications_emit_nothing() {
     let mut notifier = Notifier::new(Notifications {
         enabled: false,
@@ -183,7 +177,6 @@ fn disabled_notifications_emit_nothing() {
 
 /// Spec §11: states not listed in config.on are ignored.
 #[test]
-#[ignore = "blocked by T13"]
 fn state_not_in_config_on_emits_nothing() {
     let mut notifier = Notifier::new(Notifications {
         on: vec!["waiting_user".to_owned()],
@@ -200,7 +193,6 @@ fn state_not_in_config_on_emits_nothing() {
 
 /// Spec §11: config.on matching is case-insensitive on the snake_case state name.
 #[test]
-#[ignore = "blocked by T13"]
 fn config_on_matches_case_insensitively() {
     let mut notifier = Notifier::new(Notifications {
         on: vec!["WAITING_USER".to_owned()],
@@ -214,7 +206,6 @@ fn config_on_matches_case_insensitively() {
 
 /// Spec §8.3 / §11: default config.on covers waiting_user, done and error.
 #[test]
-#[ignore = "blocked by T13"]
 fn default_config_on_includes_waiting_done_error() {
     let config = Notifications::default();
     for state in ["waiting_user", "done", "error"] {
@@ -241,7 +232,6 @@ fn default_config_on_includes_waiting_done_error() {
 
 /// Spec §11: pipeline step `done` events with the same orchestration id collapse into one.
 #[test]
-#[ignore = "blocked by T13"]
 fn orchestrated_done_aggregates_to_one_notification() {
     let mut notifier = default_notifier();
 
@@ -261,7 +251,6 @@ fn orchestrated_done_aggregates_to_one_notification() {
 
 /// Spec §11: `done` notifies only for UI-launched sessions; non-orchestrated steps stay quiet.
 #[test]
-#[ignore = "blocked by T13"]
 fn non_orchestrated_done_requires_ui_launch() {
     let mut notifier = default_notifier();
 
@@ -341,7 +330,6 @@ fn status_fixture_deserializes_and_round_trips() {
 
 /// Spec §11: status.json is written atomically and leaves no temporary files behind.
 #[test]
-#[ignore = "blocked by T13"]
 fn write_status_file_is_atomic_and_leaves_no_temp_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("status.json");
@@ -357,7 +345,6 @@ fn write_status_file_is_atomic_and_leaves_no_temp_files() {
 
 /// Spec §11: StatusWriter writes at most once per second and replaces the file completely.
 #[test]
-#[ignore = "blocked by T13"]
 fn status_writer_throttles_and_replaces_content() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path: PathBuf = dir.path().join("status.json");

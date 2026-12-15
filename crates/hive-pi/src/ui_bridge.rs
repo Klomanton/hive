@@ -38,13 +38,13 @@ pub enum SubmitOutcome {
 /// True for the trusted auto-answer allow-list: `notify`, `setStatus`, `setTitle` (spec §5.4).
 ///
 /// `set_editor_text` is fire-and-forget but deliberately not trusted.
-pub fn is_trusted_method(_method: &str) -> bool {
-    todo!("T12: check the trusted auto-answer allow-list (notify, setStatus, setTitle)")
+pub fn is_trusted_method(method: &str) -> bool {
+    TRUSTED_METHODS.contains(&method)
 }
 
 /// The four methods that block until the client sends an `extension_ui_response`.
 pub fn blocking_methods() -> [&'static str; 4] {
-    todo!("T12: return the blocking dialog method names")
+    ["select", "confirm", "input", "editor"]
 }
 
 /// One blocking request waiting in the FIFO queue.
@@ -63,14 +63,13 @@ pub struct PendingRequest {
 /// configured [`UiPolicy`]. The queue head is the dialog shown in the UI.
 #[derive(Debug, Default)]
 pub struct UiBridge {
-    #[allow(dead_code)]
     queue: VecDeque<PendingRequest>,
 }
 
 impl UiBridge {
     /// Creates an empty bridge.
     pub fn new() -> Self {
-        todo!("T12: create an empty extension UI bridge")
+        Self::default()
     }
 
     /// Submits one request.
@@ -83,44 +82,81 @@ impl UiBridge {
     /// never auto-answers a blocking dialog.
     pub fn submit(
         &mut self,
-        _request: ExtensionUiRequest,
-        _now_ms: u64,
-        _policy: UiPolicy,
+        request: ExtensionUiRequest,
+        now_ms: u64,
+        policy: UiPolicy,
     ) -> SubmitOutcome {
-        todo!("T12: queue blocking requests, classify fire-and-forget and apply ui_policy")
+        if request.is_blocking() {
+            let deadline_ms = request.timeout_ms().map(|timeout| now_ms + timeout);
+            self.queue.push_back(PendingRequest {
+                request,
+                arrived_ms: now_ms,
+                deadline_ms,
+            });
+            SubmitOutcome::Dialog
+        } else if policy == UiPolicy::AutoTrustSafe && is_trusted_method(&request.method) {
+            SubmitOutcome::AutoAcknowledged
+        } else {
+            SubmitOutcome::FireAndForget
+        }
     }
 
     /// The FIFO head shown in the UI, if any request is pending.
     pub fn pending(&self) -> Option<&PendingRequest> {
-        todo!("T12: return the front request of the dialog queue")
+        self.queue.front()
     }
 
     /// Number of blocking requests waiting in the queue.
     pub fn pending_len(&self) -> usize {
-        todo!("T12: return the dialog queue length")
+        self.queue.len()
     }
 
     /// True when `id` is currently queued.
-    pub fn contains(&self, _id: &str) -> bool {
-        todo!("T12: check whether a request id is queued")
+    pub fn contains(&self, id: &str) -> bool {
+        self.queue.iter().any(|pending| pending.request.id == id)
     }
 
     /// Removes the request with `id` from the queue after the user answered it.
     ///
     /// Returns `false` when no such request is pending.
-    pub fn answer(&mut self, _id: &str, _response: ExtensionUiResponse) -> bool {
-        todo!("T12: remove an answered request from the dialog queue")
+    pub fn answer(&mut self, id: &str, _response: ExtensionUiResponse) -> bool {
+        let Some(position) = self
+            .queue
+            .iter()
+            .position(|pending| pending.request.id == id)
+        else {
+            return false;
+        };
+        self.queue.remove(position);
+        true
     }
 
     /// Removes every request whose deadline is `<= now_ms` and returns the `cancelled`
     /// responses to send back to pi.
-    pub fn expire(&mut self, _now_ms: u64) -> Vec<ExtensionUiResponse> {
-        todo!("T12: expire due requests and return cancelled responses")
+    pub fn expire(&mut self, now_ms: u64) -> Vec<ExtensionUiResponse> {
+        let mut expired = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.queue.len());
+        while let Some(pending) = self.queue.pop_front() {
+            if pending
+                .deadline_ms
+                .is_some_and(|deadline| deadline <= now_ms)
+            {
+                expired.push(ExtensionUiResponse::cancelled(&pending.request.id));
+            } else {
+                remaining.push_back(pending);
+            }
+        }
+        self.queue = remaining;
+        expired
     }
 
     /// Maps the base session state to [`SessionState::WaitingUser`] while the queue is non-empty.
-    pub fn state(&self, _base: SessionState) -> SessionState {
-        todo!("T12: return waiting_user while a dialog is pending, otherwise the base state")
+    pub fn state(&self, base: SessionState) -> SessionState {
+        if self.queue.is_empty() {
+            base
+        } else {
+            SessionState::WaitingUser
+        }
     }
 }
 
@@ -128,6 +164,13 @@ impl UiBridge {
 ///
 /// The request content (title, message, options, value) may contain task text and must not be
 /// logged at `info` level (spec §5.4, §13). The full payload is only for `debug` logging.
-pub fn safe_log_line(_request: &ExtensionUiRequest) -> String {
-    todo!("T12: format id, method and payload field names without any payload values")
+pub fn safe_log_line(request: &ExtensionUiRequest) -> String {
+    let mut fields: Vec<&str> = request.payload.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    format!(
+        "extension_ui_request id={} method={} fields=[{}]",
+        request.id,
+        request.method,
+        fields.join(",")
+    )
 }
