@@ -4,8 +4,8 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and Nexus/Trello tasks with
 confirmed writes.
 
-**Status: pre-alpha.** M0, M1 and M2 are implemented: the Rust workspace, the SQLite store, the pi
-RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event
+**Status: pre-alpha.** M0, M1, M2 and M3 are implemented: the Rust workspace, the SQLite store, the
+pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event
 stream with `seq`, graceful shutdown), the `hive-cli` client (`up`, `down`, `status`, `projects`,
 `sessions`, `send`, `focus`, `events`) and the `hive` GUI binary on top of `hived`/`hive-cli`. The
 GUI binary is `hive` (its crate is `hive-ui`, which holds the view models; the binary is not named
@@ -32,8 +32,23 @@ The M2 GUI (Iced 0.14) provides:
   `seq`, no duplicate messages), throttled reconnects, and a local-mode fallback status line when
   `hived` is not running.
 
-The v1 test suite for the remaining tasks (M3–M6 and T72–T74) still exists as red specification
-skeletons (`#[ignore = "blocked by Tn"]`); next is M3 (statuses, notifications, subscriptions).
+The M3 additions provide:
+
+- prompt dialogs for blocking extension UI requests (`confirm`, `select`, `input`, `editor`) in a
+  FIFO queue, with client-side and daemon-side timeout expiry (`cancelled`), and the
+  `auto-trust-safe` policy that auto-acknowledges only fire-and-forget `notify`, `setStatus` and
+  `setTitle`;
+- desktop notifications on configurable session state changes with a 30 s per-session/state
+  dedup window, focus suppression for the focused active session (via `state_dir/focus.json`),
+  per-run aggregation of orchestration `done` events, and the `notify.test` IPC method;
+- an atomic, throttled `status.json` snapshot (daemon info, counts, sessions, subscriptions) for
+  the bar widget;
+- a subscriptions page showing active/fallback subscriptions, `checked_at` and per-provider
+  readiness badges, with a red active badge on a recent quota error or non-ready active
+  provider; provider auth checks run `pi auth check` throttled to 60 s per provider.
+
+The v1 test suite for the remaining tasks (M4–M6 and T72–T74) still exists as red specification
+skeletons (`#[ignore = "blocked by Tn"]`); next is M4 (modules).
 
 ## Documents
 
