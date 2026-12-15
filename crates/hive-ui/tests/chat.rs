@@ -15,7 +15,6 @@ fn fixture_events(name: &str) -> Vec<Event> {
 
 /// UC-2 and spec §5.3: a basic run ends with the authoritative assistant message. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn basic_run_shows_assistant_message() {
     let mut model = ChatModel::new();
     for event in fixture_events("basic_run") {
@@ -36,7 +35,6 @@ fn basic_run_shows_assistant_message() {
 
 /// Spec §5.3: deltas accumulate live and `message_end` is authoritative. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn basic_run_accumulates_deltas_then_message_end_is_authoritative() {
     let mut model = ChatModel::new();
     let mut saw_delta = false;
@@ -64,7 +62,6 @@ fn basic_run_accumulates_deltas_then_message_end_is_authoritative() {
 /// Spec §5.3: slow stream deltas appear in order and streaming text clears after `message_end`.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn slow_stream_deltas_in_order_and_cleared_after_end() {
     let mut model = ChatModel::new();
     let mut deltas = Vec::new();
@@ -101,7 +98,6 @@ fn slow_stream_deltas_in_order_and_cleared_after_end() {
 
 /// T9 acceptance: inline code in assistant text is preserved verbatim. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn inline_code_in_text_is_preserved_verbatim() {
     let mut model = ChatModel::new();
     for event in fixture_events("inline_code") {
@@ -117,7 +113,6 @@ fn inline_code_in_text_is_preserved_verbatim() {
 
 /// Spec §5.3: `tool_execution_start/end` creates and completes a tool card. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn tool_execution_creates_tool_card_with_summary_and_error_flag() {
     let mut model = ChatModel::new();
     let mut saw_running = false;
@@ -152,7 +147,6 @@ fn tool_execution_creates_tool_card_with_summary_and_error_flag() {
 
 /// Spec §5.3: `queue_update` updates the steering and follow-up counters. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn queue_update_reflects_steer_and_follow_up_counts() {
     let mut model = ChatModel::new();
     let mut counts = Vec::new();
@@ -168,7 +162,6 @@ fn queue_update_reflects_steer_and_follow_up_counts() {
 
 /// Spec §5.3: `compaction_start/end` toggles the compaction indicator. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn compaction_start_and_end_toggle_compacting() {
     let mut model = ChatModel::new();
     for event in fixture_events("compaction_retry") {
@@ -187,7 +180,6 @@ fn compaction_start_and_end_toggle_compacting() {
 
 /// UC-2: model and thinking level selections are reflected by the model. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn model_and_thinking_level_reflect_state() {
     let mut model = ChatModel::new();
     model.set_model("qwen-token-plan-individual/deepseek-v4.1-flash-1017");
@@ -206,7 +198,6 @@ fn model_and_thinking_level_reflect_state() {
 
 /// UC-2: `can_stop` is true only while a run is active. Red skeleton.
 #[test]
-#[ignore = "blocked by T9"]
 fn can_stop_is_true_only_while_running() {
     let mut model = ChatModel::new();
     assert!(!model.can_stop());

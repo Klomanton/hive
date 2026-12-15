@@ -7,20 +7,24 @@
 use std::path::PathBuf;
 
 use hive_core::{Config, Paths};
-use iced::widget::{column, container, pane_grid, row, text};
+use hive_pi::Event;
+use iced::widget::{container, pane_grid, row, text};
 use iced::{Element, Length, Subscription, Task, Theme};
 
+use crate::chat::ChatModel;
 use crate::headless::{shortcut_for, Action, KeyCombo};
 use crate::i18n;
 use crate::projects::ProjectList;
 use crate::theme::{self, Appearance};
 use crate::views;
 
-/// Content of one center pane. Until T9/T10 this is a placeholder session pane.
+/// Content of one center pane.
 #[derive(Debug, Clone)]
 pub struct PaneContent {
     pub project: Option<PathBuf>,
     pub title: String,
+    pub chat: ChatModel,
+    pub input: String,
 }
 
 /// Messages handled by the GUI.
@@ -36,6 +40,13 @@ pub enum Message {
     ToggleTheme,
     PaneDragged(pane_grid::DragEvent),
     PaneResized(pane_grid::ResizeEvent),
+    ComposerChanged(String),
+    SendPrompt,
+    SteerPrompt,
+    Stop,
+    ModelSelected(String),
+    ThinkingLevelSelected(String),
+    LinkClicked(String),
 }
 
 /// Top-level GUI state.
@@ -44,6 +55,7 @@ pub struct App {
     projects: ProjectList,
     selected_project: Option<PathBuf>,
     panes: pane_grid::State<PaneContent>,
+    active_pane: pane_grid::Pane,
     project_input: Option<String>,
     appearance: Appearance,
 }
@@ -56,15 +68,21 @@ impl App {
         let projects = ProjectList::scan(&config);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
         let title = pane_title(selected_project.as_ref());
-        let (panes, _pane) = pane_grid::State::new(PaneContent {
+        let mut chat = ChatModel::new();
+        chat.set_model(&config.general.default_model);
+        chat.set_thinking_level(&config.general.default_thinking);
+        let (panes, active_pane) = pane_grid::State::new(PaneContent {
             project: selected_project.clone(),
             title,
+            chat,
+            input: String::new(),
         });
         Self {
             config,
             projects,
             selected_project,
             panes,
+            active_pane,
             project_input: None,
             appearance: theme::current_appearance(),
         }
@@ -136,6 +154,33 @@ impl App {
             Message::PaneResized(event) => {
                 self.panes.resize(event.split, event.ratio);
             }
+            Message::ComposerChanged(value) => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.input = value;
+                }
+            }
+            Message::SendPrompt => {
+                self.submit_prompt();
+            }
+            Message::SteerPrompt => {
+                self.submit_prompt();
+            }
+            Message::Stop => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.chat.request_stop();
+                }
+            }
+            Message::ModelSelected(model) => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.chat.set_model(&model);
+                }
+            }
+            Message::ThinkingLevelSelected(level) => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.chat.set_thinking_level(&level);
+                }
+            }
+            Message::LinkClicked(_) => {}
         }
         Task::none()
     }
@@ -172,16 +217,9 @@ impl App {
     }
 
     fn workspace_view(&self) -> Element<'_, Message> {
+        let theme = self.theme();
         let grid = pane_grid(&self.panes, |_pane, content, _is_maximized| {
-            let mut body = column![text(i18n::SESSION_PLACEHOLDER).size(18)].spacing(8);
-            if let Some(project) = &content.project {
-                body = body.push(text(project.display().to_string()));
-            }
-            body = body.push(text(i18n::SESSION_PENDING));
-            let body = container(body)
-                .padding(16)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
+            let body = views::chat::view(&content.chat, &content.input, &theme);
             let title_bar = pane_grid::TitleBar::new(text(&content.title).size(14));
             pane_grid::Content::new(body).title_bar(title_bar)
         })
@@ -205,10 +243,36 @@ impl App {
             Action::ProjectPalette => {
                 self.project_input = Some(String::new());
             }
-            Action::NextTab | Action::CloseTab | Action::SendPrompt | Action::Stop => {}
+            Action::SendPrompt => {
+                self.submit_prompt();
+            }
+            Action::Stop => {
+                if let Some(pane) = self.active_pane_mut() {
+                    pane.chat.request_stop();
+                }
+            }
+            Action::NextTab | Action::CloseTab => {}
             Action::CloseDialog => {
                 self.project_input = None;
             }
+        }
+    }
+
+    fn active_pane_mut(&mut self) -> Option<&mut PaneContent> {
+        let pane = self.active_pane;
+        self.panes.get_mut(pane)
+    }
+
+    fn submit_prompt(&mut self) {
+        if let Some(pane) = self.active_pane_mut() {
+            let text = pane.input.trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            pane.chat.apply_event(&Event::MessageEnd {
+                message: serde_json::json!({ "role": "user", "content": text }),
+            });
+            pane.input.clear();
         }
     }
 

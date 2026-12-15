@@ -62,3 +62,51 @@ pub const EMPTY_NO_PI: &str = "pi was not found. Install pi or check the binary 
 
 /// Empty state: no tracker modules are enabled.
 pub const EMPTY_NO_MODULES: &str = "No tracker modules are enabled.";
+
+/// Placeholder in the chat composer input.
+pub const COMPOSER_PLACEHOLDER: &str = "Type a prompt…";
+
+/// Button that sends the prompt as a steering message.
+pub const STEER_PROMPT: &str = "Steer";
+
+/// Button label while an abort has been requested.
+pub const STOPPING: &str = "Stopping…";
+
+/// Indicator shown while context compaction is running.
+pub const COMPACTING: &str = "Compacting context…";
+
+/// Empty chat timeline hint.
+pub const CHAT_EMPTY: &str = "Start the conversation with a prompt.";
+
+/// Label for the model selector.
+pub const MODEL_LABEL: &str = "Model";
+
+/// Placeholder for the model selector.
+pub const MODEL_PLACEHOLDER: &str = "Select model";
+
+/// Label for the thinking level selector.
+pub const THINKING_LABEL: &str = "Thinking";
+
+/// Placeholder for the thinking level selector.
+pub const THINKING_PLACEHOLDER: &str = "Select thinking level";
+
+/// Role label for user messages.
+pub const ROLE_USER: &str = "You";
+
+/// Role label for assistant messages.
+pub const ROLE_ASSISTANT: &str = "Assistant";
+
+/// Tool card state while the call is running.
+pub const TOOL_RUNNING: &str = "running";
+
+/// Tool card state after an error result.
+pub const TOOL_ERROR: &str = "error";
+
+/// Tool card state after a successful result.
+pub const TOOL_DONE: &str = "done";
+
+/// Queue summary prefix for steering messages.
+pub const QUEUE_STEER: &str = "steer";
+
+/// Queue summary prefix for follow-up messages.
+pub const QUEUE_FOLLOW_UP: &str = "follow-up";
