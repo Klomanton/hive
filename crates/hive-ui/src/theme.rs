@@ -154,11 +154,6 @@ pub fn theme(appearance: Appearance) -> Theme {
     }
 }
 
-/// Reads the palette from the current Omarchy theme if available.
-pub fn omarchy_palette() -> Option<Palette> {
-    load_omarchy().1
-}
-
 /// Reads a palette from an explicit Omarchy `colors.toml` path.
 pub fn load_omarchy_palette(path: impl AsRef<Path>) -> Option<Palette> {
     read_omarchy(path.as_ref()).map(|(_, palette)| palette)

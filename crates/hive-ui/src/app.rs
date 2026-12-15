@@ -935,9 +935,10 @@ impl App {
                 return;
             }
         };
-        // A connect or reconnect reloads session history from `sessions.messages`; the
-        // subscription resumes after the snapshot seq so the retained ring cannot replay
-        // messages that history already contains.
+        // A connect or reconnect reloads non-empty session history from `sessions.messages`
+        // before any queued subscription events are applied on the next tick. The subscription
+        // resumes after the snapshot seq; `ChatModel` dedupes any message that is both in the
+        // fetched history and replayed from the retained ring (`seq > snapshot seq`).
         self.messages_loaded.clear();
         self.daemon = Some(DaemonConnection {
             client,
@@ -987,8 +988,9 @@ impl App {
 
     /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
     ///
-    /// The live connection is kept and existing chat messages are preserved, so resync never
-    /// replays already-applied events or claims that the daemon is not running.
+    /// The live connection is kept. Snapshot sessions reload history from `sessions.messages`
+    /// before the new subscription replays events after the snapshot seq, picking up messages
+    /// that dropped out of the ring; an empty history response preserves displayed messages.
     fn resync_events(&mut self) {
         let snapshot = match self.daemon.as_mut() {
             Some(conn) => conn.client.state_snapshot(),
@@ -1011,6 +1013,7 @@ impl App {
                 return;
             }
         };
+        self.messages_loaded.clear();
         self.apply_snapshot(sessions);
         let subscription = match self.daemon.as_mut() {
             Some(conn) => conn.client.subscribe(Some(seq)),
@@ -1469,6 +1472,11 @@ impl App {
                 .unwrap_or_default(),
         };
         self.messages_loaded.insert(id.to_owned());
+        // `sessions.messages` returns an empty list for sessions without a live pi process.
+        // Never replace already displayed chat (especially on reconnect/resync) with it.
+        if messages.is_empty() {
+            return;
+        }
         let chat = match self.session_panes.get_mut(id) {
             Some(pane) => {
                 pane.chat.load_history(&messages);

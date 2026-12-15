@@ -87,3 +87,43 @@ fn session_state_drives_run_state_and_clears_streaming_when_settled() {
         assert!(!model.can_stop(), "expected !can_stop for {state:?}");
     }
 }
+
+#[test]
+fn duplicate_message_with_same_timestamp_is_suppressed() {
+    let message = json!({
+        "role": "assistant",
+        "content": "Echo",
+        "timestamp": 1_700_000_000_000_u64
+    });
+    let mut model = ChatModel::new();
+    model.load_history(std::slice::from_ref(&message));
+    model.apply_event(&Event::MessageEnd { message });
+    assert_eq!(model.messages().len(), 1);
+    assert_eq!(model.messages()[0].text, "Echo");
+}
+
+#[test]
+fn messages_with_different_timestamps_are_both_committed() {
+    let mut model = ChatModel::new();
+    for timestamp in [1_700_000_000_000_u64, 1_700_000_001_000] {
+        model.apply_event(&Event::MessageEnd {
+            message: json!({
+                "role": "assistant",
+                "content": "Echo",
+                "timestamp": timestamp
+            }),
+        });
+    }
+    assert_eq!(model.messages().len(), 2);
+}
+
+#[test]
+fn consecutive_identical_messages_without_timestamp_are_suppressed_once() {
+    let mut model = ChatModel::new();
+    let message = json!({"role": "assistant", "content": "No timestamp"});
+    model.apply_event(&Event::MessageEnd {
+        message: message.clone(),
+    });
+    model.apply_event(&Event::MessageEnd { message });
+    assert_eq!(model.messages().len(), 1);
+}

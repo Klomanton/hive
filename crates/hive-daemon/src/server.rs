@@ -1177,11 +1177,14 @@ fn sessions_ui_response(daemon: &Arc<Daemon>, request: &Request) -> Result<Value
 }
 
 fn state_snapshot(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {
+    // Read the bus cursor before the store: a state persisted and published while the snapshot
+    // is being built then has `seq > snapshot seq`, so `subscribe(Some(seq))` replays it
+    // (at-least-once; re-applying a state event is idempotent).
+    let seq = lock(&daemon.bus).latest_seq();
     let projects = projects_list(daemon)?;
     let sessions = lock(&daemon.store)
         .sessions(&SessionFilter::default())
         .map_err(internal)?;
-    let seq = lock(&daemon.bus).latest_seq();
     Ok(json!({
         "projects": projects,
         "sessions": sessions,

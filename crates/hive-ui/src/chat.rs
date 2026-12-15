@@ -15,6 +15,14 @@ pub struct ChatMessage {
     pub text: String,
 }
 
+/// Identity of a committed message used to suppress replayed duplicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageIdentity {
+    role: String,
+    text: String,
+    timestamp: Option<String>,
+}
+
 /// One tool call rendered as a card in the chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCard {
@@ -48,6 +56,7 @@ pub enum TimelineEntry {
 pub struct ChatModel {
     messages: Vec<ChatMessage>,
     message_markdown: Vec<Vec<markdown::Item>>,
+    message_identities: Vec<MessageIdentity>,
     streaming_text: String,
     streaming_markdown: Vec<markdown::Item>,
     tool_cards: Vec<ToolCard>,
@@ -76,11 +85,8 @@ impl ChatModel {
                     .unwrap_or("assistant")
                     .to_owned();
                 let text = message_text(message.get("content"));
-                let items: Vec<markdown::Item> = markdown::parse(&text).collect();
-                let index = self.messages.len();
-                self.messages.push(ChatMessage { role, text });
-                self.message_markdown.push(items);
-                self.timeline.push(TimelineEntry::Message(index));
+                let timestamp = message_timestamp(message);
+                self.commit_message(role, text, timestamp);
                 self.streaming_text.clear();
                 self.streaming_markdown.clear();
             }
@@ -209,6 +215,7 @@ impl ChatModel {
     pub fn load_history(&mut self, messages: &[Value]) {
         self.messages.clear();
         self.message_markdown.clear();
+        self.message_identities.clear();
         self.streaming_text.clear();
         self.streaming_markdown.clear();
         self.tool_cards.clear();
@@ -220,12 +227,37 @@ impl ChatModel {
                 .unwrap_or("assistant")
                 .to_owned();
             let text = message_text(message.get("content"));
-            let items: Vec<markdown::Item> = markdown::parse(&text).collect();
-            let index = self.messages.len();
-            self.messages.push(ChatMessage { role, text });
-            self.message_markdown.push(items);
-            self.timeline.push(TimelineEntry::Message(index));
+            let timestamp = message_timestamp(message);
+            self.commit_message(role, text, timestamp);
         }
+    }
+
+    /// Commits one message unless an identical duplicate is already present.
+    ///
+    /// Messages carrying a pi `timestamp` are deduped by full identity `(role, text, timestamp)`
+    /// anywhere in the timeline, so legitimate messages with different timestamps are kept.
+    /// Without a timestamp only a consecutive identical `(role, text)` commit is suppressed.
+    fn commit_message(&mut self, role: String, text: String, timestamp: Option<String>) {
+        let identity = MessageIdentity {
+            role: role.clone(),
+            text: text.clone(),
+            timestamp,
+        };
+        let duplicate = match &identity.timestamp {
+            Some(_) => self.message_identities.contains(&identity),
+            None => self.message_identities.last().is_some_and(|last| {
+                last.role == identity.role && last.text == identity.text && last.timestamp.is_none()
+            }),
+        };
+        if duplicate {
+            return;
+        }
+        let items: Vec<markdown::Item> = markdown::parse(&text).collect();
+        let index = self.messages.len();
+        self.messages.push(ChatMessage { role, text });
+        self.message_markdown.push(items);
+        self.message_identities.push(identity);
+        self.timeline.push(TimelineEntry::Message(index));
     }
 
     /// Committed messages for the session.
@@ -326,6 +358,15 @@ impl ChatModel {
             self.streaming_text.clear();
             self.streaming_markdown.clear();
         }
+    }
+}
+
+/// Extracts a normalized pi message `timestamp`, when present.
+fn message_timestamp(message: &Value) -> Option<String> {
+    match message.get("timestamp") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(value) => Some(value.to_string()),
     }
 }
 

@@ -20,6 +20,8 @@ struct FakeState {
     snapshot_seqs: Vec<u64>,
     snapshot_calls: usize,
     messages: Vec<Value>,
+    message_batches: Vec<Vec<Value>>,
+    message_calls: usize,
     ring: Vec<Value>,
 }
 
@@ -29,6 +31,8 @@ impl FakeState {
             snapshot_seqs,
             snapshot_calls: 0,
             messages,
+            message_batches: Vec::new(),
+            message_calls: 0,
             ring,
         }
     }
@@ -39,6 +43,17 @@ impl FakeState {
             .min(self.snapshot_seqs.len().saturating_sub(1));
         self.snapshot_calls += 1;
         self.snapshot_seqs[index]
+    }
+
+    fn next_messages(&mut self) -> Vec<Value> {
+        if self.message_batches.is_empty() {
+            return self.messages.clone();
+        }
+        let index = self
+            .message_calls
+            .min(self.message_batches.len().saturating_sub(1));
+        self.message_calls += 1;
+        self.message_batches[index].clone()
     }
 }
 
@@ -155,12 +170,20 @@ fn message(role: &str, text: &str) -> Value {
     json!({"role": role, "content": text})
 }
 
+fn timestamped_message(role: &str, text: &str, timestamp: u64) -> Value {
+    json!({"role": role, "content": text, "timestamp": timestamp})
+}
+
 fn message_event(seq: u64, role: &str, text: &str) -> Value {
+    message_event_with(seq, message(role, text))
+}
+
+fn message_event_with(seq: u64, message: Value) -> Value {
     json!({
         "event": "session.message",
         "data": {
             "session_id": "s-1",
-            "message": message(role, text)
+            "message": message
         },
         "seq": seq
     })
@@ -219,7 +242,7 @@ fn handle_connection(
             ),
             "sessions.list" => send_response(&mut stream, &id, json!([session_summary("idle")])),
             "sessions.messages" => {
-                let messages = lock(&state).messages.clone();
+                let messages = lock(&state).next_messages();
                 send_response(&mut stream, &id, json!({"messages": messages}));
             }
             "state.snapshot" => {
@@ -445,6 +468,117 @@ fn reconnect_reloads_messages_and_subscribes_after_snapshot_seq() {
         since.iter().all(Option::is_some),
         "subscriptions must never start from since=None: {since:?}"
     );
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn reconnect_preserves_chat_when_sessions_messages_is_empty() {
+    let mut daemon = FakeDaemon::start(FakeState::new(
+        vec![1, 2],
+        vec![message("user", "Hello"), message("assistant", "Hi")],
+        Vec::new(),
+    ));
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+    let initial = pump_until(&mut app, Duration::from_secs(2), |app| {
+        chat_texts(app) == vec!["Hello", "Hi"]
+    });
+    assert!(initial, "initial history missing: {:?}", chat_texts(&app));
+    assert_eq!(daemon.subscribe_since(), vec![Some(1)]);
+
+    daemon.drop_subscriptions();
+    let closed = pump_until(&mut app, Duration::from_secs(2), |app| {
+        app.status()
+            .is_some_and(|status| status.contains(i18n::DAEMON_UNAVAILABLE))
+    });
+    assert!(closed, "connection loss was not reported");
+
+    // A finished/closed session has no live pi process, so the daemon returns no messages.
+    daemon.update(|state| {
+        state.snapshot_seqs = vec![2];
+        state.messages = Vec::new();
+    });
+
+    let reconnected = pump_until(&mut app, Duration::from_secs(4), |app| {
+        app.status().is_none() && daemon.subscribe_since().len() >= 2
+    });
+    assert!(
+        reconnected,
+        "reconnect did not complete; status={:?}",
+        app.status()
+    );
+    settle(&mut app, Duration::from_millis(150));
+    assert_eq!(
+        chat_texts(&app),
+        vec!["Hello", "Hi"],
+        "empty sessions.messages must not wipe displayed chat on reconnect"
+    );
+    assert_eq!(daemon.subscribe_since(), vec![Some(1), Some(2)]);
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn replayed_message_also_present_in_fetched_history_is_not_duplicated() {
+    let echoed = timestamped_message("assistant", "Echo", 1_700_000_000_000);
+    let mut daemon = FakeDaemon::start(FakeState::new(
+        vec![2],
+        vec![echoed.clone()],
+        vec![message_event_with(3, echoed)],
+    ));
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+
+    let loaded = pump_until(&mut app, Duration::from_secs(2), |app| {
+        chat_texts(app) == vec!["Echo"]
+    });
+    assert!(loaded, "fetched history missing: {:?}", chat_texts(&app));
+    settle(&mut app, Duration::from_millis(200));
+    assert_eq!(daemon.subscribe_since(), vec![Some(2)]);
+    assert_eq!(
+        chat_texts(&app),
+        vec!["Echo"],
+        "event with seq > snapshot seq also present in fetched history must commit once"
+    );
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn resync_reloads_history_messages_dropped_from_the_ring() {
+    let before = message("assistant", "Before gap");
+    let recovered = message("assistant", "Recovered");
+    let after = message("assistant", "After gap");
+    let mut state = FakeState::new(
+        vec![2, 4],
+        Vec::new(),
+        vec![
+            message_event_with(3, before.clone()),
+            message_event_with(5, after),
+        ],
+    );
+    state.message_batches = vec![vec![before.clone()], vec![before, recovered]];
+    let mut daemon = FakeDaemon::start(state);
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+
+    let done = pump_until(&mut app, Duration::from_secs(3), |app| {
+        chat_texts(app) == vec!["Before gap", "Recovered", "After gap"]
+    });
+    assert!(
+        done,
+        "resync did not reload history dropped from the ring; status={:?}, messages={:?}",
+        app.status(),
+        chat_texts(&app)
+    );
+    assert_eq!(daemon.subscribe_since(), vec![Some(2), Some(4)]);
 
     drop(app);
     daemon.shutdown();
