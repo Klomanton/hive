@@ -11,13 +11,16 @@ path = "src/main.rs"
 
 [dependencies]
 hive-core = { workspace = true }
+hive-ipc = { workspace = true }
 hive-mod-api = { workspace = true }
 hive-pi = { workspace = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "markdown", "thread-pool", "tiny-skia", "wayland"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
+hive-daemon = { path = "../hive-daemon" }
 hive-mod-demo = { workspace = true }
 hive-testkit = { workspace = true }
 tempfile = { workspace = true }

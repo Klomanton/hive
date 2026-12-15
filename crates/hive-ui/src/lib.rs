@@ -3,6 +3,7 @@
 pub mod action_dialog;
 pub mod app;
 pub mod chat;
+pub mod client;
 pub mod headless;
 pub mod history;
 pub mod i18n;
