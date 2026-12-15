@@ -18,6 +18,7 @@ use hive_ipc::{
     METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS,
     PROTOCOL_VERSION,
 };
+use hive_pi::state::is_quota_error;
 use hive_pi::ui::ExtensionUiResponse;
 use hive_pi::ui_bridge::{safe_log_line, SubmitOutcome};
 use hive_pi::{provider_error_reason, state_transition, Command, Event as PiEvent, SpawnOptions};
@@ -31,7 +32,10 @@ use tokio::task::JoinHandle;
 
 use crate::subs::PiAuthCheck;
 use crate::supervisor::{self, Session, Update};
-use crate::{lock, Daemon, DaemonError, DaemonOptions};
+use crate::{
+    lock, Daemon, DaemonError, DaemonOptions, EndedSession, ENDED_SESSIONS_CAP,
+    ENDED_SESSION_TTL_SECS,
+};
 
 /// Response timeout of synchronous pi commands (`get_state`, `set_model`, ...).
 const PI_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,6 +99,7 @@ pub async fn serve(options: DaemonOptions) -> Result<(), DaemonError> {
     shutdown_sessions(&daemon).await;
     consumer.abort();
     status_task.abort();
+    daemon.shutdown_worker();
     let _ = std::fs::remove_file(&daemon.paths.socket_file);
     let _ = std::fs::remove_file(&daemon.paths.pid_file);
     daemon.log("info", "hived stopped");
@@ -140,7 +145,9 @@ async fn status_loop(daemon: Arc<Daemon>) {
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     loop {
         interval.tick().await;
-        daemon.flush_status();
+        if daemon.status_dirty.load(Ordering::Acquire) {
+            daemon.request_status_flush();
+        }
     }
 }
 
@@ -243,24 +250,29 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
     let current = session.state();
     let next = state_transition(current, &event);
     let reason = provider_error_reason(&event);
-    if let Some(reason) = &reason {
-        let (provider, _) = split_model(session_model.as_deref());
-        if let Some(provider) = provider {
-            lock(&daemon.quota_log).record(&provider, reason, ts);
-            daemon.publish(
-                event_names::SUBS_CHANGED,
-                json!({
-                    "reason": "quota_error",
-                    "provider": provider,
-                    "ts": ts,
-                }),
-            );
-        }
-    }
     if next != current {
         session.set_state(next);
         if let Some(reason) = &reason {
             session.set_last_error(Some(reason.clone()));
+        }
+        // Only quota/balance-classified provider errors go into the quota log and announce
+        // `subs.changed`; network/5xx/invalid-model errors still end the session as `error`.
+        // Recording only on the transition to `error` also dedupes MessageEnd + TurnEnd.
+        if next == SessionState::Error {
+            if let Some(reason) = reason.as_deref().filter(|reason| is_quota_error(reason)) {
+                let (provider, _) = split_model(session_model.as_deref());
+                if let Some(provider) = provider {
+                    lock(&daemon.quota_log).record(&provider, reason, ts);
+                    daemon.publish(
+                        event_names::SUBS_CHANGED,
+                        json!({
+                            "reason": "quota_error",
+                            "provider": provider,
+                            "ts": ts,
+                        }),
+                    );
+                }
+            }
         }
         persist_state(daemon, session_id, next, reason.as_deref());
         publish_state(daemon, session_id, next);
@@ -282,8 +294,17 @@ fn on_ui_request(
     match outcome {
         SubmitOutcome::Dialog => {
             let current = session.state();
-            if session.ui_state(current) == SessionState::WaitingUser
-                && session.set_state(SessionState::WaitingUser)
+            if current.is_terminal() {
+                daemon.log(
+                    "warn",
+                    &format!(
+                        "ignoring UI dialog state change for terminal session={} state={}",
+                        session_id.as_str(),
+                        current.as_str()
+                    ),
+                );
+            } else if session.ui_state(current) == SessionState::WaitingUser
+                && session.set_state_if(current, SessionState::WaitingUser)
             {
                 persist_state(daemon, session_id, SessionState::WaitingUser, None);
                 publish_state(daemon, session_id, SessionState::WaitingUser);
@@ -327,8 +348,17 @@ fn schedule_ui_expiry(
         let wait_ms = deadline_ms.saturating_sub(now_unix_ms());
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         let expired = session.expire_ui_requests(now_unix_ms());
-        for response in &expired {
-            let _ = session.respond_ui(response);
+        let still_live = lock(&daemon.sessions)
+            .get(&session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &session));
+        if !still_live {
+            return;
+        }
+        // Publish the transition before talking to pi so a fast `agent_settled` cannot race
+        // ahead of `waiting_user -> running`.
+        if session.set_running_if_ui_idle() {
+            persist_state(&daemon, &session_id, SessionState::Running, None);
+            publish_state(&daemon, &session_id, SessionState::Running);
         }
         let still_live = lock(&daemon.sessions)
             .get(&session_id)
@@ -336,12 +366,16 @@ fn schedule_ui_expiry(
         if !still_live {
             return;
         }
-        if session.ui_pending_len() == 0
-            && session.state() == SessionState::WaitingUser
-            && session.set_state(SessionState::Running)
-        {
-            persist_state(&daemon, &session_id, SessionState::Running, None);
-            publish_state(&daemon, &session_id, SessionState::Running);
+        for response in &expired {
+            if let Err(err) = session.respond_ui(response) {
+                daemon.log(
+                    "warn",
+                    &format!(
+                        "cannot send expired UI response session={}: {err}",
+                        session_id.as_str()
+                    ),
+                );
+            }
         }
     });
 }
@@ -364,6 +398,13 @@ fn on_exit(
     };
     let current = session.state();
     if current.is_terminal() {
+        let since = lock(&daemon.session_since)
+            .get(session_id)
+            .copied()
+            .unwrap_or_else(now_unix);
+        remember_ended_session(daemon, session_id, current, since);
+        prune_session_tracking(daemon, session_id);
+        daemon.schedule_status_flush();
         return;
     }
     let next = if code == Some(0) {
@@ -388,12 +429,50 @@ fn on_exit(
     } else {
         None
     };
+    let ts = now_unix();
     session.set_state(next);
     if let Some(reason) = &reason {
         session.set_last_error(Some(reason.clone()));
     }
     persist_state(daemon, session_id, next, reason.as_deref());
+    remember_ended_session(daemon, session_id, next, ts);
     publish_state(daemon, session_id, next);
+    prune_session_tracking(daemon, session_id);
+}
+
+fn remember_ended_session(
+    daemon: &Daemon,
+    session_id: &SessionId,
+    state: SessionState,
+    since: i64,
+) {
+    let now = now_unix();
+    let mut ended = lock(&daemon.ended_sessions);
+    ended.insert(
+        session_id.clone(),
+        EndedSession {
+            state,
+            since,
+            ended_at: now,
+        },
+    );
+    ended.retain(|_, entry| now.saturating_sub(entry.ended_at) <= ENDED_SESSION_TTL_SECS);
+    if ended.len() > ENDED_SESSIONS_CAP {
+        let mut by_age: Vec<(SessionId, i64)> = ended
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.ended_at))
+            .collect();
+        by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        let excess = ended.len() - ENDED_SESSIONS_CAP;
+        for (id, _) in by_age.into_iter().take(excess) {
+            ended.remove(&id);
+        }
+    }
+}
+
+fn prune_session_tracking(daemon: &Daemon, session_id: &SessionId) {
+    lock(&daemon.launched_from_ui).remove(session_id);
+    lock(&daemon.session_since).remove(session_id);
 }
 
 fn persist_state(
@@ -1009,6 +1088,8 @@ async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
     };
     let session = supervisor::start(summary.id.clone(), &spawn_options, daemon.updates.clone())
         .map_err(|err| internal(format!("cannot spawn pi: {err}")))?;
+    lock(&daemon.launched_from_ui).insert(summary.id.clone());
+    lock(&daemon.ended_sessions).remove(&summary.id);
     lock(&daemon.sessions).insert(summary.id.clone(), Arc::clone(&session));
     if session.set_state(SessionState::Starting) {
         publish_state(daemon, &summary.id, SessionState::Starting);
@@ -1127,11 +1208,22 @@ fn sessions_close(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcE
             libc::SIGTERM
         };
         session.signal_group(signal);
-        if !session.state().is_terminal() {
+        let current = session.state();
+        if !current.is_terminal() {
+            let ts = now_unix();
             session.set_state(SessionState::Stopped);
             persist_state(daemon, &id, SessionState::Stopped, None);
+            remember_ended_session(daemon, &id, SessionState::Stopped, ts);
             publish_state(daemon, &id, SessionState::Stopped);
+        } else {
+            let since = lock(&daemon.session_since)
+                .get(&id)
+                .copied()
+                .unwrap_or_else(now_unix);
+            remember_ended_session(daemon, &id, current, since);
+            daemon.schedule_status_flush();
         }
+        prune_session_tracking(daemon, &id);
     } else if lock(&daemon.store)
         .session(&id)
         .map_err(internal)?
@@ -1244,43 +1336,77 @@ async fn sessions_rename(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
 
 fn sessions_ui_response(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
     let params: UiResponseParams = parse_params(request)?;
-    let session = live_session(daemon, &params.session_id)?;
     let request_id = params.request_id;
-    let response = if let Some(confirmed) = params.answer.get("confirmed").and_then(Value::as_bool)
-    {
-        ExtensionUiResponse::confirmed(request_id.clone(), confirmed)
-    } else if params.answer.get("cancelled").and_then(Value::as_bool) == Some(true) {
-        ExtensionUiResponse::cancelled(request_id.clone())
-    } else if let Some(value) = params.answer.get("value") {
-        ExtensionUiResponse::value(
-            request_id.clone(),
-            value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string()),
-        )
-    } else if let Some(text) = params.answer.as_str() {
-        ExtensionUiResponse::value(request_id.clone(), text)
-    } else {
-        ExtensionUiResponse::cancelled(request_id.clone())
-    };
+    let response = ui_response_from_answer(&request_id, &params.answer)?;
+    let session_id = SessionId::new(params.session_id.clone());
+    let session = live_session(daemon, &params.session_id)?;
     if !session.answer_ui_request(&request_id, response.clone()) {
         return Err(IpcError::invalid_request(format!(
             "extension UI request `{request_id}` is not pending (expired, unknown or already answered)"
         )));
     }
-    session
-        .respond_ui(&response)
-        .map_err(|err| internal(format!("cannot answer extension UI request: {err}")))?;
-    let session_id = SessionId::new(params.session_id);
-    if session.ui_pending_len() == 0
-        && session.state() == SessionState::WaitingUser
-        && session.set_state(SessionState::Running)
-    {
+    let still_live = || {
+        lock(&daemon.sessions)
+            .get(&session_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &session))
+    };
+    if !still_live() {
+        return Err(IpcError::not_found(format!(
+            "session `{}` is not running",
+            params.session_id
+        )));
+    }
+    // Publish the transition before answering pi so a fast `agent_settled` cannot race ahead
+    // of `waiting_user -> running`.
+    if session.set_running_if_ui_idle() {
         persist_state(daemon, &session_id, SessionState::Running, None);
         publish_state(daemon, &session_id, SessionState::Running);
     }
+    if !still_live() {
+        return Err(IpcError::not_found(format!(
+            "session `{}` is not running",
+            params.session_id
+        )));
+    }
+    session.respond_ui(&response).map_err(|err| {
+        daemon.log(
+            "warn",
+            &format!(
+                "cannot answer extension UI request session={} id={request_id}: {err}",
+                session_id.as_str()
+            ),
+        );
+        internal(format!("cannot answer extension UI request: {err}"))
+    })?;
     Ok(json!({}))
+}
+
+fn ui_response_from_answer(
+    request_id: &str,
+    answer: &Value,
+) -> Result<ExtensionUiResponse, IpcError> {
+    if let Some(confirmed) = answer.get("confirmed").and_then(Value::as_bool) {
+        Ok(ExtensionUiResponse::confirmed(
+            request_id.to_owned(),
+            confirmed,
+        ))
+    } else if answer.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        Ok(ExtensionUiResponse::cancelled(request_id.to_owned()))
+    } else if let Some(value) = answer.get("value") {
+        Ok(ExtensionUiResponse::value(
+            request_id.to_owned(),
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string()),
+        ))
+    } else if let Some(text) = answer.as_str() {
+        Ok(ExtensionUiResponse::value(request_id.to_owned(), text))
+    } else {
+        Err(IpcError::invalid_request(format!(
+            "invalid `answer` for extension UI request `{request_id}`: expected a string or an object with `confirmed`, `cancelled` or `value`"
+        )))
+    }
 }
 
 /// Spec §10 / T14: active/fallback subscriptions, provider readiness and the 24 h quota log.

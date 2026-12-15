@@ -248,13 +248,21 @@ impl StatusWriter {
         }
     }
 
+    /// True when the throttle allows a write at `now_ms` (or nothing has been written yet).
+    ///
+    /// Callers can check this before building an expensive status snapshot.
+    pub fn is_due(&self, now_ms: u64) -> bool {
+        match self.last_written_ms {
+            Some(last) => now_ms.saturating_sub(last) >= STATUS_WRITE_INTERVAL_MS,
+            None => true,
+        }
+    }
+
     /// Writes `status` when at least [`STATUS_WRITE_INTERVAL_MS`] have passed since the last
     /// write (or when nothing has been written yet). Returns whether a write happened.
     pub fn maybe_write(&mut self, now_ms: u64, status: &StatusFile) -> Result<bool, NotifyError> {
-        if let Some(last) = self.last_written_ms {
-            if now_ms.saturating_sub(last) < STATUS_WRITE_INTERVAL_MS {
-                return Ok(false);
-            }
+        if !self.is_due(now_ms) {
+            return Ok(false);
         }
         write_status_file(&self.path, status)?;
         self.last_written_ms = Some(now_ms);

@@ -83,6 +83,25 @@ pub fn provider_error_reason(event: &Event) -> Option<String> {
     Some(reason.to_owned())
 }
 
+/// True when a provider error reason looks like a quota/balance/rate-limit failure.
+///
+/// Network, 5xx and invalid-model errors are not quota errors and must not be pushed into the
+/// daemon's quota log.
+pub fn is_quota_error(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    [
+        "quota",
+        "balance",
+        "insufficient",
+        "limit",
+        "credit",
+        "429",
+        "402",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn stop_reason(message: &Value) -> Option<&str> {
     message.get("stopReason").and_then(Value::as_str)
 }

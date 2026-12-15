@@ -264,6 +264,12 @@ pub const SUBS_TITLE: &str = "Subscriptions";
 /// Button that returns from subscriptions to the workspace.
 pub const SUBS_BACK: &str = "Back to workspace";
 
+/// Toolbar button that forces fresh provider auth checks in the background.
+pub const SUBS_REFRESH: &str = "Refresh";
+
+/// Small indicator shown while a background subscriptions request is in flight.
+pub const SUBS_REFRESHING: &str = "Refreshing…";
+
 /// Label of the active subscription row.
 pub const SUBS_ACTIVE: &str = "Active";
 

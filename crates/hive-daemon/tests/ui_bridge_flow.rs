@@ -480,3 +480,81 @@ fn answering_one_of_two_queued_dialogs_stays_waiting_user() {
     drop(events);
     stop_daemon(control, handle);
 }
+
+/// Spec §5.4: a malformed `answer` is rejected without removing or cancelling the dialog.
+#[test]
+fn malformed_ui_answer_is_rejected_without_cancelling_dialog() {
+    let (_env, socket_path, handle) = start_daemon("ask_user", None);
+
+    let mut events = TestConn::connect(&socket_path);
+    events.hello();
+    events.call_ok("events.subscribe", json!({}));
+
+    let mut control = TestConn::connect(&socket_path);
+    control.hello();
+
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_string_lossy().into_owned();
+    let session_id = create_session(&mut control, &project_path);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no session.ui_request for {session_id}"
+        );
+        let event = events.read_event();
+        if event.event == "session.ui_request" && event.data["session_id"] == session_id.as_str() {
+            assert_eq!(event.data["request"]["id"], "ui-1");
+            break;
+        }
+    }
+
+    let malformed = control.call(
+        "sessions.ui_response",
+        json!({
+            "session_id": session_id,
+            "request_id": "ui-1",
+            "answer": 42,
+        }),
+    );
+    let error = malformed.error.expect("malformed answer must be rejected");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(
+        error.message.contains("answer"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        session_summary(&mut control, &project_path, &session_id)["state"],
+        "waiting_user",
+        "malformed answer must not cancel the pending dialog"
+    );
+
+    let answered = control.call(
+        "sessions.ui_response",
+        json!({
+            "session_id": session_id,
+            "request_id": "ui-1",
+            "answer": {"confirmed": true},
+        }),
+    );
+    assert!(
+        answered.is_ok(),
+        "valid answer failed: {:?}",
+        answered.error
+    );
+
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "session did not reach done after valid answer"
+        );
+        let event = events.read_event();
+        if session_state_is(&event, &session_id, "done") {
+            break;
+        }
+    }
+
+    drop(events);
+    stop_daemon(control, handle);
+}

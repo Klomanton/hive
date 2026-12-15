@@ -75,6 +75,34 @@ impl Session {
         }
     }
 
+    /// Compare-and-set: moves `current` to `next` only when the state is still `current`.
+    ///
+    /// Returns `true` when the transition happened; a no-op (`current == next`) returns `false`.
+    pub fn set_state_if(
+        &self,
+        current: hive_core::SessionState,
+        next: hive_core::SessionState,
+    ) -> bool {
+        let mut state = lock(&self.state);
+        if *state != current || current == next {
+            return false;
+        }
+        *state = next;
+        true
+    }
+
+    /// Atomically returns a `waiting_user` session to `running` when no dialog remains queued.
+    pub fn set_running_if_ui_idle(&self) -> bool {
+        let bridge = lock(&self.ui_bridge);
+        if bridge.pending_len() != 0 {
+            return false;
+        }
+        self.set_state_if(
+            hive_core::SessionState::WaitingUser,
+            hive_core::SessionState::Running,
+        )
+    }
+
     pub fn last_error(&self) -> Option<String> {
         lock(&self.last_error).clone()
     }

@@ -1,5 +1,7 @@
 //! Session tab strip with status badges, close buttons and status counters.
 
+use std::collections::BTreeMap;
+
 use iced::widget::{button, container, row, text};
 use iced::{Alignment, Element, Length, Theme};
 
@@ -10,6 +12,14 @@ use crate::views::status_badge;
 
 /// Renders the tab strip above the pane grid.
 pub fn view<'a>(tabs: &'a SessionTabs) -> Element<'a, Message> {
+    view_with_statuses(tabs, None)
+}
+
+/// Renders the tab strip with optional per-session extension status markers.
+pub fn view_with_statuses<'a>(
+    tabs: &'a SessionTabs,
+    statuses: Option<&'a BTreeMap<String, String>>,
+) -> Element<'a, Message> {
     let active = tabs.active();
     let mut strip = row![].spacing(4).align_y(Alignment::Center);
 
@@ -30,9 +40,11 @@ pub fn view<'a>(tabs: &'a SessionTabs) -> Element<'a, Message> {
             let close = button(text(i18n::CLOSE_TAB_BUTTON))
                 .on_press(Message::RequestCloseTab(tab.id.clone()))
                 .style(button::text);
-            let item = row![select, status_badge::view(tab.badge), close]
-                .spacing(2)
-                .align_y(Alignment::Center);
+            let mut item = row![select].spacing(2).align_y(Alignment::Center);
+            if let Some(marker) = statuses.and_then(|statuses| statuses.get(&tab.id)) {
+                item = item.push(text(marker.as_str()).size(10));
+            }
+            item = item.push(status_badge::view(tab.badge)).push(close);
             strip = strip.push(item);
         }
     }

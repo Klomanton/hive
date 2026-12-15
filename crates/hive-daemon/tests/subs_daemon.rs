@@ -319,3 +319,104 @@ fn quota_error_is_recorded_and_publishes_subs_changed() {
     drop(subscriber);
     stop_daemon(conn, handle);
 }
+
+/// T14 / spec §10: generic provider errors still end the session `error` with `last_error`,
+/// but are not recorded in the quota log and do not publish `subs.changed`.
+#[test]
+fn generic_provider_error_is_not_recorded_as_quota_error() {
+    let env = SandboxEnv::new();
+    let agent_dir = copy_subs_fixtures(&env);
+    write_config(&env, &agent_dir);
+
+    let (socket_path, handle) = start_daemon(
+        &env,
+        binary_path().expect("fake-pi binary"),
+        vec![
+            "--scenario".to_owned(),
+            scenario_path("generic_provider_error")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+
+    let mut subscriber = TestConn::connect(&socket_path);
+    subscriber.hello();
+    subscriber.call_ok("events.subscribe", json!({}));
+
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+    let project = tempfile::tempdir().expect("project tempdir");
+    let created = conn.call_ok(
+        "sessions.create",
+        json!({
+            "project": project.path().to_string_lossy(),
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "thinking": "high",
+            "initial_prompt": "Trigger generic provider error",
+        }),
+    );
+    let session_id = created["id"]
+        .as_str()
+        .expect("session id in create response")
+        .to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let summary = loop {
+        let listed = conn.call_ok("sessions.list", json!({}));
+        let summary = listed
+            .as_array()
+            .unwrap_or_else(|| panic!("sessions.list must return an array: {listed}"))
+            .iter()
+            .find(|summary| summary["id"] == session_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("session {session_id} missing from sessions.list"));
+        if summary["state"] == "error" {
+            break summary;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session did not reach error state before deadline: {summary}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let last_error = summary["last_error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("last_error missing: {summary}"));
+    assert!(
+        last_error.to_lowercase().contains("internal server error"),
+        "last_error = {last_error}"
+    );
+
+    let result = conn.call_ok("subs.status", json!({}));
+    let quota_errors = result["quota_errors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("quota_errors must be an array: {result}"));
+    assert!(
+        quota_errors
+            .iter()
+            .all(|error| error["provider"] != "opencode-go"),
+        "generic error was recorded in quota_errors: {result}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_error_state = false;
+    while Instant::now() < deadline && !saw_error_state {
+        let event = subscriber.read_event();
+        if event.event == "subs.changed" {
+            panic!("generic provider error must not publish subs.changed: {event:?}");
+        }
+        if event.event == "session.state"
+            && event.data["session_id"] == session_id.as_str()
+            && event.data["state"] == "error"
+        {
+            saw_error_state = true;
+        }
+    }
+    assert!(
+        saw_error_state,
+        "session.state error event was not published"
+    );
+
+    drop(subscriber);
+    stop_daemon(conn, handle);
+}

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscription};
 use hive_core::Config;
@@ -332,6 +332,20 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = app.update(Message::Tick);
+        if done(app) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// T14 / spec §10: the app requests `subs.status` from the daemon and displays its result.
 #[test]
 fn app_shows_daemon_subs_status_and_badges() {
@@ -355,6 +369,14 @@ fn app_shows_daemon_subs_status_and_badges() {
 
     let _ = app.update(Message::OpenSubs);
     assert_eq!(app.page(), AppPage::Subs);
+    let loaded = pump_until(&mut app, Duration::from_secs(2), |app| {
+        !app.subs_refreshing() && app.subs_view().state == SubsState::Loaded
+    });
+    assert!(
+        loaded,
+        "subs.status did not arrive; status={:?}",
+        app.status()
+    );
     assert!(
         app.status().is_none(),
         "subs.status error: {:?}",
@@ -378,7 +400,19 @@ fn app_shows_daemon_subs_status_and_badges() {
     assert_eq!(view.badges[1].reason.as_deref(), Some("expired"));
     assert!(!view.active_badge_red);
 
-    assert_eq!(daemon.subs_calls(), vec![json!({"refresh": true})]);
+    assert_eq!(daemon.subs_calls(), vec![json!({"refresh": false})]);
+
+    let _ = app.update(Message::RefreshSubs);
+    let refreshed = pump_until(&mut app, Duration::from_secs(2), |app| {
+        !app.subs_refreshing()
+    });
+    assert!(refreshed, "refresh did not finish");
+    assert_eq!(
+        daemon.subs_calls(),
+        vec![json!({"refresh": false}), json!({"refresh": true})]
+    );
+    assert_eq!(app.subs_view().state, SubsState::Loaded);
+    assert!(app.status().is_none(), "refresh error: {:?}", app.status());
 
     {
         let element = app.view();
@@ -410,6 +444,14 @@ fn app_subs_status_quota_error_turns_active_badge_red() {
     config.general.project_roots = Vec::new();
     let mut app = App::with_socket(daemon.socket.clone(), config);
     let _ = app.update(Message::OpenSubs);
+    let loaded = pump_until(&mut app, Duration::from_secs(2), |app| {
+        !app.subs_refreshing() && app.subs_view().state == SubsState::Loaded
+    });
+    assert!(
+        loaded,
+        "subs.status did not arrive; status={:?}",
+        app.status()
+    );
 
     let view = app.subs_view();
     assert_eq!(view.state, SubsState::Loaded);
@@ -432,6 +474,10 @@ fn app_subs_status_error_falls_back_to_local_data() {
     config.pi.agent_dir = agent_dir.path().display().to_string();
     let mut app = App::with_socket(daemon.socket.clone(), config);
     let _ = app.update(Message::OpenSubs);
+    let finished = pump_until(&mut app, Duration::from_secs(2), |app| {
+        !app.subs_refreshing()
+    });
+    assert!(finished, "subs.status error did not arrive");
 
     let status = app.status().expect("readable error status line");
     assert!(

@@ -14,7 +14,9 @@ pub mod supervisor;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsCache, Subscription};
@@ -134,6 +136,32 @@ impl EventBus {
     }
 }
 
+/// Snapshot of a session that recently ended but should still appear in `status.json`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EndedSession {
+    pub state: SessionState,
+    pub since: i64,
+    pub ended_at: i64,
+}
+
+/// How long recently ended sessions stay in the bar status snapshot.
+pub(crate) const ENDED_SESSION_TTL_SECS: i64 = 600;
+/// Maximum number of recently ended sessions kept in the bar status snapshot.
+pub(crate) const ENDED_SESSIONS_CAP: usize = 100;
+
+/// Blocking jobs offloaded from the async daemon actor / IPC handlers.
+enum WorkerJob {
+    Notify(Notification),
+    TestNotify,
+    FlushStatus,
+    WriteStatusNow,
+}
+
+struct Worker {
+    sender: Mutex<Option<Sender<WorkerJob>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
 /// Shared daemon state.
 pub struct Daemon {
     pub options: DaemonOptions,
@@ -154,6 +182,8 @@ pub struct Daemon {
     pub launched_from_ui: Mutex<HashSet<SessionId>>,
     pub subs_cache: Mutex<SubsCache>,
     pub quota_log: Mutex<QuotaLog>,
+    pub(crate) ended_sessions: Mutex<HashMap<SessionId, EndedSession>>,
+    worker: Worker,
 }
 
 impl Daemon {
@@ -210,6 +240,7 @@ impl Daemon {
         let subs_cache = Mutex::new(SubsCache::new(Paths::expand_tilde(&config.pi.agent_dir)));
         let quota_log = Mutex::new(QuotaLog::default());
         let (updates, updates_rx) = mpsc::unbounded_channel();
+        let (worker_tx, worker_rx) = std_mpsc::channel();
         let daemon = Arc::new(Self {
             options,
             paths,
@@ -229,7 +260,17 @@ impl Daemon {
             launched_from_ui: Mutex::new(HashSet::new()),
             subs_cache,
             quota_log,
+            ended_sessions: Mutex::new(HashMap::new()),
+            worker: Worker {
+                sender: Mutex::new(Some(worker_tx)),
+                handle: Mutex::new(None),
+            },
         });
+        let worker_daemon = Arc::downgrade(&daemon);
+        let worker_handle = std::thread::Builder::new()
+            .name("hive-worker".to_owned())
+            .spawn(move || worker_loop(worker_daemon, worker_rx))?;
+        *lock(&daemon.worker.handle) = Some(worker_handle);
         Ok((daemon, updates_rx))
     }
 
@@ -281,32 +322,70 @@ impl Daemon {
                     notification.session_id.as_str()
                 ),
             );
-            deliver_desktop_notification(&notification);
+            self.enqueue_worker(WorkerJob::Notify(notification));
         }
 
-        self.status_dirty.store(true, Ordering::Release);
-        self.flush_status();
+        self.schedule_status_flush();
     }
 
-    /// Builds the current `status.json` snapshot from the daemon's live sessions, stored
-    /// metadata and subscription files.
+    fn enqueue_worker(&self, job: WorkerJob) {
+        if let Some(sender) = lock(&self.worker.sender).as_ref() {
+            let _ = sender.send(job);
+        }
+    }
+
+    /// Marks the status snapshot dirty and asks the background worker to flush it when due.
+    pub fn schedule_status_flush(&self) {
+        self.status_dirty.store(true, Ordering::Release);
+        self.enqueue_worker(WorkerJob::FlushStatus);
+    }
+
+    /// Asks the background worker to flush `status.json` if it is currently marked dirty.
+    pub fn request_status_flush(&self) {
+        self.enqueue_worker(WorkerJob::FlushStatus);
+    }
+
+    /// Stops the background worker thread and waits for it to finish pending jobs.
+    pub fn shutdown_worker(&self) {
+        let sender = lock(&self.worker.sender).take();
+        drop(sender);
+        let handle = lock(&self.worker.handle).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Builds the current `status.json` snapshot from the daemon's live and recently ended
+    /// sessions, stored metadata and subscription files.
     pub fn status_snapshot(&self) -> StatusFile {
         let now = hive_core::domain::now_unix();
-        let live: Vec<(SessionId, SessionState)> = lock(&self.sessions)
+        let live: HashMap<SessionId, SessionState> = lock(&self.sessions)
             .iter()
             .map(|(id, session)| (id.clone(), session.state()))
             .collect();
         let since = lock(&self.session_since).clone();
+        let mut entries: Vec<(SessionId, SessionState, Option<i64>)> = live
+            .iter()
+            .map(|(id, state)| (id.clone(), *state, since.get(id).copied()))
+            .collect();
+        {
+            let ended = lock(&self.ended_sessions);
+            for (id, snapshot) in ended.iter() {
+                if !live.contains_key(id) {
+                    entries.push((id.clone(), snapshot.state, Some(snapshot.since)));
+                }
+            }
+        }
         let mut counts = StatusCounts {
             running: 0,
             waiting: 0,
             error: 0,
             queued: 0,
         };
-        let mut sessions = Vec::with_capacity(live.len());
+        let mut sessions = Vec::with_capacity(entries.len());
         {
             let store = lock(&self.store);
-            for (id, state) in live {
+            for (id, state, since_opt) in entries {
                 // `Compacting` is a flag on top of a run, so it counts as running.
                 match state {
                     SessionState::Running | SessionState::Compacting => counts.running += 1,
@@ -324,9 +403,7 @@ impl Daemon {
                     .as_ref()
                     .and_then(|summary| summary.title.clone())
                     .unwrap_or_else(|| project.clone());
-                let since_ts = since
-                    .get(&id)
-                    .copied()
+                let since_ts = since_opt
                     .or_else(|| summary.as_ref().map(|summary| summary.updated_at))
                     .unwrap_or(now);
                 sessions.push(StatusSession {
@@ -364,8 +441,13 @@ impl Daemon {
         if !self.status_dirty.swap(false, Ordering::AcqRel) {
             return false;
         }
+        let now_ms = now_unix_ms();
+        if !lock(&self.status_writer).is_due(now_ms) {
+            self.status_dirty.store(true, Ordering::Release);
+            return false;
+        }
         let status = self.status_snapshot();
-        let result = lock(&self.status_writer).maybe_write(now_unix_ms(), &status);
+        let result = lock(&self.status_writer).maybe_write(now_ms, &status);
         match result {
             Ok(true) => {
                 self.log(
@@ -388,10 +470,10 @@ impl Daemon {
 
     /// Writes the current status snapshot immediately, bypassing the writer throttle.
     pub fn write_status_now(&self) -> bool {
+        let _ = self.status_dirty.swap(false, Ordering::AcqRel);
         let status = self.status_snapshot();
         match write_status_file(&self.status_path, &status) {
             Ok(()) => {
-                self.status_dirty.store(false, Ordering::Release);
                 self.log(
                     "info",
                     &format!("status.json written path={}", self.status_path.display()),
@@ -461,14 +543,34 @@ fn deliver_desktop_notification(notification: &Notification) {
         .show();
 }
 
+fn worker_loop(daemon: Weak<Daemon>, jobs: Receiver<WorkerJob>) {
+    while let Ok(job) = jobs.recv() {
+        let Some(daemon) = daemon.upgrade() else {
+            break;
+        };
+        match job {
+            WorkerJob::Notify(notification) => deliver_desktop_notification(&notification),
+            WorkerJob::TestNotify => {
+                let _ = notify_rust::Notification::new()
+                    .appname("hive")
+                    .summary("hive test notification")
+                    .body("Notifications are working")
+                    .show();
+            }
+            WorkerJob::FlushStatus => {
+                daemon.flush_status();
+            }
+            WorkerJob::WriteStatusNow => {
+                daemon.write_status_now();
+            }
+        }
+    }
+}
+
 pub(crate) fn notify_test(daemon: &Daemon) -> serde_json::Value {
     daemon.log("info", "notification test session=notify.test state=test");
-    let _ = notify_rust::Notification::new()
-        .appname("hive")
-        .summary("hive test notification")
-        .body("Notifications are working")
-        .show();
-    daemon.write_status_now();
+    daemon.enqueue_worker(WorkerJob::TestNotify);
+    daemon.enqueue_worker(WorkerJob::WriteStatusNow);
     serde_json::json!({})
 }
 

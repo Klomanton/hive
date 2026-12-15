@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsStatus};
@@ -92,6 +92,7 @@ pub enum Message {
     CloseHistory,
     OpenSubs,
     CloseSubs,
+    RefreshSubs,
     HistorySearchChanged(String),
     HistoryProjectFilterChanged(Option<String>),
     HistoryStateFilterChanged(Option<SessionState>),
@@ -110,6 +111,12 @@ pub enum Message {
 struct DaemonConnection {
     client: DaemonClient,
     subscription: EventSubscription,
+}
+
+/// Result of one background `subs.status` request; `request_id` discards stale responses.
+struct SubsFetchResult {
+    request_id: u64,
+    result: Result<(SubsStatus, QuotaLog), ClientError>,
 }
 
 /// Top-level GUI state.
@@ -141,6 +148,11 @@ pub struct App {
     page: AppPage,
     history: HistoryView,
     subs: SubsView,
+    subs_refreshing: bool,
+    subs_request_id: u64,
+    subs_tx: Sender<SubsFetchResult>,
+    subs_rx: Receiver<SubsFetchResult>,
+    extension_statuses: BTreeMap<String, String>,
     known_sessions: BTreeMap<String, SessionSummary>,
     dialogs: BTreeMap<String, DialogQueue>,
     dialog_deadlines: BTreeMap<(String, String), Instant>,
@@ -210,6 +222,7 @@ impl App {
             chat,
             input: String::new(),
         });
+        let (subs_tx, subs_rx) = mpsc::channel();
         Self {
             config,
             projects,
@@ -238,6 +251,11 @@ impl App {
             page: AppPage::Workspace,
             history: HistoryView::default(),
             subs: SubsView::from_status(&SubsStatus::default(), &QuotaLog::default(), 0),
+            subs_refreshing: false,
+            subs_request_id: 0,
+            subs_tx,
+            subs_rx,
+            extension_statuses: BTreeMap::new(),
             known_sessions: BTreeMap::new(),
             dialogs: BTreeMap::new(),
             dialog_deadlines: BTreeMap::new(),
@@ -299,6 +317,23 @@ impl App {
     /// Subscriptions page view model (active/fallback, badges and red indicator).
     pub fn subs_view(&self) -> &SubsView {
         &self.subs
+    }
+
+    /// Whether a background `subs.status` request is currently in flight.
+    pub fn subs_refreshing(&self) -> bool {
+        self.subs_refreshing
+    }
+
+    /// Per-session status marker set by a fire-and-forget `setStatus` request.
+    pub fn session_extension_status(&self, session_id: &str) -> Option<&str> {
+        self.extension_statuses.get(session_id).map(String::as_str)
+    }
+
+    /// Title of the active center pane (session title or project placeholder).
+    pub fn active_pane_title(&self) -> Option<&str> {
+        self.panes
+            .get(self.active_pane)
+            .map(|pane| pane.title.as_str())
     }
 
     /// Chat model of an open session, whether active or stashed.
@@ -471,6 +506,9 @@ impl App {
             Message::CloseSubs => {
                 self.close_subs();
             }
+            Message::RefreshSubs => {
+                self.refresh_subs();
+            }
             Message::HistorySearchChanged(query) => {
                 self.history.search(&query);
             }
@@ -572,20 +610,26 @@ impl App {
                 .on_press(Message::CloseHistory)
                 .style(button::secondary)]
             .spacing(8),
-            AppPage::Subs => row![button(text(i18n::SUBS_BACK))
-                .on_press(Message::CloseSubs)
-                .style(button::secondary)]
+            AppPage::Subs => row![
+                button(text(i18n::SUBS_BACK))
+                    .on_press(Message::CloseSubs)
+                    .style(button::secondary),
+                button(text(i18n::SUBS_REFRESH))
+                    .on_press(Message::RefreshSubs)
+                    .style(button::secondary),
+            ]
             .spacing(8),
         };
 
         let body: Element<'_, Message> = match self.page {
             AppPage::Workspace => {
-                let sidebar = views::projects::view_with_sessions(
+                let sidebar = views::projects::view_with_sessions_and_statuses(
                     &self.projects,
                     self.selected_project.as_deref(),
                     self.project_input.as_deref(),
                     Some(&self.project_sessions),
                     self.session_tabs.active(),
+                    Some(&self.extension_statuses),
                 );
                 let workspace = self.workspace_view();
                 row![sidebar, workspace].height(Length::Fill).into()
@@ -596,11 +640,12 @@ impl App {
                 self.error_details.as_deref(),
                 self.details_open,
             ),
-            AppPage::Subs => views::subs::view_with_status(
+            AppPage::Subs => views::subs::view_with_status_and_refresh(
                 &self.subs,
                 self.status.as_deref(),
                 self.error_details.as_deref(),
                 self.details_open,
+                self.subs_refreshing,
             ),
         };
 
@@ -684,7 +729,10 @@ impl App {
         .on_resize(8, Message::PaneResized);
 
         let mut workspace = column![
-            views::session_tabs::view(&self.session_tabs),
+            views::session_tabs::view_with_statuses(
+                &self.session_tabs,
+                Some(&self.extension_statuses)
+            ),
             views::session_tabs::counts_view(self.session_tabs.counts()),
         ]
         .spacing(4);
@@ -947,28 +995,87 @@ impl App {
     }
 
     fn open_subs(&mut self) {
-        let now = now_unix();
+        self.page = AppPage::Subs;
         if self.daemon.is_some() {
-            let result = match self.daemon.as_mut() {
-                Some(conn) => conn.client.subs_status(true),
-                None => return,
-            };
-            match result {
-                Ok((status, quota)) => {
-                    self.subs = SubsView::from_status(&status, &quota, now);
-                }
-                Err(err) => {
-                    self.record_error(&err);
-                    self.subs = self.local_subs_view(now);
-                }
-            }
+            self.request_subs_status(false);
         } else {
             if self.status.is_none() {
                 self.set_unavailable_status(None);
             }
-            self.subs = self.local_subs_view(now);
+            self.subs = self.local_subs_view(now_unix());
+            self.subs_refreshing = false;
         }
-        self.page = AppPage::Subs;
+    }
+
+    fn refresh_subs(&mut self) {
+        if self.daemon.is_some() {
+            self.request_subs_status(true);
+        } else {
+            if self.status.is_none() {
+                self.set_unavailable_status(None);
+            }
+            self.subs = self.local_subs_view(now_unix());
+            self.subs_refreshing = false;
+        }
+    }
+
+    fn request_subs_status(&mut self, refresh: bool) {
+        let Some(socket) = self.socket.clone() else {
+            self.subs = self.local_subs_view(now_unix());
+            self.subs_refreshing = false;
+            return;
+        };
+        self.subs_request_id += 1;
+        let request_id = self.subs_request_id;
+        self.subs_refreshing = true;
+        let sender = self.subs_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-subs".to_owned())
+            .spawn(move || {
+                let result = fetch_subs_status(&socket, refresh);
+                let _ = sender.send(SubsFetchResult { request_id, result });
+            });
+        if let Err(err) = spawned {
+            self.subs_refreshing = false;
+            self.set_plain_status(format!(
+                "{}: {}",
+                i18n::REQUEST_FAILED,
+                one_line(&err.to_string())
+            ));
+        }
+    }
+
+    fn drain_subs_results(&mut self) {
+        let now = now_unix();
+        loop {
+            let next = self.subs_rx.try_recv();
+            match next {
+                Ok(fetched) => {
+                    if fetched.request_id != self.subs_request_id {
+                        continue;
+                    }
+                    self.subs_refreshing = false;
+                    match fetched.result {
+                        Ok((status, quota)) => {
+                            self.subs = SubsView::from_status(&status, &quota, now);
+                            let stale_error = self.error_details.is_some()
+                                || self.status.as_deref().is_some_and(|status| {
+                                    status.starts_with(i18n::REQUEST_FAILED)
+                                        || status.starts_with(i18n::DAEMON_UNAVAILABLE)
+                                });
+                            if stale_error {
+                                self.clear_status();
+                            }
+                        }
+                        Err(err) => {
+                            self.record_error(&err);
+                            self.subs = self.local_subs_view(now);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
     }
 
     fn close_subs(&mut self) {
@@ -1174,6 +1281,7 @@ impl App {
             self.set_unavailable_status(None);
         }
         self.expire_dialogs();
+        self.drain_subs_results();
     }
 
     /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
@@ -1425,6 +1533,7 @@ impl App {
                     return;
                 };
                 if request.is_fire_and_forget() {
+                    self.handle_fire_and_forget(id, &request);
                     return;
                 }
                 let session_id = id.to_owned();
@@ -1462,6 +1571,83 @@ impl App {
                 self.apply_chat_event(id, &pi_event);
             }
             _ => {}
+        }
+    }
+
+    /// Displays one fire-and-forget extension UI request without sending any
+    /// `sessions.ui_response` (spec §5.4).
+    fn handle_fire_and_forget(&mut self, session_id: &str, request: &ExtensionUiRequest) {
+        match request.method.as_str() {
+            "notify" => {
+                if let Some(message) = payload_text(request, &["message", "text"]) {
+                    let line = one_line(&message);
+                    if !line.is_empty() {
+                        self.set_plain_status(line);
+                    }
+                }
+            }
+            "setStatus" => {
+                let marker = payload_text(request, &["statusText", "status", "text"])
+                    .map(|text| one_line(&text))
+                    .filter(|text| !text.is_empty());
+                match marker {
+                    Some(marker) => {
+                        self.extension_statuses
+                            .insert(session_id.to_owned(), marker);
+                    }
+                    None => {
+                        self.extension_statuses.remove(session_id);
+                    }
+                }
+            }
+            "setTitle" => {
+                if let Some(title) = payload_text(request, &["title", "text"]) {
+                    let title = one_line(&title);
+                    if !title.is_empty() {
+                        self.set_session_title(session_id, &title);
+                    }
+                }
+            }
+            "set_editor_text" => {
+                if let Some(text) = payload_text(request, &["text", "value"]) {
+                    if self.session_tabs.active() == Some(session_id) {
+                        if let Some(pane) = self.active_pane_mut() {
+                            pane.input = text;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_session_title(&mut self, session_id: &str, title: &str) {
+        let active_before = self.session_tabs.active().map(str::to_owned);
+        let tab_project = self
+            .session_tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == session_id)
+            .map(|tab| tab.project_path.clone());
+        if let Some(project_path) = tab_project {
+            self.session_tabs
+                .open(session_id, project_path.clone(), title.to_owned());
+            if let Some(previous) = active_before.as_deref() {
+                self.session_tabs.activate(previous);
+            }
+            self.project_sessions
+                .open(session_id, project_path, title.to_owned());
+        }
+        if let Some(summary) = self.known_sessions.get_mut(session_id) {
+            summary.title = Some(title.to_owned());
+        }
+        if let Some(pane) = self.session_panes.get_mut(session_id) {
+            pane.title = title.to_owned();
+        }
+        if self.session_tabs.active() == Some(session_id) {
+            if let Some(pane) = self.active_pane_mut() {
+                pane.title = title.to_owned();
+            }
         }
     }
 
@@ -1597,6 +1783,7 @@ impl App {
         let was_active = self.session_tabs.active() == Some(id);
         self.session_panes.remove(id);
         self.messages_loaded.remove(id);
+        self.extension_statuses.remove(id);
         self.dialogs.remove(id);
         self.dialog_deadlines
             .retain(|(session_id, _), _| session_id != id);
@@ -1918,6 +2105,21 @@ pub fn run() -> iced::Result {
         .subscription(App::subscription)
         .window_size(iced::Size::new(1280.0, 800.0))
         .run()
+}
+
+fn fetch_subs_status(socket: &Path, refresh: bool) -> Result<(SubsStatus, QuotaLog), ClientError> {
+    let mut client = DaemonClient::connect(socket)?;
+    client.subs_status(refresh)
+}
+
+fn payload_text(request: &ExtensionUiRequest, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        request
+            .payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
 }
 
 fn parse_snapshot(snapshot: &Value) -> Result<(u64, Vec<SessionSummary>), serde_json::Error> {

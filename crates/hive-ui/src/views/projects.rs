@@ -1,6 +1,6 @@
 //! Left projects panel: scanned project folders, per-project sessions, add/remove and empty states.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
@@ -28,6 +28,25 @@ pub fn view_with_sessions<'a>(
     project_input: Option<&'a str>,
     sessions: Option<&'a ProjectSessions>,
     active_session: Option<&'a str>,
+) -> Element<'a, Message> {
+    view_with_sessions_and_statuses(
+        projects,
+        selected,
+        project_input,
+        sessions,
+        active_session,
+        None,
+    )
+}
+
+/// Renders the projects panel with sessions and optional per-session extension status markers.
+pub fn view_with_sessions_and_statuses<'a>(
+    projects: &'a ProjectList,
+    selected: Option<&'a Path>,
+    project_input: Option<&'a str>,
+    sessions: Option<&'a ProjectSessions>,
+    active_session: Option<&'a str>,
+    statuses: Option<&'a BTreeMap<String, String>>,
 ) -> Element<'a, Message> {
     let header = row![
         text(i18n::PROJECTS_TITLE).size(18),
@@ -79,7 +98,11 @@ pub fn view_with_sessions<'a>(
                     }
                 } else {
                     for tab in project_sessions {
-                        group = group.push(session_row(tab, active_session));
+                        group = group.push(session_row(
+                            tab,
+                            active_session,
+                            statuses.and_then(|statuses| statuses.get(&tab.id)),
+                        ));
                     }
                 }
             }
@@ -108,7 +131,11 @@ pub fn view_with_sessions<'a>(
                     });
                 let mut group = column![select].spacing(2);
                 for tab in tabs {
-                    group = group.push(session_row(tab, active_session));
+                    group = group.push(session_row(
+                        tab,
+                        active_session,
+                        statuses.and_then(|statuses| statuses.get(&tab.id)),
+                    ));
                 }
                 entries = entries.push(group);
             }
@@ -147,14 +174,19 @@ pub fn view_with_sessions<'a>(
         .into()
 }
 
-fn session_row<'a>(tab: &'a SessionTab, active_session: Option<&'a str>) -> Element<'a, Message> {
+fn session_row<'a>(
+    tab: &'a SessionTab,
+    active_session: Option<&'a str>,
+    status_marker: Option<&'a String>,
+) -> Element<'a, Message> {
     let is_active = active_session == Some(tab.id.as_str());
-    let label = row![
-        text(tab.title.as_str()).size(12),
-        status_badge::view(tab.badge),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
+    let mut label = row![text(tab.title.as_str()).size(12)]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if let Some(marker) = status_marker {
+        label = label.push(text(marker.as_str()).size(10));
+    }
+    let label = label.push(status_badge::view(tab.badge));
     let button = button(label)
         .width(Length::Fill)
         .on_press(Message::ActivateTab(tab.id.clone()))

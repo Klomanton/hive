@@ -397,3 +397,46 @@ fn status_json_includes_subscriptions_from_agent_dir() {
 
     stop_daemon(conn, handle);
 }
+
+/// T13: a crashed session stays in status.json with its terminal error state and count.
+#[test]
+fn crashed_session_appears_in_status_json_with_error_state() {
+    let env = SandboxEnv::new();
+    let status_file = env.state_dir().join("status.json");
+    write_config(&env, &status_file, None);
+    let (socket_path, handle) = start_daemon(&env, "crash");
+
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+    let project = tempfile::tempdir().expect("project tempdir");
+    let created = conn.call_ok(
+        "sessions.create",
+        json!({
+            "project": project.path().to_string_lossy(),
+            "model": "fake/model",
+            "thinking": "high",
+            "initial_prompt": "Crash now",
+        }),
+    );
+    let session_id = created["id"]
+        .as_str()
+        .expect("session id in create response")
+        .to_owned();
+
+    let status = wait_for_status(&status_file, Duration::from_secs(8), |status| {
+        status.counts.error >= 1
+            && status.sessions.iter().any(|session| {
+                session.id.as_str() == session_id && session.state == SessionState::Error
+            })
+    });
+    assert!(status.counts.error >= 1, "counts = {:?}", status.counts);
+    let session = status
+        .sessions
+        .iter()
+        .find(|session| session.id.as_str() == session_id)
+        .expect("crashed session in status.json");
+    assert_eq!(session.state, SessionState::Error);
+    assert!(session.since > 0, "since = {}", session.since);
+
+    stop_daemon(conn, handle);
+}

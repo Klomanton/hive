@@ -38,14 +38,24 @@ The M3 additions provide:
   FIFO queue, with client-side and daemon-side timeout expiry (`cancelled`), and the
   `auto-trust-safe` policy that auto-acknowledges only fire-and-forget `notify`, `setStatus` and
   `setTitle`;
+- fire-and-forget extension UI requests (`notify`, `setStatus`, `setTitle`, `set_editor_text`) are
+  displayed without sending a response: a one-line status notice, a per-session status marker on
+  the tab/sidebar, a session tab and pane title update, and a composer prefill for the active
+  session;
 - desktop notifications on configurable session state changes with a 30 s per-session/state
-  dedup window, focus suppression for the focused active session (via `state_dir/focus.json`),
-  per-run aggregation of orchestration `done` events, and the `notify.test` IPC method;
+  dedup window, focus suppression for the focused active session, per-run aggregation of
+  orchestration `done` events, and the `notify.test` IPC method; the focus contract is file-based:
+  the GUI atomically writes `state_dir/focus.json` (`focused` + active session), the daemon reads
+  it before each state transition, and the legacy `state_dir/focus` session-id file is accepted
+  as a fallback;
 - an atomic, throttled `status.json` snapshot (daemon info, counts, sessions, subscriptions) for
   the bar widget;
 - a subscriptions page showing active/fallback subscriptions, `checked_at` and per-provider
   readiness badges, with a red active badge on a recent quota error or non-ready active
-  provider; provider auth checks run `pi auth check` throttled to 60 s per provider.
+  provider; provider auth checks run `pi auth check` throttled to 60 s per provider. Opening the
+  page uses cached readiness (`refresh: false`) on a background thread, and the explicit Refresh
+  action triggers forced checks in the background with a Refreshing indicator, so the GUI never
+  blocks on auth checks.
 
 The v1 test suite for the remaining tasks (M4–M6 and T72–T74) still exists as red specification
 skeletons (`#[ignore = "blocked by Tn"]`); next is M4 (modules).

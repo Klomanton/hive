@@ -21,7 +21,21 @@ pub fn view_with_status<'a>(
     details: Option<&'a str>,
     details_open: bool,
 ) -> Element<'a, Message> {
-    let header = row![text(i18n::SUBS_TITLE).size(18)].spacing(8);
+    view_with_status_and_refresh(subs, status_line, details, details_open, false)
+}
+
+/// Renders the subscriptions page including the background refresh indicator.
+pub fn view_with_status_and_refresh<'a>(
+    subs: &'a SubsView,
+    status_line: Option<&'a str>,
+    details: Option<&'a str>,
+    details_open: bool,
+    refreshing: bool,
+) -> Element<'a, Message> {
+    let mut header = row![text(i18n::SUBS_TITLE).size(18)].spacing(8);
+    if refreshing {
+        header = header.push(text(i18n::SUBS_REFRESHING).size(12));
+    }
 
     let active_label = subs
         .active_label()
