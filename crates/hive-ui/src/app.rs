@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
+use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsStatus};
 use hive_core::{Config, Paths, SessionState, SessionSummary};
 use hive_ipc::ErrorCode;
 use hive_pi::resume::ResumeError;
@@ -26,6 +27,7 @@ use crate::i18n;
 use crate::projects::ProjectList;
 use crate::prompt_dialog::{DialogQueue, DialogState, PromptDialog, PromptDialogKind};
 use crate::sessions::{ProjectSessions, SessionTabs};
+use crate::subs::SubsView;
 use crate::theme::{omarchy_colors_path, Appearance, ThemeState};
 use crate::views;
 
@@ -46,6 +48,7 @@ pub struct PaneContent {
 pub enum AppPage {
     Workspace,
     History,
+    Subs,
 }
 
 /// Messages handled by the GUI.
@@ -85,6 +88,8 @@ pub enum Message {
     NewSession,
     OpenHistory,
     CloseHistory,
+    OpenSubs,
+    CloseSubs,
     HistorySearchChanged(String),
     HistoryProjectFilterChanged(Option<String>),
     HistoryStateFilterChanged(Option<SessionState>),
@@ -131,6 +136,7 @@ pub struct App {
     pi_available: bool,
     page: AppPage,
     history: HistoryView,
+    subs: SubsView,
     known_sessions: BTreeMap<String, SessionSummary>,
     dialogs: BTreeMap<String, DialogQueue>,
     dialog_deadlines: BTreeMap<(String, String), Instant>,
@@ -212,6 +218,7 @@ impl App {
             pi_available,
             page: AppPage::Workspace,
             history: HistoryView::default(),
+            subs: SubsView::from_status(&SubsStatus::default(), &QuotaLog::default(), 0),
             known_sessions: BTreeMap::new(),
             dialogs: BTreeMap::new(),
             dialog_deadlines: BTreeMap::new(),
@@ -268,6 +275,11 @@ impl App {
     /// History page view model (filters, search and loaded entries).
     pub fn history(&self) -> &HistoryView {
         &self.history
+    }
+
+    /// Subscriptions page view model (active/fallback, badges and red indicator).
+    pub fn subs_view(&self) -> &SubsView {
+        &self.subs
     }
 
     /// Chat model of an open session, whether active or stashed.
@@ -430,6 +442,12 @@ impl App {
             Message::CloseHistory => {
                 self.close_history();
             }
+            Message::OpenSubs => {
+                self.open_subs();
+            }
+            Message::CloseSubs => {
+                self.close_subs();
+            }
             Message::HistorySearchChanged(query) => {
                 self.history.search(&query);
             }
@@ -520,12 +538,19 @@ impl App {
                     button(text(i18n::HISTORY_BUTTON))
                         .on_press(Message::OpenHistory)
                         .style(button::secondary),
+                    button(text(i18n::SUBS_BUTTON))
+                        .on_press(Message::OpenSubs)
+                        .style(button::secondary),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
             }
             AppPage::History => row![button(text(i18n::HISTORY_BACK))
                 .on_press(Message::CloseHistory)
+                .style(button::secondary)]
+            .spacing(8),
+            AppPage::Subs => row![button(text(i18n::SUBS_BACK))
+                .on_press(Message::CloseSubs)
                 .style(button::secondary)]
             .spacing(8),
         };
@@ -544,6 +569,12 @@ impl App {
             }
             AppPage::History => views::history::view_with_details(
                 &self.history,
+                self.status.as_deref(),
+                self.error_details.as_deref(),
+                self.details_open,
+            ),
+            AppPage::Subs => views::subs::view_with_status(
+                &self.subs,
                 self.status.as_deref(),
                 self.error_details.as_deref(),
                 self.details_open,
@@ -691,7 +722,7 @@ impl App {
                     self.cancel_dialog();
                     return;
                 }
-                if self.page == AppPage::History {
+                if self.page == AppPage::History || self.page == AppPage::Subs {
                     self.page = AppPage::Workspace;
                 }
                 self.project_input = None;
@@ -880,6 +911,47 @@ impl App {
 
     fn close_history(&mut self) {
         self.page = AppPage::Workspace;
+    }
+
+    fn open_subs(&mut self) {
+        let now = now_unix();
+        if self.daemon.is_some() {
+            let result = match self.daemon.as_mut() {
+                Some(conn) => conn.client.subs_status(true),
+                None => return,
+            };
+            match result {
+                Ok((status, quota)) => {
+                    self.subs = SubsView::from_status(&status, &quota, now);
+                }
+                Err(err) => {
+                    self.record_error(&err);
+                    self.subs = self.local_subs_view(now);
+                }
+            }
+        } else {
+            if self.status.is_none() {
+                self.set_unavailable_status(None);
+            }
+            self.subs = self.local_subs_view(now);
+        }
+        self.page = AppPage::Subs;
+    }
+
+    fn close_subs(&mut self) {
+        self.page = AppPage::Workspace;
+    }
+
+    fn local_subs_view(&self, now: i64) -> SubsView {
+        let agent_dir = Paths::expand_tilde(&self.config.pi.agent_dir);
+        let subs = load_from_agent_dir(&agent_dir);
+        let status = SubsStatus {
+            active: subs.active,
+            fallback: subs.fallback,
+            checked_at: subs.checked_at,
+            readiness: Vec::new(),
+        };
+        SubsView::from_status(&status, &QuotaLog::default(), now)
     }
 
     fn open_history_entry(&mut self, entry_id: &str) {
@@ -1817,6 +1889,13 @@ fn load_config(paths: Option<&Paths>) -> Config {
         return Config::default();
     }
     Config::load(&paths.config_file).unwrap_or_default()
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn one_line(text: &str) -> String {

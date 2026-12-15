@@ -10,16 +10,23 @@ pub mod orchestrator_task;
 pub mod server;
 pub mod supervisor;
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use hive_core::{Config, Paths};
+use hive_core::subs::{load_from_agent_dir, Subscription};
+use hive_core::{Config, Paths, SessionId, SessionState, SessionSummary};
 use hive_ipc::{Event, IpcError};
 use hive_store::Store;
 use tokio::sync::mpsc;
 
 use crate::logging::Logger;
+use crate::notify::{
+    write_status_file, DaemonInfo, Notification, Notifier, NotifyEvent, StatusCounts, StatusFile,
+    StatusSession, StatusSub, StatusSubs, StatusWriter,
+};
 use crate::supervisor::{Session, Update};
 
 /// How many events are retained for `events.subscribe` replay.
@@ -138,6 +145,12 @@ pub struct Daemon {
     pub shutdown: tokio::sync::Notify,
     pub logger: Logger,
     pub started_at: i64,
+    pub notifier: Mutex<Notifier>,
+    pub status_writer: Mutex<StatusWriter>,
+    pub status_path: PathBuf,
+    pub status_dirty: AtomicBool,
+    pub session_since: Mutex<HashMap<SessionId, i64>>,
+    pub launched_from_ui: Mutex<HashSet<SessionId>>,
 }
 
 impl Daemon {
@@ -165,7 +178,11 @@ impl Daemon {
             Err(hive_core::ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                Config::default()
+                let mut config = Config::default();
+                // Without a config file the bar status lives next to the other state files
+                // (respecting HIVE_STATE_DIR in tests) instead of the literal home path.
+                config.bar.status_file = paths.status_file.to_string_lossy().into_owned();
+                config
             }
             Err(err) => return Err(err.into()),
         };
@@ -177,6 +194,14 @@ impl Daemon {
         ] {
             std::fs::create_dir_all(dir)?;
         }
+        let configured_status = config.bar.status_file.trim();
+        let status_path = if configured_status.is_empty() {
+            paths.status_file.clone()
+        } else {
+            Paths::expand_tilde(configured_status)
+        };
+        let notifier = Notifier::new(config.notifications.clone());
+        let status_writer = StatusWriter::new(status_path.clone());
         let store = hive_store::open_with_busy_retry(&paths.db_file)?;
         let logger = Logger::new(&paths.logs_dir)?;
         let (updates, updates_rx) = mpsc::unbounded_channel();
@@ -191,6 +216,12 @@ impl Daemon {
             shutdown: tokio::sync::Notify::new(),
             logger,
             started_at: hive_core::domain::now_unix(),
+            notifier: Mutex::new(notifier),
+            status_writer: Mutex::new(status_writer),
+            status_path,
+            status_dirty: AtomicBool::new(false),
+            session_since: Mutex::new(HashMap::new()),
+            launched_from_ui: Mutex::new(HashSet::new()),
         });
         Ok((daemon, updates_rx))
     }
@@ -203,6 +234,242 @@ impl Daemon {
     pub fn log(&self, level: &str, message: &str) {
         self.logger.log(level, message);
     }
+
+    /// Refreshes the notifier's UI focus view from `state_dir/focus.json` (with the legacy
+    /// `state_dir/focus` session file as fallback).
+    pub fn refresh_ui_focus(&self) {
+        let (focused, active) = read_ui_focus(&self.paths.state_dir);
+        lock(&self.notifier).set_ui_focus(focused, active);
+    }
+
+    /// Records a session state transition: updates the per-session `since` clock, feeds the
+    /// notifier, delivers a desktop notification when one is emitted, and schedules the bar
+    /// status snapshot for writing.
+    pub fn record_state_transition(&self, session_id: &SessionId, state: SessionState) {
+        let now = hive_core::domain::now_unix();
+        lock(&self.session_since).insert(session_id.clone(), now);
+
+        let summary = lock(&self.store).session(session_id).ok().flatten();
+        let project = summary.as_ref().map(project_name).unwrap_or_default();
+        let title = summary.and_then(|summary| summary.title);
+        let launched_from_ui = lock(&self.launched_from_ui).contains(session_id);
+
+        self.refresh_ui_focus();
+        let event = NotifyEvent {
+            session_id: session_id.clone(),
+            project,
+            title,
+            state,
+            orchestrated: false,
+            orchestration_id: None,
+            launched_from_ui,
+        };
+        let notification = lock(&self.notifier).on_state_change(&event, now_unix_ms());
+        if let Some(notification) = notification {
+            self.log(
+                "info",
+                &format!(
+                    "notification {} session={}",
+                    notification.state.as_str(),
+                    notification.session_id.as_str()
+                ),
+            );
+            deliver_desktop_notification(&notification);
+        }
+
+        self.status_dirty.store(true, Ordering::Release);
+        self.flush_status();
+    }
+
+    /// Builds the current `status.json` snapshot from the daemon's live sessions, stored
+    /// metadata and subscription files.
+    pub fn status_snapshot(&self) -> StatusFile {
+        let now = hive_core::domain::now_unix();
+        let live: Vec<(SessionId, SessionState)> = lock(&self.sessions)
+            .iter()
+            .map(|(id, session)| (id.clone(), session.state()))
+            .collect();
+        let since = lock(&self.session_since).clone();
+        let mut counts = StatusCounts {
+            running: 0,
+            waiting: 0,
+            error: 0,
+            queued: 0,
+        };
+        let mut sessions = Vec::with_capacity(live.len());
+        {
+            let store = lock(&self.store);
+            for (id, state) in live {
+                // `Compacting` is a flag on top of a run, so it counts as running.
+                match state {
+                    SessionState::Running | SessionState::Compacting => counts.running += 1,
+                    SessionState::WaitingUser => counts.waiting += 1,
+                    SessionState::Error => counts.error += 1,
+                    SessionState::Queued => counts.queued += 1,
+                    _ => {}
+                }
+                let summary = store.session(&id).ok().flatten();
+                let project = summary
+                    .as_ref()
+                    .map(project_name)
+                    .unwrap_or_else(|| id.as_str().to_owned());
+                let title = summary
+                    .as_ref()
+                    .and_then(|summary| summary.title.clone())
+                    .unwrap_or_else(|| project.clone());
+                let since_ts = since
+                    .get(&id)
+                    .copied()
+                    .or_else(|| summary.as_ref().map(|summary| summary.updated_at))
+                    .unwrap_or(now);
+                sessions.push(StatusSession {
+                    id,
+                    project,
+                    title,
+                    state,
+                    since: since_ts,
+                });
+            }
+        }
+        sessions.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+
+        let agent_dir = Paths::expand_tilde(&self.config.pi.agent_dir);
+        let subs = load_from_agent_dir(&agent_dir);
+        StatusFile {
+            updated_at: now,
+            daemon: DaemonInfo {
+                pid: std::process::id(),
+                version: hive_ipc::DAEMON_VERSION.to_owned(),
+            },
+            counts,
+            sessions,
+            subs: StatusSubs {
+                active: subs.active.map(status_sub),
+                fallback: subs.fallback.map(status_sub),
+                checked_at: subs.checked_at,
+            },
+        }
+    }
+
+    /// Writes the pending status snapshot if the 1 s writer throttle allows it. A throttled
+    /// write stays pending for the periodic daemon task.
+    pub fn flush_status(&self) -> bool {
+        if !self.status_dirty.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let status = self.status_snapshot();
+        let result = lock(&self.status_writer).maybe_write(now_unix_ms(), &status);
+        match result {
+            Ok(true) => {
+                self.log(
+                    "info",
+                    &format!("status.json written path={}", self.status_path.display()),
+                );
+                true
+            }
+            Ok(false) => {
+                self.status_dirty.store(true, Ordering::Release);
+                false
+            }
+            Err(err) => {
+                self.status_dirty.store(true, Ordering::Release);
+                self.log("warn", &format!("status.json write failed: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Writes the current status snapshot immediately, bypassing the writer throttle.
+    pub fn write_status_now(&self) -> bool {
+        let status = self.status_snapshot();
+        match write_status_file(&self.status_path, &status) {
+            Ok(()) => {
+                self.status_dirty.store(false, Ordering::Release);
+                self.log(
+                    "info",
+                    &format!("status.json written path={}", self.status_path.display()),
+                );
+                true
+            }
+            Err(err) => {
+                self.log("warn", &format!("status.json write failed: {err}"));
+                false
+            }
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FocusFile {
+    focused: bool,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+fn read_ui_focus(state_dir: &Path) -> (bool, Option<SessionId>) {
+    if let Ok(text) = std::fs::read_to_string(state_dir.join("focus.json")) {
+        if let Ok(focus) = serde_json::from_str::<FocusFile>(&text) {
+            return (
+                focus.focused,
+                focus
+                    .session
+                    .filter(|id| !id.trim().is_empty())
+                    .map(SessionId::new),
+            );
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(state_dir.join("focus")) {
+        if let Some(id) = text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return (false, Some(SessionId::new(id)));
+        }
+    }
+    (false, None)
+}
+
+fn project_name(summary: &SessionSummary) -> String {
+    summary
+        .project_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| summary.project_path.to_string_lossy().into_owned())
+}
+
+fn status_sub(subscription: Subscription) -> StatusSub {
+    StatusSub {
+        provider: subscription.provider,
+        model: subscription.model,
+    }
+}
+
+fn deliver_desktop_notification(notification: &Notification) {
+    let _ = notify_rust::Notification::new()
+        .appname("hive")
+        .summary(&notification.title)
+        .body(&notification.body)
+        .show();
+}
+
+pub(crate) fn notify_test(daemon: &Daemon) -> serde_json::Value {
+    daemon.log("info", "notification test session=notify.test state=test");
+    let _ = notify_rust::Notification::new()
+        .appname("hive")
+        .summary("hive test notification")
+        .body("Notifications are working")
+        .show();
+    daemon.write_status_now();
+    serde_json::json!({})
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Locks a std mutex and recovers from poisoning instead of panicking.

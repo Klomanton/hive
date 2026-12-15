@@ -37,7 +37,6 @@ fn provider_status(provider: &str, readiness: Readiness, reason: Option<&str>) -
 /// Spec §10: the view shows active subscription + model, fallback, checked_at and readiness
 /// badges built from the fixture files. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn view_shows_active_fallback_checked_at_and_badges() {
     let dir = tempfile::tempdir().expect("tempdir");
     copy_subs_fixtures(dir.path());
@@ -74,7 +73,6 @@ fn view_shows_active_fallback_checked_at_and_badges() {
 
 /// Spec §10: readiness badges use ready/not_ready/invalid/unknown labels. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn badges_render_all_four_readiness_labels() {
     let active = sub(ACTIVE_PROVIDER, ACTIVE_MODEL);
     let status = SubsStatus {
@@ -103,7 +101,6 @@ fn badges_render_all_four_readiness_labels() {
 /// UC-10: the active badge turns red on a recent quota error or non-ready readiness. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn active_badge_is_red_on_quota_error_or_not_ready() {
     let active = sub(ACTIVE_PROVIDER, ACTIVE_MODEL);
     let ready_status = SubsStatus {
@@ -141,7 +138,6 @@ fn active_badge_is_red_on_quota_error_or_not_ready() {
 
 /// Plan T14: missing files produce the Unknown state without an error. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn missing_files_render_unknown_state_without_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let loaded = load_from_agent_dir(dir.path());

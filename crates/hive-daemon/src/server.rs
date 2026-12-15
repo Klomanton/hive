@@ -70,6 +70,7 @@ pub async fn serve(options: DaemonOptions) -> Result<(), DaemonError> {
     );
 
     let consumer = tokio::spawn(consume_updates(Arc::clone(&daemon), updates_rx));
+    let status_task = tokio::spawn(status_loop(Arc::clone(&daemon)));
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
@@ -92,6 +93,7 @@ pub async fn serve(options: DaemonOptions) -> Result<(), DaemonError> {
     drop(listener);
     shutdown_sessions(&daemon).await;
     consumer.abort();
+    status_task.abort();
     let _ = std::fs::remove_file(&daemon.paths.socket_file);
     let _ = std::fs::remove_file(&daemon.paths.pid_file);
     daemon.log("info", "hived stopped");
@@ -132,6 +134,14 @@ async fn shutdown_sessions(daemon: &Arc<Daemon>) {
 }
 
 // -- supervisor updates ---------------------------------------------------------------------
+
+async fn status_loop(daemon: Arc<Daemon>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        interval.tick().await;
+        daemon.flush_status();
+    }
+}
 
 async fn consume_updates(daemon: Arc<Daemon>, mut rx: mpsc::UnboundedReceiver<Update>) {
     while let Some(update) = rx.recv().await {
@@ -399,6 +409,7 @@ fn publish_state(daemon: &Daemon, session_id: &SessionId, state: SessionState) {
         event_names::SESSION_STATE,
         json!({"session_id": session_id.as_str(), "state": state.as_str()}),
     );
+    daemon.record_state_transition(session_id, state);
 }
 
 // -- connection loop ------------------------------------------------------------------------
@@ -562,7 +573,7 @@ async fn handle_method(
             "providers": [],
         })
         .into()),
-        METHOD_NOTIFY_TEST => Ok(json!({}).into()),
+        METHOD_NOTIFY_TEST => Ok(crate::notify_test(daemon).into()),
         METHOD_DAEMON_SHUTDOWN => Ok(json!({}).into()),
         other => {
             if is_known_method(other) {
@@ -829,6 +840,7 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
         .thinking
         .unwrap_or_else(|| daemon.config.general.default_thinking.clone());
     let id = new_session_id();
+    lock(&daemon.launched_from_ui).insert(id.clone());
     let summary = SessionSummary {
         id: id.clone(),
         project_path: project_path.clone(),

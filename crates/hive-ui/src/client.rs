@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscription};
 use hive_core::SessionSummary;
 use hive_ipc::{
     check_protocol, decode_line, encode_line, Event, HelloParams, HelloResult, IpcError, Request,
@@ -21,7 +22,8 @@ use hive_ipc::{
     METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT, METHOD_SESSIONS_CLOSE,
     METHOD_SESSIONS_CREATE, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT,
     METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING,
-    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, PROTOCOL_VERSION,
+    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS,
+    PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -311,6 +313,32 @@ impl DaemonClient {
         self.request(METHOD_STATE_SNAPSHOT, json!({}))
     }
 
+    /// `subs.status`: returns active/fallback subscriptions, provider readiness and optional
+    /// quota errors from the daemon (spec §10, T14).
+    pub fn subs_status(&mut self, refresh: bool) -> Result<(SubsStatus, QuotaLog), ClientError> {
+        let result = self.request(METHOD_SUBS_STATUS, json!({ "refresh": refresh }))?;
+        let wire: SubsStatusWire = serde_json::from_value(result)?;
+        let status = SubsStatus {
+            active: wire.active,
+            fallback: wire.fallback,
+            checked_at: wire.checked_at,
+            readiness: wire
+                .providers
+                .into_iter()
+                .map(|provider| ProviderStatus {
+                    provider: provider.provider,
+                    readiness: provider.readiness,
+                    reason: provider.reason,
+                })
+                .collect(),
+        };
+        let mut quota = QuotaLog::default();
+        for error in wire.quota_errors.unwrap_or_default() {
+            quota.record(&error.provider, &error.reason, error.ts);
+        }
+        Ok((status, quota))
+    }
+
     /// Subscribes to daemon events, optionally replaying after sequence `since`.
     ///
     /// The subscription uses its own connection, so the synchronous request methods of this
@@ -397,6 +425,33 @@ fn event_reader_loop(
             return;
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct SubsStatusWire {
+    #[serde(default)]
+    active: Option<Subscription>,
+    #[serde(default)]
+    fallback: Option<Subscription>,
+    checked_at: i64,
+    providers: Vec<ProviderStatusWire>,
+    #[serde(default)]
+    quota_errors: Option<Vec<QuotaErrorWire>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ProviderStatusWire {
+    provider: String,
+    readiness: Readiness,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct QuotaErrorWire {
+    provider: String,
+    reason: String,
+    ts: i64,
 }
 
 struct Connection {

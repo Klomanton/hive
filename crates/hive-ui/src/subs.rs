@@ -1,6 +1,4 @@
 //! Subscriptions view model (spec §10, UC-10, T14).
-//!
-//! Red specification skeleton: the view model types are final, behavior is filled in by T14.
 
 use hive_core::subs::{QuotaLog, Readiness, SubsStatus, Subscription};
 
@@ -41,12 +39,58 @@ pub struct SubsView {
 
 impl SubsView {
     /// Builds the subscriptions view from core status, the quota log and the current unix time.
-    pub fn from_status(_status: &SubsStatus, _quota: &QuotaLog, _now: i64) -> Self {
-        todo!("T14: build the subscriptions view with badges and the UC-10 red active badge")
+    pub fn from_status(status: &SubsStatus, quota: &QuotaLog, now: i64) -> Self {
+        let state = if status.active.is_some() {
+            SubsState::Loaded
+        } else {
+            SubsState::Unknown
+        };
+
+        let badges: Vec<ReadinessBadge> = status
+            .readiness
+            .iter()
+            .map(|item| ReadinessBadge {
+                provider: item.provider.clone(),
+                readiness: item.readiness,
+                label: item.readiness.as_str().to_owned(),
+                reason: item.reason.clone(),
+            })
+            .collect();
+
+        let active_badge_red = match &status.active {
+            None => false,
+            Some(active) => {
+                let readiness = status
+                    .readiness
+                    .iter()
+                    .find(|item| item.provider == active.provider)
+                    .map(|item| item.readiness)
+                    .unwrap_or(Readiness::Unknown);
+                readiness != Readiness::Ready || quota.has_recent_quota_error(&active.provider, now)
+            }
+        };
+
+        Self {
+            active: status.active.clone(),
+            fallback: status.fallback.clone(),
+            checked_at: status.checked_at,
+            badges,
+            active_badge_red,
+            state,
+        }
     }
 
     /// Human-readable active subscription label, e.g. `opencode-go · deepseek-v4.1-flash`.
     pub fn active_label(&self) -> Option<String> {
-        todo!("T14: format the active subscription provider and model")
+        self.active
+            .as_ref()
+            .map(|sub| format!("{} · {}", sub.provider, sub.model))
+    }
+
+    /// Human-readable fallback subscription label, if a fallback is configured.
+    pub fn fallback_label(&self) -> Option<String> {
+        self.fallback
+            .as_ref()
+            .map(|sub| format!("{} · {}", sub.provider, sub.model))
     }
 }

@@ -254,3 +254,33 @@ pub const DIALOG_EDITOR_PLACEHOLDER: &str = "Enter text";
 
 /// Notice shown when a select dialog has no options.
 pub const DIALOG_NO_OPTIONS: &str = "No options available";
+
+/// Toolbar button that opens the subscriptions page.
+pub const SUBS_BUTTON: &str = "Subscriptions";
+
+/// Toolbar/page title for the subscriptions page.
+pub const SUBS_TITLE: &str = "Subscriptions";
+
+/// Button that returns from subscriptions to the workspace.
+pub const SUBS_BACK: &str = "Back to workspace";
+
+/// Label of the active subscription row.
+pub const SUBS_ACTIVE: &str = "Active";
+
+/// Label of the fallback subscription row.
+pub const SUBS_FALLBACK: &str = "Fallback";
+
+/// Label of the last-check timestamp row.
+pub const SUBS_CHECKED_AT: &str = "Last checked";
+
+/// Placeholder shown when a subscription value, readiness or timestamp is unknown.
+pub const SUBS_UNKNOWN: &str = "unknown";
+
+/// Heading of the provider readiness list.
+pub const SUBS_READINESS: &str = "Provider readiness";
+
+/// Shown when no provider readiness entries are available.
+pub const SUBS_NO_PROVIDERS: &str = "No provider readiness information";
+
+/// Red badge text shown when the active subscription needs attention (UC-10).
+pub const SUBS_ACTIVE_WARNING: &str = "Active subscription needs attention";

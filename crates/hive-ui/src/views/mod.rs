@@ -14,3 +14,4 @@ pub mod prompt_dialog;
 pub mod session_tabs;
 pub mod status;
 pub mod status_badge;
+pub mod subs;
