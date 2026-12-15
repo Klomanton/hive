@@ -3,6 +3,7 @@
 //! Later milestones add chat, session tabs, history and module views as sibling modules here.
 
 pub mod chat;
+pub mod history;
 pub mod input;
 pub mod message;
 pub mod model_picker;

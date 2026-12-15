@@ -143,6 +143,29 @@ impl ChatModel {
         }
     }
 
+    /// Loads committed messages restored from a pi session file, replacing the timeline.
+    ///
+    /// Accepts pi `AgentMessage` JSON values (`role` plus `content` string or parts); image parts
+    /// become a visible `[image]` marker. Streaming text is cleared.
+    pub fn load_history(&mut self, messages: &[Value]) {
+        self.messages.clear();
+        self.message_markdown.clear();
+        self.streaming_text.clear();
+        self.streaming_markdown.clear();
+        self.tool_cards.clear();
+        for message in messages {
+            let role = message
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant")
+                .to_owned();
+            let text = message_text(message.get("content"));
+            let items: Vec<markdown::Item> = markdown::parse(&text).collect();
+            self.messages.push(ChatMessage { role, text });
+            self.message_markdown.push(items);
+        }
+    }
+
     /// Committed messages for the session.
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages

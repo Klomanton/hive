@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use crate::chat::ChatModel;
 use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
 use crate::headless::{shortcut_for, Action, KeyCombo};
+use crate::history::HistoryView;
 use crate::i18n;
 use crate::projects::ProjectList;
 use crate::sessions::SessionTabs;
@@ -31,6 +32,13 @@ pub struct PaneContent {
     pub title: String,
     pub chat: ChatModel,
     pub input: String,
+}
+
+/// Top-level page shown in the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPage {
+    Workspace,
+    History,
 }
 
 /// Messages handled by the GUI.
@@ -66,6 +74,13 @@ pub enum Message {
         event: Event,
     },
     NewSession,
+    OpenHistory,
+    CloseHistory,
+    HistorySearchChanged(String),
+    HistoryProjectFilterChanged(Option<String>),
+    HistoryStateFilterChanged(Option<SessionState>),
+    ClearHistoryFilters,
+    OpenHistoryEntry(String),
     Tick,
 }
 
@@ -91,6 +106,9 @@ pub struct App {
     socket: Option<PathBuf>,
     daemon: Option<DaemonConnection>,
     status: Option<String>,
+    page: AppPage,
+    history: HistoryView,
+    known_sessions: BTreeMap<String, SessionSummary>,
 }
 
 impl App {
@@ -137,6 +155,9 @@ impl App {
             socket,
             daemon: None,
             status: None,
+            page: AppPage::Workspace,
+            history: HistoryView::default(),
+            known_sessions: BTreeMap::new(),
         };
         app.try_connect();
         app
@@ -150,6 +171,16 @@ impl App {
     /// One-line status shown for daemon availability and request errors.
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// Currently visible top-level page.
+    pub fn page(&self) -> AppPage {
+        self.page
+    }
+
+    /// History page view model (filters, search and loaded entries).
+    pub fn history(&self) -> &HistoryView {
+        &self.history
     }
 
     /// Chat model of an open session, whether active or stashed.
@@ -273,6 +304,29 @@ impl App {
             Message::NewSession => {
                 self.open_new_session();
             }
+            Message::OpenHistory => {
+                self.open_history();
+            }
+            Message::CloseHistory => {
+                self.close_history();
+            }
+            Message::HistorySearchChanged(query) => {
+                self.history.search(&query);
+            }
+            Message::HistoryProjectFilterChanged(project) => {
+                self.history.filter_by_project(project.as_deref());
+            }
+            Message::HistoryStateFilterChanged(state) => {
+                self.history.filter_by_state(state);
+            }
+            Message::ClearHistoryFilters => {
+                self.history.search("");
+                self.history.filter_by_project(None);
+                self.history.filter_by_state(None);
+            }
+            Message::OpenHistoryEntry(id) => {
+                self.open_history_entry(&id);
+            }
             Message::Tick => {
                 self.tick();
             }
@@ -282,13 +336,30 @@ impl App {
 
     /// Renders the complete application view tree.
     pub fn view(&self) -> Element<'_, Message> {
-        let sidebar = views::projects::view(
-            &self.projects,
-            self.selected_project.as_deref(),
-            self.project_input.as_deref(),
-        );
-        let workspace = self.workspace_view();
-        let layout = row![sidebar, workspace].height(Length::Fill);
+        let toolbar = match self.page {
+            AppPage::Workspace => row![button(text(i18n::HISTORY_BUTTON))
+                .on_press(Message::OpenHistory)
+                .style(button::secondary)],
+            AppPage::History => row![button(text(i18n::HISTORY_BACK))
+                .on_press(Message::CloseHistory)
+                .style(button::secondary)],
+        }
+        .spacing(8);
+
+        let body: Element<'_, Message> = match self.page {
+            AppPage::Workspace => {
+                let sidebar = views::projects::view(
+                    &self.projects,
+                    self.selected_project.as_deref(),
+                    self.project_input.as_deref(),
+                );
+                let workspace = self.workspace_view();
+                row![sidebar, workspace].height(Length::Fill).into()
+            }
+            AppPage::History => views::history::view(&self.history, self.status.as_deref()),
+        };
+
+        let layout = column![toolbar, body].spacing(8);
         container(layout)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -388,6 +459,9 @@ impl App {
                 }
             }
             Action::CloseDialog => {
+                if self.page == AppPage::History {
+                    self.page = AppPage::Workspace;
+                }
                 self.project_input = None;
                 self.pending_close = None;
             }
@@ -543,6 +617,88 @@ impl App {
         self.set_active_pane_content(content);
     }
 
+    fn open_history(&mut self) {
+        let listed = self.daemon.as_mut().map(|conn| conn.client.sessions_list());
+        match listed {
+            Some(Ok(sessions)) => {
+                for summary in &sessions {
+                    self.known_sessions
+                        .insert(summary.id.as_str().to_owned(), summary.clone());
+                }
+                self.history = HistoryView::new(sessions);
+            }
+            Some(Err(err)) => {
+                self.record_error(&err);
+                self.history = HistoryView::new(self.known_sessions.values().cloned().collect());
+            }
+            None => {
+                if self.status.is_none() {
+                    self.set_unavailable_status(None);
+                }
+                self.history = HistoryView::new(self.known_sessions.values().cloned().collect());
+            }
+        }
+        self.page = AppPage::History;
+    }
+
+    fn close_history(&mut self) {
+        self.page = AppPage::Workspace;
+    }
+
+    fn open_history_entry(&mut self, entry_id: &str) {
+        let Some(entry) = self.history.open(entry_id).cloned() else {
+            return;
+        };
+        if self.daemon.is_none() {
+            if self.status.is_none() {
+                self.set_unavailable_status(None);
+            }
+            return;
+        }
+        let resumed = match self.daemon.as_mut() {
+            Some(conn) => conn
+                .client
+                .sessions_resume(Some(entry.id.as_str()), entry.pi_session_file.as_deref()),
+            None => return,
+        };
+        let summary = match resumed {
+            Ok(summary) => summary,
+            Err(err) => {
+                self.record_error(&err);
+                return;
+            }
+        };
+        let Some(file) = summary
+            .pi_session_file
+            .clone()
+            .or_else(|| entry.pi_session_file.clone())
+        else {
+            self.status = Some(i18n::HISTORY_NO_SESSION_FILE.to_owned());
+            return;
+        };
+        let restored = match hive_pi::resume::parse_session_file(&file) {
+            Ok(restored) => restored,
+            Err(err) => {
+                self.status = Some(format!(
+                    "{}: {}",
+                    i18n::RESUME_FAILED,
+                    one_line(&err.to_string())
+                ));
+                return;
+            }
+        };
+        let real_id = summary.id.as_str().to_owned();
+        self.upsert_daemon_session(summary, true);
+        if let Some(pane) = self.session_panes.get_mut(&real_id) {
+            pane.chat.load_history(&restored.messages);
+        }
+        if self.session_tabs.active() == Some(real_id.as_str()) {
+            self.load_active_session();
+        }
+        self.status = None;
+        self.page = AppPage::Workspace;
+    }
+
     fn add_project_to_daemon(&mut self, path: &std::path::Path) {
         if self.daemon.is_none() {
             return;
@@ -647,6 +803,7 @@ impl App {
 
     fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool) {
         let id = summary.id.as_str().to_owned();
+        self.known_sessions.insert(id.clone(), summary.clone());
         let previous_active = self.session_tabs.active().map(str::to_owned);
         let title = summary
             .title

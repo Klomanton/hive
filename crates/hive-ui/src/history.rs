@@ -8,7 +8,7 @@ use std::path::Path;
 use hive_core::{SessionState, SessionSummary};
 
 /// Empty-state text shown when no history entries match the current filters.
-const EMPTY_TEXT: &str = "No sessions match your filters.";
+const EMPTY_TEXT: &str = crate::i18n::HISTORY_EMPTY;
 
 /// View model of the history page.
 #[derive(Debug, Clone, Default)]
@@ -52,6 +52,26 @@ impl HistoryView {
     /// History entries matching the current filters and search query.
     pub fn entries(&self) -> &[SessionSummary] {
         &self.visible
+    }
+
+    /// All session summaries loaded into the view, before filters and search.
+    pub fn sessions(&self) -> &[SessionSummary] {
+        &self.sessions
+    }
+
+    /// Current search query.
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// Current project filter, if any.
+    pub fn project_filter(&self) -> Option<&str> {
+        self.project_filter.as_deref()
+    }
+
+    /// Current state filter, if any.
+    pub fn state_filter(&self) -> Option<SessionState> {
+        self.state_filter
     }
 
     /// Finds an entry by session id, e.g. to pass its `pi_session_file` to `sessions.resume`.

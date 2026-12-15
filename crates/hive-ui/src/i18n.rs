@@ -173,3 +173,39 @@ pub const DAEMON_UNAVAILABLE: &str = "Daemon is not running — working locally"
 
 /// Prefix for a daemon request error shown in the status line.
 pub const REQUEST_FAILED: &str = "Daemon request failed";
+
+/// Toolbar/page title for the session history page.
+pub const HISTORY_TITLE: &str = "History";
+
+/// Toolbar button that opens the history page.
+pub const HISTORY_BUTTON: &str = "History";
+
+/// Button that returns from history to the workspace.
+pub const HISTORY_BACK: &str = "Back to workspace";
+
+/// Placeholder for the history search input.
+pub const HISTORY_SEARCH_PLACEHOLDER: &str = "Search sessions";
+
+/// Placeholder of the history project filter.
+pub const HISTORY_ALL_PROJECTS: &str = "All projects";
+
+/// Placeholder of the history state filter.
+pub const HISTORY_ALL_STATES: &str = "All states";
+
+/// Button that clears history search and filters.
+pub const HISTORY_CLEAR_FILTERS: &str = "Clear filters";
+
+/// Button that resumes/opens one history entry.
+pub const HISTORY_OPEN_ENTRY: &str = "Open";
+
+/// Label for the preset field of a history entry.
+pub const HISTORY_PRESET_LABEL: &str = "Preset";
+
+/// Empty state: no sessions match the history filters.
+pub const HISTORY_EMPTY: &str = "No sessions match your filters.";
+
+/// Status line when a history entry has no pi session file to restore.
+pub const HISTORY_NO_SESSION_FILE: &str = "Session has no history file to resume";
+
+/// Prefix for a session resume/parse error shown in the status line.
+pub const RESUME_FAILED: &str = "Cannot resume session";
