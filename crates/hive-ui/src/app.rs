@@ -24,7 +24,7 @@ use crate::history::HistoryView;
 use crate::i18n;
 use crate::projects::ProjectList;
 use crate::sessions::{ProjectSessions, SessionTabs};
-use crate::theme::{Appearance, ThemeState};
+use crate::theme::{omarchy_colors_path, Appearance, ThemeState};
 use crate::views;
 
 /// Minimum delay between daemon reconnection attempts from the UI tick.
@@ -80,10 +80,6 @@ pub enum Message {
         session_id: String,
         state: SessionState,
     },
-    SessionEvent {
-        session_id: String,
-        event: Event,
-    },
     NewSession,
     OpenHistory,
     CloseHistory,
@@ -138,10 +134,9 @@ impl App {
         let paths = Paths::from_env().ok();
         let config = load_config(paths.as_ref());
         let socket = paths.map(|paths| paths.socket_file);
-        let theme = if hive_paths_overridden() {
-            ThemeState::local()
-        } else {
-            ThemeState::load()
+        let theme = match omarchy_colors_path() {
+            Some(path) => ThemeState::load_from(&path),
+            None => ThemeState::local(),
         };
         Self::with_optional_socket_and_theme(socket, config, theme)
     }
@@ -398,9 +393,6 @@ impl App {
             }
             Message::SessionStateChanged { session_id, state } => {
                 self.apply_session_state(&session_id, state);
-            }
-            Message::SessionEvent { session_id, event } => {
-                self.apply_session_event(&session_id, &event);
             }
             Message::NewSession => {
                 self.open_new_session();
@@ -919,19 +911,40 @@ impl App {
                 return;
             }
         };
-        let subscription = match client.subscribe(None) {
+        let snapshot = match client.state_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.set_unavailable_status(Some(&err.summary()));
+                return;
+            }
+        };
+        let (seq, sessions) = match parse_snapshot(&snapshot) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.set_error_status(
+                    format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
+                    &err.to_string(),
+                );
+                return;
+            }
+        };
+        let subscription = match client.subscribe(Some(seq)) {
             Ok(subscription) => subscription,
             Err(err) => {
                 self.set_unavailable_status(Some(&err.summary()));
                 return;
             }
         };
+        // A connect or reconnect reloads session history from `sessions.messages`; the
+        // subscription resumes after the snapshot seq so the retained ring cannot replay
+        // messages that history already contains.
+        self.messages_loaded.clear();
         self.daemon = Some(DaemonConnection {
             client,
             subscription,
         });
         self.clear_status();
-        self.load_daemon_sessions();
+        self.apply_snapshot(sessions);
     }
 
     fn tick(&mut self) {
@@ -988,19 +1001,15 @@ impl App {
                 return;
             }
         };
-        let seq = snapshot.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        let sessions = match snapshot.get("sessions") {
-            Some(value) => match serde_json::from_value::<Vec<SessionSummary>>(value.clone()) {
-                Ok(sessions) => sessions,
-                Err(err) => {
-                    self.set_error_status(
-                        format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
-                        &err.to_string(),
-                    );
-                    return;
-                }
-            },
-            None => Vec::new(),
+        let (seq, sessions) = match parse_snapshot(&snapshot) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.set_error_status(
+                    format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
+                    &err.to_string(),
+                );
+                return;
+            }
         };
         self.apply_snapshot(sessions);
         let subscription = match self.daemon.as_mut() {
@@ -1045,21 +1054,6 @@ impl App {
         self.known_sessions.clear();
         for summary in sessions {
             self.upsert_daemon_session(summary, false);
-        }
-    }
-
-    fn load_daemon_sessions(&mut self) {
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_list(),
-            None => return,
-        };
-        match result {
-            Ok(sessions) => {
-                for summary in sessions {
-                    self.upsert_daemon_session(summary, false);
-                }
-            }
-            Err(err) => self.record_error(&err),
         }
     }
 
@@ -1429,21 +1423,6 @@ impl App {
         }
     }
 
-    fn apply_session_event(&mut self, session_id: &str, event: &Event) {
-        let Some(current) = self
-            .session_tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .map(|tab| tab.state)
-        else {
-            return;
-        };
-        let next = hive_pi::state_transition(current, event);
-        self.apply_session_state(session_id, next);
-        self.apply_chat_event(session_id, event);
-    }
-
     fn select_project(&mut self, path: PathBuf) {
         self.selected_project = Some(path);
         self.project_input = None;
@@ -1517,10 +1496,21 @@ impl App {
     }
 
     fn sync_placeholder_pane(&mut self) {
+        // The pane grid shows the active session while any tab is open; only the placeholder
+        // (no active tab) follows project selection and resets when the last tab closes.
+        if self.session_tabs.active().is_some() {
+            return;
+        }
         let title = pane_title(self.selected_project.as_ref());
-        for (_, pane) in self.panes.iter_mut() {
-            pane.project.clone_from(&self.selected_project);
-            pane.title.clone_from(&title);
+        let project = self.selected_project.clone();
+        let mut chat = ChatModel::new();
+        chat.set_model(&self.config.general.default_model);
+        chat.set_thinking_level(&self.config.general.default_thinking);
+        if let Some(pane) = self.active_pane_mut() {
+            pane.project = project;
+            pane.title = title;
+            pane.chat = chat;
+            pane.input.clear();
         }
     }
 }
@@ -1541,15 +1531,13 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-fn hive_paths_overridden() -> bool {
-    [
-        "HIVE_CONFIG_DIR",
-        "HIVE_DATA_DIR",
-        "HIVE_STATE_DIR",
-        "HIVE_RUNTIME_DIR",
-    ]
-    .iter()
-    .all(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+fn parse_snapshot(snapshot: &Value) -> Result<(u64, Vec<SessionSummary>), serde_json::Error> {
+    let seq = snapshot.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let sessions = match snapshot.get("sessions") {
+        Some(value) => serde_json::from_value::<Vec<SessionSummary>>(value.clone())?,
+        None => Vec::new(),
+    };
+    Ok((seq, sessions))
 }
 
 fn load_config(paths: Option<&Paths>) -> Config {
@@ -1638,6 +1626,46 @@ fn is_web_link(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_web_link;
+
+    #[test]
+    fn placeholder_pane_is_not_clobbered_while_session_active_and_resets_after_last_close() {
+        use super::*;
+
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        app.sync_placeholder_pane();
+
+        let _ = app.update(Message::NewSession);
+        let id = app
+            .session_tabs
+            .active()
+            .expect("active session")
+            .to_owned();
+        let _ = app.update(Message::ComposerChanged("keep me".to_owned()));
+        let _ = app.update(Message::SendPrompt);
+        assert_eq!(app.active_input(), Some(""));
+        assert_eq!(app.active_chat().expect("chat").messages().len(), 1);
+
+        let pane = app.panes.get(app.active_pane).expect("pane");
+        let session_title = pane.title.clone();
+        let session_project = pane.project.clone();
+
+        app.select_project(PathBuf::from("/work/beta"));
+        let pane = app.panes.get(app.active_pane).expect("pane");
+        assert_eq!(pane.title, session_title);
+        assert_eq!(pane.project, session_project);
+        assert_eq!(app.active_chat().expect("chat").messages().len(), 1);
+
+        let _ = app.update(Message::RequestCloseTab(id));
+        assert!(app.session_tabs().active().is_none());
+        let pane = app.panes.get(app.active_pane).expect("pane");
+        assert_eq!(pane.project, Some(PathBuf::from("/work/beta")));
+        assert_eq!(pane.title, "beta");
+        assert!(pane.chat.messages().is_empty());
+        assert!(pane.input.is_empty());
+    }
 
     #[test]
     fn only_http_and_https_links_are_supported() {

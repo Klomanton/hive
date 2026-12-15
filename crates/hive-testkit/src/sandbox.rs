@@ -1,9 +1,9 @@
 //! Process-wide environment sandbox for tests that resolve hive's XDG paths.
 //!
 //! `SandboxEnv` points `HIVE_CONFIG_DIR`, `HIVE_DATA_DIR`, `HIVE_STATE_DIR` and
-//! `HIVE_RUNTIME_DIR` at a temporary directory and holds a process-wide mutex for as long as the
-//! guard lives, so tests in the same binary serialize environment mutation and restore the
-//! previous values on drop.
+//! `HIVE_RUNTIME_DIR` at a temporary directory, isolates `HOME` and the XDG variables from the
+//! real user environment, and holds a process-wide mutex for as long as the guard lives, so tests
+//! in the same binary serialize environment mutation and restore the previous values on drop.
 
 use std::ffi::OsString;
 use std::fs;
@@ -24,7 +24,8 @@ pub struct SandboxEnv {
 
 impl SandboxEnv {
     /// Creates a temp sandbox with `config`, `data`, `state` and `run` subdirectories, sets the
-    /// four `HIVE_*_DIR` variables and locks environment mutation until drop.
+    /// four `HIVE_*_DIR` variables plus `HOME`/XDG isolation, and locks environment mutation
+    /// until drop.
     pub fn new() -> Self {
         let guard = ENV_LOCK
             .lock()
@@ -39,6 +40,11 @@ impl SandboxEnv {
             ("HIVE_DATA_DIR", root.join("data")),
             ("HIVE_STATE_DIR", root.join("state")),
             ("HIVE_RUNTIME_DIR", root.join("run")),
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", root.join("config")),
+            ("XDG_DATA_HOME", root.join("data")),
+            ("XDG_STATE_HOME", root.join("state")),
+            ("XDG_RUNTIME_DIR", root.join("run")),
         ];
         let mut saved = Vec::with_capacity(values.len());
         for (key, value) in values {

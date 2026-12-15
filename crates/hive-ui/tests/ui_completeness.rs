@@ -144,9 +144,12 @@ fn empty_states_and_missing_pi_banner_render_headlessly() {
     config.pi.binary = missing.to_string_lossy().into_owned();
     let app = App::local(config);
     assert!(!app.pi_available());
-    let element = app.view();
-    let tree = Tree::new(&element);
-    assert!(count_nodes(&tree) > 0);
+    let missing_nodes = {
+        let element = app.view();
+        let tree = Tree::new(&element);
+        count_nodes(&tree)
+    };
+    assert!(missing_nodes > 0);
 
     let bin = root.path().join("pi");
     fs::write(&bin, b"#!/bin/sh\n").expect("write fake pi path");
@@ -159,11 +162,16 @@ fn empty_states_and_missing_pi_banner_render_headlessly() {
     config.pi.binary = bin.to_string_lossy().into_owned();
     let app = App::local(config);
     assert!(app.pi_available());
-    {
+    let present_nodes = {
         let element = app.view();
         let tree = Tree::new(&element);
-        assert!(count_nodes(&tree) > 0);
-    }
+        count_nodes(&tree)
+    };
+    assert!(present_nodes > 0);
+    assert!(
+        missing_nodes > present_nodes,
+        "missing-pi banner must add nodes: missing={missing_nodes}, present={present_nodes}"
+    );
 }
 
 #[test]
@@ -294,17 +302,44 @@ fn history_view_renders_error_reason_and_details_headlessly() {
         ended_at: None,
         last_error: Some("provider quota exceeded\nretry later".to_owned()),
     };
-    let view = HistoryView::new(vec![summary]);
-    let element = history_view::view_with_details(
-        &view,
+    let mut done = summary.clone();
+    done.id = SessionId::new("s-done");
+    done.state = SessionState::Done;
+    done.last_error = None;
+
+    let error_view = HistoryView::new(vec![summary]);
+    let done_view = HistoryView::new(vec![done]);
+
+    let error_element = history_view::view_with_details(
+        &error_view,
         Some("Daemon request failed: quota"),
         Some("code: provider_quota"),
         true,
     );
-    let tree = Tree::new(&element);
-    assert!(count_nodes(&tree) > 0);
+    let error_tree = Tree::new(&error_element);
+    let error_nodes = count_nodes(&error_tree);
 
-    let plain = history_view::view(&view, None);
-    let tree = Tree::new(&plain);
-    assert!(count_nodes(&tree) > 0);
+    let done_element = history_view::view_with_details(
+        &done_view,
+        Some("Daemon request failed: quota"),
+        Some("code: provider_quota"),
+        true,
+    );
+    let done_tree = Tree::new(&done_element);
+    let done_nodes = count_nodes(&done_tree);
+    assert!(
+        error_nodes > done_nodes,
+        "error reason line must add nodes: error={error_nodes}, done={done_nodes}"
+    );
+
+    let plain_error_element = history_view::view(&error_view, None);
+    let plain_error_tree = Tree::new(&plain_error_element);
+    let plain_error_nodes = count_nodes(&plain_error_tree);
+    let plain_done_element = history_view::view(&done_view, None);
+    let plain_done_tree = Tree::new(&plain_done_element);
+    let plain_done_nodes = count_nodes(&plain_done_tree);
+    assert!(
+        plain_error_nodes > plain_done_nodes,
+        "error reason line must add nodes in plain view: error={plain_error_nodes}, done={plain_done_nodes}"
+    );
 }

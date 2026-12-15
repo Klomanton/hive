@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::theme::Palette;
 use iced::{Color, Theme};
@@ -49,10 +49,19 @@ pub struct ThemeState {
 impl ThemeState {
     /// Resolves the current Omarchy appearance and palette from disk once.
     pub fn load() -> Self {
-        let (appearance, palette) = load_omarchy();
-        match palette {
-            Some(base) => Self::from_resolved(appearance, base, true),
-            None => Self::from_resolved(Appearance::Dark, Palette::DARK, false),
+        match omarchy_colors_path() {
+            Some(path) => Self::load_from(path),
+            None => Self::local(),
+        }
+    }
+
+    /// Resolves the cached theme from an explicit `colors.toml` path.
+    ///
+    /// Missing or unreadable files fall back to the built-in dark theme without panicking.
+    pub fn load_from(path: impl AsRef<Path>) -> Self {
+        match read_omarchy(path.as_ref()) {
+            Some((appearance, palette)) => Self::from_resolved(appearance, palette, true),
+            None => Self::local(),
         }
     }
 
@@ -150,15 +159,24 @@ pub fn omarchy_palette() -> Option<Palette> {
     load_omarchy().1
 }
 
+/// Reads a palette from an explicit Omarchy `colors.toml` path.
+pub fn load_omarchy_palette(path: impl AsRef<Path>) -> Option<Palette> {
+    read_omarchy(path.as_ref()).map(|(_, palette)| palette)
+}
+
 fn load_omarchy() -> (Appearance, Option<Palette>) {
-    let Some(path) = colors_path() else {
+    let Some(path) = omarchy_colors_path() else {
         return (Appearance::Dark, None);
     };
-    let Ok(text) = fs::read_to_string(path) else {
-        return (Appearance::Dark, None);
-    };
-    let (appearance, palette) = resolve_colors(&text);
-    (appearance, Some(palette))
+    match read_omarchy(&path) {
+        Some((appearance, palette)) => (appearance, Some(palette)),
+        None => (Appearance::Dark, None),
+    }
+}
+
+fn read_omarchy(path: &Path) -> Option<(Appearance, Palette)> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(resolve_colors(&text))
 }
 
 fn resolve_colors(text: &str) -> (Appearance, Palette) {
@@ -190,7 +208,10 @@ fn opposite_palette(palette: Palette) -> Palette {
     }
 }
 
-fn colors_path() -> Option<PathBuf> {
+/// Resolves the current Omarchy `colors.toml` under XDG state/config or `$HOME`.
+///
+/// Returns `None` when none of the candidate files exist.
+pub fn omarchy_colors_path() -> Option<PathBuf> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let mut candidates = Vec::new();
     if let Some(state_home) = env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
