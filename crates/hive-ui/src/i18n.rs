@@ -167,3 +167,9 @@ pub const COUNTS_ERROR: &str = "error";
 
 /// Counts summary label: queued sessions.
 pub const COUNTS_QUEUED: &str = "queued";
+
+/// Status line shown while `hived` is not reachable and the GUI runs locally.
+pub const DAEMON_UNAVAILABLE: &str = "Daemon is not running — working locally";
+
+/// Prefix for a daemon request error shown in the status line.
+pub const REQUEST_FAILED: &str = "Daemon request failed";

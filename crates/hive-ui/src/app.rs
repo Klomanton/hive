@@ -6,13 +6,17 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
 
-use hive_core::{Config, Paths, SessionState};
+use hive_core::{Config, Paths, SessionState, SessionSummary};
 use hive_pi::Event;
 use iced::widget::{button, column, container, pane_grid, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use serde_json::{json, Value};
 
 use crate::chat::ChatModel;
+use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
 use crate::headless::{shortcut_for, Action, KeyCombo};
 use crate::i18n;
 use crate::projects::ProjectList;
@@ -61,6 +65,14 @@ pub enum Message {
         session_id: String,
         event: Event,
     },
+    NewSession,
+    Tick,
+}
+
+/// Active connection to `hived` with its background event subscription.
+struct DaemonConnection {
+    client: DaemonClient,
+    subscription: EventSubscription,
 }
 
 /// Top-level GUI state.
@@ -76,13 +88,28 @@ pub struct App {
     session_panes: BTreeMap<String, PaneContent>,
     next_session_seq: u64,
     pending_close: Option<String>,
+    socket: Option<PathBuf>,
+    daemon: Option<DaemonConnection>,
+    status: Option<String>,
 }
 
 impl App {
     /// Boots the application from `~/.config/hive/config.toml` when present, falling back to the
-    /// default configuration on any read or parse error.
+    /// default configuration on any read or parse error. Connects to `hived` when it is running
+    /// and falls back to local-only mode otherwise.
     pub fn new() -> Self {
-        let config = load_config();
+        let paths = Paths::from_env().ok();
+        let config = load_config(paths.as_ref());
+        let socket = paths.map(|paths| paths.socket_file);
+        Self::with_optional_socket(socket, config)
+    }
+
+    /// Creates the app for a specific daemon socket and configuration (used by tests).
+    pub fn with_socket(socket: PathBuf, config: Config) -> Self {
+        Self::with_optional_socket(Some(socket), config)
+    }
+
+    fn with_optional_socket(socket: Option<PathBuf>, config: Config) -> Self {
         let projects = ProjectList::scan(&config);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
         let title = pane_title(selected_project.as_ref());
@@ -95,7 +122,7 @@ impl App {
             chat,
             input: String::new(),
         });
-        Self {
+        let mut app = Self {
             config,
             projects,
             selected_project,
@@ -107,12 +134,31 @@ impl App {
             session_panes: BTreeMap::new(),
             next_session_seq: 0,
             pending_close: None,
-        }
+            socket,
+            daemon: None,
+            status: None,
+        };
+        app.try_connect();
+        app
     }
 
     /// Loaded configuration.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// One-line status shown for daemon availability and request errors.
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// Chat model of an open session, whether active or stashed.
+    pub fn session_chat(&self, session_id: &str) -> Option<&ChatModel> {
+        if self.session_tabs.active() == Some(session_id) {
+            self.panes.get(self.active_pane).map(|pane| &pane.chat)
+        } else {
+            self.session_panes.get(session_id).map(|pane| &pane.chat)
+        }
     }
 
     /// Loaded project list.
@@ -150,8 +196,9 @@ impl App {
                     if !path.is_empty() {
                         let path = PathBuf::from(path);
                         self.projects.add(path.clone());
-                        self.selected_project = Some(path);
+                        self.selected_project = Some(path.clone());
                         self.sync_placeholder_pane();
+                        self.add_project_to_daemon(&path);
                     }
                 }
             }
@@ -173,6 +220,7 @@ impl App {
                         .map(|entry| entry.path.clone());
                 }
                 self.sync_placeholder_pane();
+                self.remove_project_from_daemon(&path);
             }
             Message::ToggleTheme => {
                 self.appearance = self.appearance.toggled();
@@ -187,25 +235,19 @@ impl App {
                 }
             }
             Message::SendPrompt => {
-                self.submit_prompt();
+                self.submit_prompt(false);
             }
             Message::SteerPrompt => {
-                self.submit_prompt();
+                self.submit_prompt(true);
             }
             Message::Stop => {
-                if let Some(pane) = self.active_pane_mut() {
-                    pane.chat.request_stop();
-                }
+                self.stop_active_session();
             }
             Message::ModelSelected(model) => {
-                if let Some(pane) = self.active_pane_mut() {
-                    pane.chat.set_model(&model);
-                }
+                self.select_model(model);
             }
             Message::ThinkingLevelSelected(level) => {
-                if let Some(pane) = self.active_pane_mut() {
-                    pane.chat.set_thinking_level(&level);
-                }
+                self.select_thinking_level(level);
             }
             Message::LinkClicked(_) => {}
             Message::ActivateTab(id) => {
@@ -227,6 +269,12 @@ impl App {
             }
             Message::SessionEvent { session_id, event } => {
                 self.apply_session_event(&session_id, &event);
+            }
+            Message::NewSession => {
+                self.open_new_session();
+            }
+            Message::Tick => {
+                self.tick();
             }
         }
         Task::none()
@@ -258,9 +306,12 @@ impl App {
         i18n::APP_TITLE.to_owned()
     }
 
-    /// Subscribes to the keyboard events that drive v1 navigation shortcuts.
+    /// Subscribes to keyboard shortcuts and periodic daemon event draining.
     pub fn subscription(&self) -> Subscription<Message> {
-        iced::keyboard::listen().map(Message::Keyboard)
+        Subscription::batch(vec![
+            iced::keyboard::listen().map(Message::Keyboard),
+            Subscription::run_with(Duration::from_millis(50), tick_stream),
+        ])
     }
 
     fn workspace_view(&self) -> Element<'_, Message> {
@@ -279,6 +330,10 @@ impl App {
             views::session_tabs::counts_view(self.session_tabs.counts()),
         ]
         .spacing(4);
+
+        if let Some(status) = &self.status {
+            workspace = workspace.push(text(status).size(12));
+        }
 
         if let Some(id) = &self.pending_close {
             let title = self
@@ -319,12 +374,10 @@ impl App {
                 self.project_input = Some(String::new());
             }
             Action::SendPrompt => {
-                self.submit_prompt();
+                self.submit_prompt(false);
             }
             Action::Stop => {
-                if let Some(pane) = self.active_pane_mut() {
-                    pane.chat.request_stop();
-                }
+                self.stop_active_session();
             }
             Action::NextTab => {
                 self.activate_next_tab();
@@ -346,25 +399,134 @@ impl App {
         self.panes.get_mut(pane)
     }
 
-    fn submit_prompt(&mut self) {
-        if let Some(pane) = self.active_pane_mut() {
-            let text = pane.input.trim().to_owned();
-            if text.is_empty() {
+    fn submit_prompt(&mut self, steer: bool) {
+        let active_id = self.session_tabs.active().map(str::to_owned);
+        let text = match self.active_pane_mut() {
+            Some(pane) => {
+                let text = pane.input.trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                text
+            }
+            None => return,
+        };
+
+        if self.daemon.is_some() {
+            if let Some(session_id) = active_id {
+                let result = match self.daemon.as_mut() {
+                    Some(conn) if steer => conn.client.sessions_steer(&session_id, &text),
+                    Some(conn) => conn.client.sessions_prompt(&session_id, &text),
+                    None => Ok(()),
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(pane) = self.active_pane_mut() {
+                            pane.input.clear();
+                        }
+                    }
+                    Err(err) => self.record_error(&err),
+                }
                 return;
             }
+        }
+
+        if let Some(pane) = self.active_pane_mut() {
             pane.chat.apply_event(&Event::MessageEnd {
-                message: serde_json::json!({ "role": "user", "content": text }),
+                message: json!({ "role": "user", "content": text }),
             });
             pane.input.clear();
+        }
+    }
+
+    fn stop_active_session(&mut self) {
+        let active_id = self.session_tabs.active().map(str::to_owned);
+        if let Some(pane) = self.active_pane_mut() {
+            pane.chat.request_stop();
+        }
+        if self.daemon.is_none() {
+            return;
+        }
+        let Some(session_id) = active_id else {
+            return;
+        };
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_abort(&session_id),
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.record_error(&err);
+        }
+    }
+
+    fn select_model(&mut self, model: String) {
+        if let Some(pane) = self.active_pane_mut() {
+            pane.chat.set_model(&model);
+        }
+        let active_id = self.session_tabs.active().map(str::to_owned);
+        if self.daemon.is_none() {
+            return;
+        }
+        let Some(session_id) = active_id else {
+            return;
+        };
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_set_model(&session_id, &model),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.record_error(&err);
+        }
+    }
+
+    fn select_thinking_level(&mut self, level: String) {
+        if let Some(pane) = self.active_pane_mut() {
+            pane.chat.set_thinking_level(&level);
+        }
+        let active_id = self.session_tabs.active().map(str::to_owned);
+        if self.daemon.is_none() {
+            return;
+        }
+        let Some(session_id) = active_id else {
+            return;
+        };
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_set_thinking(&session_id, &level),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.record_error(&err);
         }
     }
 
     fn open_new_session(&mut self) {
         self.stash_active_session();
         self.next_session_seq += 1;
-        let id = format!("session-{}", self.next_session_seq);
+        let seq = self.next_session_seq;
         let project_path = self.selected_project.clone().unwrap_or_default();
-        let title = format!("{} {}", i18n::SESSION_DEFAULT_TITLE, self.next_session_seq);
+        let title = format!("{} {}", i18n::SESSION_DEFAULT_TITLE, seq);
+
+        if self.daemon.is_some() {
+            let model = self.config.general.default_model.clone();
+            let thinking = self.config.general.default_thinking.clone();
+            let result = match self.daemon.as_mut() {
+                Some(conn) => conn.client.sessions_create(
+                    &project_path,
+                    Some(&title),
+                    Some(&model),
+                    Some(&thinking),
+                    None,
+                ),
+                None => return,
+            };
+            match result {
+                Ok(summary) => self.upsert_daemon_session(summary, true),
+                Err(err) => self.record_error(&err),
+            }
+            return;
+        }
+
+        let id = format!("session-{seq}");
         self.session_tabs
             .open(id.clone(), project_path.clone(), title.clone());
 
@@ -379,6 +541,307 @@ impl App {
         };
         self.session_panes.insert(id, content.clone());
         self.set_active_pane_content(content);
+    }
+
+    fn add_project_to_daemon(&mut self, path: &std::path::Path) {
+        if self.daemon.is_none() {
+            return;
+        }
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.projects_add(path),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.record_error(&err);
+        }
+    }
+
+    fn remove_project_from_daemon(&mut self, path: &std::path::Path) {
+        if self.daemon.is_none() {
+            return;
+        }
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.projects_remove(path),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.record_error(&err);
+        }
+    }
+
+    fn try_connect(&mut self) {
+        if self.daemon.is_some() {
+            return;
+        }
+        let Some(socket) = self.socket.clone() else {
+            self.set_unavailable_status(None);
+            return;
+        };
+        let mut client = match DaemonClient::connect(&socket) {
+            Ok(client) => client,
+            Err(err) => {
+                self.set_unavailable_status(Some(&err.summary()));
+                return;
+            }
+        };
+        let subscription = match client.subscribe(None) {
+            Ok(subscription) => subscription,
+            Err(err) => {
+                self.set_unavailable_status(Some(&err.summary()));
+                return;
+            }
+        };
+        self.daemon = Some(DaemonConnection {
+            client,
+            subscription,
+        });
+        self.status = None;
+        self.load_daemon_sessions();
+    }
+
+    fn tick(&mut self) {
+        if self.daemon.is_none() {
+            self.try_connect();
+        }
+        let mut received = Vec::new();
+        let mut connection_lost = false;
+        if let Some(conn) = self.daemon.as_ref() {
+            loop {
+                match conn.subscription.try_recv() {
+                    Ok(ClientEvent::SessionEvent { event }) => received.push(event),
+                    Ok(ClientEvent::ResyncRequired) | Ok(ClientEvent::Closed) => {
+                        connection_lost = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        connection_lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if connection_lost {
+            self.daemon = None;
+            self.set_unavailable_status(None);
+        }
+        for event in received {
+            self.handle_daemon_event(event);
+        }
+    }
+
+    fn load_daemon_sessions(&mut self) {
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_list(),
+            None => return,
+        };
+        match result {
+            Ok(sessions) => {
+                for summary in sessions {
+                    self.upsert_daemon_session(summary, false);
+                }
+            }
+            Err(err) => self.record_error(&err),
+        }
+    }
+
+    fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool) {
+        let id = summary.id.as_str().to_owned();
+        let previous_active = self.session_tabs.active().map(str::to_owned);
+        let title = summary
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| format!("{} {id}", i18n::SESSION_DEFAULT_TITLE));
+
+        self.session_tabs
+            .open(id.clone(), summary.project_path.clone(), title.clone());
+        if !activate {
+            if let Some(previous) = previous_active.as_deref() {
+                self.session_tabs.activate(previous);
+            }
+        }
+        self.session_tabs.apply_state(&id, summary.state);
+
+        if !self.session_panes.contains_key(&id) {
+            let mut chat = ChatModel::new();
+            chat.set_model(
+                summary
+                    .model
+                    .as_deref()
+                    .unwrap_or(&self.config.general.default_model),
+            );
+            chat.set_thinking_level(
+                summary
+                    .thinking
+                    .as_deref()
+                    .unwrap_or(&self.config.general.default_thinking),
+            );
+            self.session_panes.insert(
+                id.clone(),
+                PaneContent {
+                    project: Some(summary.project_path.clone()),
+                    title: title.clone(),
+                    chat,
+                    input: String::new(),
+                },
+            );
+        } else if let Some(pane) = self.session_panes.get_mut(&id) {
+            pane.project = Some(summary.project_path.clone());
+            pane.title.clone_from(&title);
+        }
+
+        let became_active = self.session_tabs.active() == Some(id.as_str())
+            && previous_active.as_deref() != Some(id.as_str());
+        if became_active {
+            self.load_active_session();
+        }
+    }
+
+    fn handle_daemon_event(&mut self, event: hive_ipc::Event) {
+        use hive_ipc::event_names;
+        match event.event.as_str() {
+            event_names::SESSIONS_CREATED | event_names::SESSIONS_UPDATED => {
+                let Some(session) = event.data.get("session").cloned() else {
+                    return;
+                };
+                let Ok(summary) = serde_json::from_value::<SessionSummary>(session) else {
+                    return;
+                };
+                self.upsert_daemon_session(summary, false);
+            }
+            event_names::SESSIONS_REMOVED => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                self.remove_tab_locally(id);
+            }
+            event_names::SESSION_STATE => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(state) = event
+                    .data
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .and_then(|state| state.parse::<SessionState>().ok())
+                else {
+                    return;
+                };
+                self.session_tabs.apply_state(id, state);
+            }
+            event_names::SESSION_MESSAGE => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(message) = event.data.get("message").cloned() else {
+                    return;
+                };
+                self.apply_chat_event(id, &Event::MessageEnd { message });
+            }
+            event_names::SESSION_DELTA => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(delta) = event.data.get("delta").and_then(Value::as_str) else {
+                    return;
+                };
+                let pi_event = Event::MessageUpdate {
+                    assistant_message_event: json!({ "type": "text_delta", "delta": delta }),
+                    usage: json!({}),
+                };
+                self.apply_chat_event(id, &pi_event);
+            }
+            event_names::SESSION_TOOL => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(tool_call_id) = event
+                    .data
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let Some(tool_name) = event
+                    .data
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let pi_event = match event.data.get("phase").and_then(Value::as_str) {
+                    Some("start") => Event::ToolExecutionStart {
+                        tool_call_id,
+                        tool_name,
+                        args: Value::Null,
+                    },
+                    Some("end") => Event::ToolExecutionEnd {
+                        tool_call_id,
+                        tool_name,
+                        result: Value::Null,
+                        is_error: event
+                            .data
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        duration_ms: None,
+                    },
+                    _ => return,
+                };
+                self.apply_chat_event(id, &pi_event);
+            }
+            event_names::SESSION_QUEUE => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let steering = event
+                    .data
+                    .get("steering")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let follow_up = event
+                    .data
+                    .get("follow_up")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let pi_event = Event::QueueUpdate {
+                    steering: vec![Value::Null; steering],
+                    follow_up: vec![Value::Null; follow_up],
+                };
+                self.apply_chat_event(id, &pi_event);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_chat_event(&mut self, session_id: &str, event: &Event) {
+        if self.session_tabs.active() == Some(session_id) {
+            if let Some(pane) = self.active_pane_mut() {
+                pane.chat.apply_event(event);
+            }
+        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
+            pane.chat.apply_event(event);
+        }
+    }
+
+    fn record_error(&mut self, err: &ClientError) {
+        self.status = Some(format!(
+            "{}: {}",
+            i18n::REQUEST_FAILED,
+            one_line(&err.summary())
+        ));
+    }
+
+    fn set_unavailable_status(&mut self, detail: Option<&str>) {
+        self.status = Some(
+            match detail.map(str::trim).filter(|text| !text.is_empty()) {
+                Some(detail) => format!("{} ({})", i18n::DAEMON_UNAVAILABLE, one_line(detail)),
+                None => i18n::DAEMON_UNAVAILABLE.to_owned(),
+            },
+        );
     }
 
     fn activate_tab(&mut self, id: &str) {
@@ -422,14 +885,25 @@ impl App {
     }
 
     fn close_tab_now(&mut self, id: &str) {
-        if self.session_tabs.active() == Some(id) {
-            self.session_panes.remove(id);
-            self.session_tabs.close(id);
-            self.load_active_session();
-            return;
+        if self.daemon.is_some() {
+            let result = match self.daemon.as_mut() {
+                Some(conn) => conn.client.sessions_close(id, false),
+                None => Ok(()),
+            };
+            if let Err(err) = result {
+                self.record_error(&err);
+            }
         }
+        self.remove_tab_locally(id);
+    }
+
+    fn remove_tab_locally(&mut self, id: &str) {
+        let was_active = self.session_tabs.active() == Some(id);
         self.session_panes.remove(id);
         self.session_tabs.close(id);
+        if was_active {
+            self.load_active_session();
+        }
     }
 
     fn stash_active_session(&mut self) {
@@ -524,14 +998,37 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-fn load_config() -> Config {
-    let Ok(paths) = Paths::from_env() else {
+fn load_config(paths: Option<&Paths>) -> Config {
+    let Some(paths) = paths else {
         return Config::default();
     };
     if !paths.config_file.is_file() {
         return Config::default();
     }
     Config::load(&paths.config_file).unwrap_or_default()
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Periodic tick stream for draining daemon events (50–100 ms).
+///
+/// `iced::time::every` requires the `tokio` or `smol` backend, while the GUI uses the
+/// `thread-pool` feature; a tiny timer thread feeding a futures channel provides the same
+/// subscription without changing crate features.
+fn tick_stream(interval: &Duration) -> iced::futures::channel::mpsc::UnboundedReceiver<Message> {
+    let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
+    let interval = *interval;
+    let _ = std::thread::Builder::new()
+        .name("hive-ui-tick".to_owned())
+        .spawn(move || loop {
+            std::thread::sleep(interval);
+            if sender.unbounded_send(Message::Tick).is_err() {
+                break;
+            }
+        });
+    receiver
 }
 
 fn pane_title(project: Option<&PathBuf>) -> String {
