@@ -5,8 +5,9 @@
 //! session tabs and history live in their own modules.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ pub enum AppPage {
 #[derive(Debug, Clone)]
 pub enum Message {
     Keyboard(iced::keyboard::Event),
+    WindowFocusChanged(bool),
     BeginAddProject,
     ProjectInputChanged(String),
     SubmitProject,
@@ -126,6 +128,8 @@ pub struct App {
     next_session_seq: u64,
     pending_close: Option<String>,
     socket: Option<PathBuf>,
+    focus_file: Option<PathBuf>,
+    focused: bool,
     last_connect_attempt: Option<Instant>,
     daemon: Option<DaemonConnection>,
     status: Option<String>,
@@ -149,37 +153,50 @@ impl App {
     pub fn new() -> Self {
         let paths = Paths::from_env().ok();
         let config = load_config(paths.as_ref());
+        let focus_file = paths
+            .as_ref()
+            .map(|paths| paths.state_dir.join("focus.json"));
         let socket = paths.map(|paths| paths.socket_file);
         let theme = match omarchy_colors_path() {
             Some(path) => ThemeState::load_from(&path),
             None => ThemeState::local(),
         };
-        Self::with_optional_socket_and_theme(socket, config, theme)
+        Self::with_optional_socket_and_theme(socket, focus_file, config, theme)
     }
 
     /// Creates the app for a specific daemon socket and configuration (used by tests).
     ///
     /// Uses the built-in theme without reading `$HOME` and never loads the real user config.
     pub fn with_socket(socket: PathBuf, config: Config) -> Self {
-        Self::with_optional_socket_and_theme(Some(socket), config, ThemeState::local())
+        let focus_file = Paths::from_env()
+            .ok()
+            .map(|paths| paths.state_dir.join("focus.json"));
+        Self::with_optional_socket_and_theme(Some(socket), focus_file, config, ThemeState::local())
     }
 
-    /// Creates a purely local app: no config/theme file reads and no daemon connection.
+    /// Creates a purely local app: no config/theme file reads, no daemon connection and no
+    /// filesystem writes.
     pub fn local(config: Config) -> Self {
-        Self::build(None, config, ThemeState::local())
+        Self::build(None, None, config, ThemeState::local())
     }
 
     fn with_optional_socket_and_theme(
         socket: Option<PathBuf>,
+        focus_file: Option<PathBuf>,
         config: Config,
         theme: ThemeState,
     ) -> Self {
-        let mut app = Self::build(socket, config, theme);
+        let mut app = Self::build(socket, focus_file, config, theme);
         app.try_connect();
         app
     }
 
-    fn build(socket: Option<PathBuf>, config: Config, theme: ThemeState) -> Self {
+    fn build(
+        socket: Option<PathBuf>,
+        focus_file: Option<PathBuf>,
+        config: Config,
+        theme: ThemeState,
+    ) -> Self {
         let projects = ProjectList::scan(&config);
         let pi_available = pi_binary_available(&config.pi.binary);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
@@ -208,6 +225,8 @@ impl App {
             next_session_seq: 0,
             pending_close: None,
             socket,
+            focus_file,
+            focused: false,
             last_connect_attempt: None,
             daemon: None,
             status: None,
@@ -328,6 +347,10 @@ impl App {
                 if let Some(action) = shortcut_from_event(&event) {
                     self.handle_shortcut(action);
                 }
+            }
+            Message::WindowFocusChanged(focused) => {
+                self.focused = focused;
+                self.write_focus();
             }
             Message::BeginAddProject => {
                 self.project_input = Some(String::new());
@@ -632,10 +655,19 @@ impl App {
         i18n::APP_TITLE.to_owned()
     }
 
-    /// Subscribes to keyboard shortcuts and periodic daemon event draining.
+    /// Subscribes to keyboard shortcuts, window focus changes and periodic daemon event draining.
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
             iced::keyboard::listen().map(Message::Keyboard),
+            iced::event::listen_with(|event, _status, _window| match event {
+                iced::Event::Window(iced::window::Event::Focused) => {
+                    Some(Message::WindowFocusChanged(true))
+                }
+                iced::Event::Window(iced::window::Event::Unfocused) => {
+                    Some(Message::WindowFocusChanged(false))
+                }
+                _ => None,
+            }),
             Subscription::run_with(Duration::from_millis(50), tick_stream),
         ])
     }
@@ -883,6 +915,7 @@ impl App {
         };
         self.session_panes.insert(id, content.clone());
         self.set_active_pane_content(content);
+        self.write_focus();
     }
 
     fn open_history(&mut self) {
@@ -1101,6 +1134,7 @@ impl App {
         });
         self.clear_status();
         self.apply_snapshot(sessions);
+        self.write_focus();
     }
 
     fn tick(&mut self) {
@@ -1171,6 +1205,7 @@ impl App {
         };
         self.messages_loaded.clear();
         self.apply_snapshot(sessions);
+        self.write_focus();
         let subscription = match self.daemon.as_mut() {
             Some(conn) => conn.client.subscribe(Some(seq)),
             None => return,
@@ -1218,6 +1253,7 @@ impl App {
 
     fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool) {
         let id = summary.id.as_str().to_owned();
+        let active_before = self.session_tabs.active().map(str::to_owned);
         self.known_sessions.insert(id.clone(), summary.clone());
         let previous_active = self.session_tabs.active().map(str::to_owned);
         let title = summary
@@ -1275,6 +1311,9 @@ impl App {
             && previous_active.as_deref() != Some(id.as_str());
         if became_active {
             self.load_active_session();
+        }
+        if self.session_tabs.active() != active_before.as_deref() {
+            self.write_focus();
         }
     }
 
@@ -1504,6 +1543,7 @@ impl App {
         self.session_tabs.activate(id);
         self.load_active_session();
         self.load_session_messages(id);
+        self.write_focus();
     }
 
     fn activate_next_tab(&mut self) {
@@ -1564,6 +1604,7 @@ impl App {
         self.project_sessions.close(id);
         if was_active {
             self.load_active_session();
+            self.write_focus();
         }
     }
 
@@ -1836,6 +1877,13 @@ impl App {
             .spawn();
     }
 
+    fn write_focus(&self) {
+        let Some(path) = &self.focus_file else {
+            return;
+        };
+        write_focus_file(path, self.focused, self.session_tabs.active());
+    }
+
     fn sync_placeholder_pane(&mut self) {
         // The pane grid shows the active session while any tab is open; only the placeholder
         // (no active tab) follows project selection and resets when the last tab closes.
@@ -1896,6 +1944,39 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+static FOCUS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `state_dir/focus.json`; errors are ignored so focus reporting never
+/// interrupts the UI or pollutes the status line.
+fn write_focus_file(path: &Path, focused: bool, session: Option<&str>) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let payload = json!({
+        "focused": focused,
+        "session": session,
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "focus.json".to_owned());
+    let seq = FOCUS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_path =
+        path.with_file_name(format!(".{}.tmp-{}-{}", file_name, std::process::id(), seq));
+    if std::fs::write(&temp_path, bytes).is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return;
+    }
+    if std::fs::rename(&temp_path, path).is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
 }
 
 fn one_line(text: &str) -> String {

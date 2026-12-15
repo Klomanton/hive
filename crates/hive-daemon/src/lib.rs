@@ -8,6 +8,7 @@ pub mod modules;
 pub mod notify;
 pub mod orchestrator_task;
 pub mod server;
+pub mod subs;
 pub mod supervisor;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hive_core::subs::{load_from_agent_dir, Subscription};
+use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsCache, Subscription};
 use hive_core::{Config, Paths, SessionId, SessionState, SessionSummary};
 use hive_ipc::{Event, IpcError};
 use hive_store::Store;
@@ -151,6 +152,8 @@ pub struct Daemon {
     pub status_dirty: AtomicBool,
     pub session_since: Mutex<HashMap<SessionId, i64>>,
     pub launched_from_ui: Mutex<HashSet<SessionId>>,
+    pub subs_cache: Mutex<SubsCache>,
+    pub quota_log: Mutex<QuotaLog>,
 }
 
 impl Daemon {
@@ -204,6 +207,8 @@ impl Daemon {
         let status_writer = StatusWriter::new(status_path.clone());
         let store = hive_store::open_with_busy_retry(&paths.db_file)?;
         let logger = Logger::new(&paths.logs_dir)?;
+        let subs_cache = Mutex::new(SubsCache::new(Paths::expand_tilde(&config.pi.agent_dir)));
+        let quota_log = Mutex::new(QuotaLog::default());
         let (updates, updates_rx) = mpsc::unbounded_channel();
         let daemon = Arc::new(Self {
             options,
@@ -222,6 +227,8 @@ impl Daemon {
             status_dirty: AtomicBool::new(false),
             session_since: Mutex::new(HashMap::new()),
             launched_from_ui: Mutex::new(HashSet::new()),
+            subs_cache,
+            quota_log,
         });
         Ok((daemon, updates_rx))
     }

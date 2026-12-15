@@ -29,6 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::subs::PiAuthCheck;
 use crate::supervisor::{self, Session, Update};
 use crate::{lock, Daemon, DaemonError, DaemonOptions};
 
@@ -166,10 +167,15 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
     };
     let ts = now_unix();
     let payload = serde_json::to_value(&event).unwrap_or(Value::Null);
-    {
+    let session_model = {
         let store = lock(&daemon.store);
         let _ = store.append_event(Some(session_id), event.kind(), &payload, ts);
-    }
+        store
+            .session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|summary| summary.model)
+    };
 
     match &event {
         PiEvent::MessageEnd { message } => {
@@ -237,6 +243,20 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
     let current = session.state();
     let next = state_transition(current, &event);
     let reason = provider_error_reason(&event);
+    if let Some(reason) = &reason {
+        let (provider, _) = split_model(session_model.as_deref());
+        if let Some(provider) = provider {
+            lock(&daemon.quota_log).record(&provider, reason, ts);
+            daemon.publish(
+                event_names::SUBS_CHANGED,
+                json!({
+                    "reason": "quota_error",
+                    "provider": provider,
+                    "ts": ts,
+                }),
+            );
+        }
+    }
     if next != current {
         session.set_state(next);
         if let Some(reason) = &reason {
@@ -567,12 +587,7 @@ async fn handle_method(
         METHOD_SESSIONS_UI_RESPONSE => Ok(sessions_ui_response(daemon, request)?.into()),
         METHOD_STATE_SNAPSHOT => Ok(state_snapshot(daemon)?.into()),
         METHOD_EVENTS_SUBSCRIBE => events_subscribe(daemon, request),
-        METHOD_SUBS_STATUS => Ok(json!({
-            "active": null,
-            "backup": null,
-            "providers": [],
-        })
-        .into()),
+        METHOD_SUBS_STATUS => Ok(subs_status(daemon, request).await?.into()),
         METHOD_NOTIFY_TEST => Ok(crate::notify_test(daemon).into()),
         METHOD_DAEMON_SHUTDOWN => Ok(json!({}).into()),
         other => {
@@ -699,6 +714,12 @@ struct UiResponseParams {
 struct SubscribeParams {
     #[serde(default)]
     since: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SubsStatusParams {
+    #[serde(default)]
+    refresh: bool,
 }
 
 fn parse_params<T: for<'de> Deserialize<'de>>(request: &Request) -> Result<T, IpcError> {
@@ -1260,6 +1281,54 @@ fn sessions_ui_response(daemon: &Arc<Daemon>, request: &Request) -> Result<Value
         publish_state(daemon, &session_id, SessionState::Running);
     }
     Ok(json!({}))
+}
+
+/// Spec §10 / T14: active/fallback subscriptions, provider readiness and the 24 h quota log.
+///
+/// The blocking `pi auth check` subprocess runs on a cloned cache in `spawn_blocking` so the
+/// `subs_cache` mutex is not held across it; the updated cache is written back afterwards. A
+/// concurrent `subs.status` may overwrite the other's readiness cache, which is acceptable for
+/// the display-only TTL cache; a slow check delays only this request.
+async fn subs_status(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: SubsStatusParams = parse_params(request)?;
+    let now = now_unix();
+    let checker = PiAuthCheck::new(auth_check_binary(daemon));
+    let mut cache = lock(&daemon.subs_cache).clone();
+    let (cache, status) = tokio::task::spawn_blocking(move || {
+        let status = cache.status(params.refresh, now, &checker);
+        (cache, status)
+    })
+    .await
+    .map_err(|err| internal(format!("subs auth check task failed: {err}")))?;
+    *lock(&daemon.subs_cache) = cache;
+
+    let quota_errors = lock(&daemon.quota_log).errors_since(now);
+    let providers: Vec<Value> = status
+        .readiness
+        .iter()
+        .map(|provider| {
+            json!({
+                "provider": provider.provider,
+                "readiness": provider.readiness.as_str(),
+                "reason": provider.reason,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "active": status.active,
+        "fallback": status.fallback,
+        "checked_at": status.checked_at,
+        "providers": providers,
+        "quota_errors": quota_errors,
+    }))
+}
+
+fn auth_check_binary(daemon: &Daemon) -> PathBuf {
+    daemon
+        .options
+        .pi_bin
+        .clone()
+        .unwrap_or_else(|| hive_core::Paths::expand_tilde(&daemon.config.pi.binary))
 }
 
 fn state_snapshot(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {

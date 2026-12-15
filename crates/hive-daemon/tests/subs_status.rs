@@ -157,7 +157,6 @@ fn stop_daemon(mut conn: TestConn, handle: JoinHandle<Result<(), DaemonError>>) 
 /// ```
 /// Readiness values are one of `ready`, `not_ready`, `invalid`, `unknown`.
 #[test]
-#[ignore = "blocked by T14"]
 fn subs_status_reports_active_fallback_and_provider_readiness() {
     let env = SandboxEnv::new();
     let config_dir = env.config_dir();
@@ -233,7 +232,6 @@ fn subs_status_reports_active_fallback_and_provider_readiness() {
 /// Spec §10 / plan T14: a missing agent dir is not an error: `subs.status` returns null
 /// active/fallback, `checked_at = 0` and unknown (or empty) provider readiness. Red skeleton.
 #[test]
-#[ignore = "blocked by T14"]
 fn subs_status_missing_agent_dir_returns_nulls_and_unknown() {
     let env = SandboxEnv::new();
     let config_dir = env.config_dir();
