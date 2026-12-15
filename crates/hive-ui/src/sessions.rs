@@ -1,5 +1,6 @@
 //! Session tabs, status badges and per-project grouping (T10).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use hive_core::SessionState;
@@ -22,8 +23,20 @@ pub enum StatusBadge {
 
 impl StatusBadge {
     /// Derives the display badge from a session state; `waiting_user` wins over `running`.
-    pub fn from_state(_state: SessionState) -> Self {
-        todo!("T10: derive the display badge from a session state")
+    pub fn from_state(state: SessionState) -> Self {
+        match state {
+            SessionState::Created => Self::Created,
+            SessionState::Queued => Self::Queued,
+            SessionState::Starting => Self::Starting,
+            SessionState::Idle => Self::Idle,
+            SessionState::Running => Self::Running,
+            SessionState::WaitingUser => Self::WaitingUser,
+            SessionState::Compacting => Self::Compacting,
+            SessionState::Done => Self::Done,
+            SessionState::Error => Self::Error,
+            SessionState::Stopped => Self::Stopped,
+            SessionState::Interrupted => Self::Interrupted,
+        }
     }
 }
 
@@ -54,82 +67,174 @@ pub struct SessionTab {
 
 /// Open session tabs and the active selection.
 #[derive(Debug, Clone, Default)]
-pub struct SessionTabs;
+pub struct SessionTabs {
+    tabs: Vec<SessionTab>,
+    active: Option<String>,
+}
 
 impl SessionTabs {
     /// Creates an empty tab strip.
     pub fn new() -> Self {
-        todo!("T10: create an empty tab strip")
+        Self::default()
     }
 
     /// Opens a tab for a session and makes it active.
     pub fn open(
         &mut self,
-        _session_id: impl Into<String>,
-        _project_path: impl Into<PathBuf>,
-        _title: impl Into<String>,
+        session_id: impl Into<String>,
+        project_path: impl Into<PathBuf>,
+        title: impl Into<String>,
     ) {
-        todo!("T10: open a tab for a session and activate it")
+        let session_id = session_id.into();
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == session_id) {
+            let tab = &mut self.tabs[index];
+            tab.project_path = project_path.into();
+            tab.title = title.into();
+            self.active = Some(session_id);
+            return;
+        }
+        self.tabs.push(SessionTab {
+            id: session_id.clone(),
+            project_path: project_path.into(),
+            title: title.into(),
+            state: SessionState::Created,
+            badge: StatusBadge::Created,
+        });
+        self.active = Some(session_id);
     }
 
     /// Closes a tab and picks a new active tab if needed.
-    pub fn close(&mut self, _id: &str) {
-        todo!("T10: close a tab and pick a new active tab")
+    pub fn close(&mut self, id: &str) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let was_active = self.active.as_deref() == Some(id);
+        self.tabs.remove(index);
+        if was_active {
+            if self.tabs.is_empty() {
+                self.active = None;
+            } else {
+                let next = index.min(self.tabs.len() - 1);
+                self.active = Some(self.tabs[next].id.clone());
+            }
+        }
     }
 
     /// Open tabs in display order.
     pub fn tabs(&self) -> &[SessionTab] {
-        todo!("T10: return the open tabs")
+        &self.tabs
     }
 
     /// Active session id, if any tab is open.
     pub fn active(&self) -> Option<&str> {
-        todo!("T10: return the active session id")
+        self.active.as_deref()
     }
 
     /// Switches the active tab.
-    pub fn activate(&mut self, _id: &str) {
-        todo!("T10: switch the active tab")
+    pub fn activate(&mut self, id: &str) {
+        if self.tabs.iter().any(|tab| tab.id == id) {
+            self.active = Some(id.to_owned());
+        }
     }
 
     /// Updates the state and badge of one tab.
-    pub fn apply_state(&mut self, _id: &str, _state: SessionState) {
-        todo!("T10: update the state and badge of one tab")
+    pub fn apply_state(&mut self, id: &str, state: SessionState) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.state = state;
+            tab.badge = StatusBadge::from_state(state);
+        }
     }
 
     /// Counts tabs by status badge category.
     pub fn counts(&self) -> StatusCounts {
-        todo!("T10: count running, waiting, error and queued tabs")
+        let mut counts = StatusCounts::default();
+        for tab in &self.tabs {
+            match tab.badge {
+                // Compaction is a flag on top of a running session (spec §7).
+                StatusBadge::Running | StatusBadge::Compacting => counts.running += 1,
+                StatusBadge::WaitingUser => counts.waiting += 1,
+                StatusBadge::Error => counts.error += 1,
+                StatusBadge::Queued => counts.queued += 1,
+                StatusBadge::Created
+                | StatusBadge::Starting
+                | StatusBadge::Idle
+                | StatusBadge::Done
+                | StatusBadge::Stopped
+                | StatusBadge::Interrupted => {}
+            }
+        }
+        counts
     }
 }
 
 /// Sessions grouped by project; several sessions of one project can be alive at once.
 #[derive(Debug, Clone, Default)]
-pub struct ProjectSessions;
+pub struct ProjectSessions {
+    groups: BTreeMap<PathBuf, Vec<SessionTab>>,
+}
 
 impl ProjectSessions {
     /// Creates an empty per-project session collection.
     pub fn new() -> Self {
-        todo!("T10: create an empty per-project session collection")
+        Self::default()
     }
 
     /// Opens a session in its project group.
     pub fn open(
         &mut self,
-        _session_id: impl Into<String>,
-        _project_path: impl Into<PathBuf>,
-        _title: impl Into<String>,
+        session_id: impl Into<String>,
+        project_path: impl Into<PathBuf>,
+        title: impl Into<String>,
     ) {
-        todo!("T10: open a session in its project group")
+        let session_id = session_id.into();
+        let project_path = project_path.into();
+        let title = title.into();
+
+        if let Some(old_path) = self.groups.iter().find_map(|(path, tabs)| {
+            tabs.iter()
+                .any(|tab| tab.id == session_id)
+                .then(|| path.clone())
+        }) {
+            if old_path == project_path {
+                if let Some(tab) = self
+                    .groups
+                    .get_mut(&project_path)
+                    .and_then(|tabs| tabs.iter_mut().find(|tab| tab.id == session_id))
+                {
+                    tab.title = title;
+                }
+                return;
+            }
+            if let Some(tabs) = self.groups.get_mut(&old_path) {
+                tabs.retain(|tab| tab.id != session_id);
+            }
+            if self.groups.get(&old_path).is_some_and(Vec::is_empty) {
+                self.groups.remove(&old_path);
+            }
+        }
+
+        self.groups
+            .entry(project_path.clone())
+            .or_default()
+            .push(SessionTab {
+                id: session_id,
+                project_path,
+                title,
+                state: SessionState::Created,
+                badge: StatusBadge::Created,
+            });
     }
 
     /// Sessions belonging to one project.
-    pub fn sessions_for(&self, _project_path: &Path) -> &[SessionTab] {
-        todo!("T10: return sessions belonging to one project")
+    pub fn sessions_for(&self, project_path: &Path) -> &[SessionTab] {
+        self.groups
+            .get(project_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Number of project groups with at least one session.
     pub fn project_count(&self) -> usize {
-        todo!("T10: return the number of project groups")
+        self.groups.len()
     }
 }

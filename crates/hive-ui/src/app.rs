@@ -4,17 +4,19 @@
 //! [`crate::views`] renders the layout and [`crate::projects`] owns the project list. Later tasks
 //! add chat/session-tab/history fields and modules to [`App`] (T9–T11).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hive_core::{Config, Paths};
+use hive_core::{Config, Paths, SessionState};
 use hive_pi::Event;
-use iced::widget::{container, pane_grid, row, text};
-use iced::{Element, Length, Subscription, Task, Theme};
+use iced::widget::{button, column, container, pane_grid, row, text};
+use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 
 use crate::chat::ChatModel;
 use crate::headless::{shortcut_for, Action, KeyCombo};
 use crate::i18n;
 use crate::projects::ProjectList;
+use crate::sessions::SessionTabs;
 use crate::theme::{self, Appearance};
 use crate::views;
 
@@ -47,6 +49,18 @@ pub enum Message {
     ModelSelected(String),
     ThinkingLevelSelected(String),
     LinkClicked(String),
+    ActivateTab(String),
+    RequestCloseTab(String),
+    ConfirmCloseTab,
+    CancelCloseTab,
+    SessionStateChanged {
+        session_id: String,
+        state: SessionState,
+    },
+    SessionEvent {
+        session_id: String,
+        event: Event,
+    },
 }
 
 /// Top-level GUI state.
@@ -58,6 +72,10 @@ pub struct App {
     active_pane: pane_grid::Pane,
     project_input: Option<String>,
     appearance: Appearance,
+    session_tabs: SessionTabs,
+    session_panes: BTreeMap<String, PaneContent>,
+    next_session_seq: u64,
+    pending_close: Option<String>,
 }
 
 impl App {
@@ -85,6 +103,10 @@ impl App {
             active_pane,
             project_input: None,
             appearance: theme::current_appearance(),
+            session_tabs: SessionTabs::new(),
+            session_panes: BTreeMap::new(),
+            next_session_seq: 0,
+            pending_close: None,
         }
     }
 
@@ -101,6 +123,11 @@ impl App {
     /// Currently selected project path.
     pub fn selected_project(&self) -> Option<&std::path::Path> {
         self.selected_project.as_deref()
+    }
+
+    /// Open session tabs and the active selection.
+    pub fn session_tabs(&self) -> &SessionTabs {
+        &self.session_tabs
     }
 
     /// Handles one message, mutating state in place.
@@ -181,6 +208,26 @@ impl App {
                 }
             }
             Message::LinkClicked(_) => {}
+            Message::ActivateTab(id) => {
+                self.activate_tab(&id);
+            }
+            Message::RequestCloseTab(id) => {
+                self.request_close_tab(id);
+            }
+            Message::ConfirmCloseTab => {
+                if let Some(id) = self.pending_close.take() {
+                    self.close_tab_now(&id);
+                }
+            }
+            Message::CancelCloseTab => {
+                self.pending_close = None;
+            }
+            Message::SessionStateChanged { session_id, state } => {
+                self.session_tabs.apply_state(&session_id, state);
+            }
+            Message::SessionEvent { session_id, event } => {
+                self.apply_session_event(&session_id, &event);
+            }
         }
         Task::none()
     }
@@ -227,18 +274,46 @@ impl App {
         .on_drag(Message::PaneDragged)
         .on_resize(8, Message::PaneResized);
 
-        container(grid)
+        let mut workspace = column![
+            views::session_tabs::view(&self.session_tabs),
+            views::session_tabs::counts_view(self.session_tabs.counts()),
+        ]
+        .spacing(4);
+
+        if let Some(id) = &self.pending_close {
+            let title = self
+                .session_tabs
+                .tabs()
+                .iter()
+                .find(|tab| &tab.id == id)
+                .map(|tab| tab.title.as_str())
+                .unwrap_or(i18n::CLOSE_CONFIRMATION);
+            let prompt = row![
+                text(format!("{}: {title}", i18n::CLOSE_CONFIRMATION)).size(12),
+                button(text(i18n::CLOSE_CONFIRM)).on_press(Message::ConfirmCloseTab),
+                button(text(i18n::CANCEL)).on_press(Message::CancelCloseTab),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            workspace = workspace.push(container(prompt).padding(4).style(container::rounded_box));
+        }
+
+        let grid = container(grid)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(4)
-            .style(container::bordered_box)
+            .style(container::bordered_box);
+        workspace
+            .push(grid)
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
     fn handle_shortcut(&mut self, action: Action) {
         match action {
             Action::NewSession => {
-                self.sync_placeholder_pane();
+                self.open_new_session();
             }
             Action::ProjectPalette => {
                 self.project_input = Some(String::new());
@@ -251,9 +326,17 @@ impl App {
                     pane.chat.request_stop();
                 }
             }
-            Action::NextTab | Action::CloseTab => {}
+            Action::NextTab => {
+                self.activate_next_tab();
+            }
+            Action::CloseTab => {
+                if let Some(id) = self.session_tabs.active().map(str::to_owned) {
+                    self.request_close_tab(id);
+                }
+            }
             Action::CloseDialog => {
                 self.project_input = None;
+                self.pending_close = None;
             }
         }
     }
@@ -273,6 +356,146 @@ impl App {
                 message: serde_json::json!({ "role": "user", "content": text }),
             });
             pane.input.clear();
+        }
+    }
+
+    fn open_new_session(&mut self) {
+        self.stash_active_session();
+        self.next_session_seq += 1;
+        let id = format!("session-{}", self.next_session_seq);
+        let project_path = self.selected_project.clone().unwrap_or_default();
+        let title = format!("{} {}", i18n::SESSION_DEFAULT_TITLE, self.next_session_seq);
+        self.session_tabs
+            .open(id.clone(), project_path.clone(), title.clone());
+
+        let mut chat = ChatModel::new();
+        chat.set_model(&self.config.general.default_model);
+        chat.set_thinking_level(&self.config.general.default_thinking);
+        let content = PaneContent {
+            project: Some(project_path),
+            title,
+            chat,
+            input: String::new(),
+        };
+        self.session_panes.insert(id, content.clone());
+        self.set_active_pane_content(content);
+    }
+
+    fn activate_tab(&mut self, id: &str) {
+        if self.session_tabs.active() == Some(id) {
+            return;
+        }
+        if !self.session_tabs.tabs().iter().any(|tab| tab.id == id) {
+            return;
+        }
+        self.stash_active_session();
+        self.session_tabs.activate(id);
+        self.load_active_session();
+    }
+
+    fn activate_next_tab(&mut self) {
+        let tabs = self.session_tabs.tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let next_id = match self
+            .session_tabs
+            .active()
+            .and_then(|active| tabs.iter().position(|tab| tab.id == active))
+        {
+            Some(index) => tabs[(index + 1) % tabs.len()].id.clone(),
+            None => tabs[0].id.clone(),
+        };
+        self.activate_tab(&next_id);
+    }
+
+    fn request_close_tab(&mut self, id: String) {
+        let Some(tab) = self.session_tabs.tabs().iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        if matches!(tab.state, SessionState::Running | SessionState::Compacting) {
+            self.pending_close = Some(id);
+        } else {
+            self.pending_close = None;
+            self.close_tab_now(&id);
+        }
+    }
+
+    fn close_tab_now(&mut self, id: &str) {
+        if self.session_tabs.active() == Some(id) {
+            self.session_panes.remove(id);
+            self.session_tabs.close(id);
+            self.load_active_session();
+            return;
+        }
+        self.session_panes.remove(id);
+        self.session_tabs.close(id);
+    }
+
+    fn stash_active_session(&mut self) {
+        if let Some(id) = self.session_tabs.active().map(str::to_owned) {
+            if let Some(pane) = self.panes.get(self.active_pane) {
+                self.session_panes.insert(id, pane.clone());
+            }
+        }
+    }
+
+    fn load_active_session(&mut self) {
+        let Some(id) = self.session_tabs.active().map(str::to_owned) else {
+            self.sync_placeholder_pane();
+            return;
+        };
+        let content = if let Some(content) = self.session_panes.get(&id).cloned() {
+            content
+        } else {
+            let Some(tab) = self
+                .session_tabs
+                .tabs()
+                .iter()
+                .find(|tab| tab.id == id)
+                .cloned()
+            else {
+                return;
+            };
+            let mut chat = ChatModel::new();
+            chat.set_model(&self.config.general.default_model);
+            chat.set_thinking_level(&self.config.general.default_thinking);
+            let content = PaneContent {
+                project: Some(tab.project_path),
+                title: tab.title,
+                chat,
+                input: String::new(),
+            };
+            self.session_panes.insert(id, content.clone());
+            content
+        };
+        self.set_active_pane_content(content);
+    }
+
+    fn set_active_pane_content(&mut self, content: PaneContent) {
+        if let Some(pane) = self.active_pane_mut() {
+            *pane = content;
+        }
+    }
+
+    fn apply_session_event(&mut self, session_id: &str, event: &Event) {
+        let Some(current) = self
+            .session_tabs
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == session_id)
+            .map(|tab| tab.state)
+        else {
+            return;
+        };
+        let next = hive_pi::state_transition(current, event);
+        self.session_tabs.apply_state(session_id, next);
+        if self.session_tabs.active() == Some(session_id) {
+            if let Some(pane) = self.active_pane_mut() {
+                pane.chat.apply_event(event);
+            }
+        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
+            pane.chat.apply_event(event);
         }
     }
 

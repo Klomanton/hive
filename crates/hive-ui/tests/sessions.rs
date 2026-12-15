@@ -6,7 +6,6 @@ use hive_ui::sessions::{ProjectSessions, SessionTabs, StatusBadge, StatusCounts}
 /// UC-3: three sessions of the same project can be alive simultaneously and are grouped by
 /// project. Red skeleton.
 #[test]
-#[ignore = "blocked by T10"]
 fn three_sessions_in_same_project_live_at_once() {
     let project = PathBuf::from("/home/user/work/demo");
     let other = PathBuf::from("/home/user/work/other");
@@ -24,7 +23,6 @@ fn three_sessions_in_same_project_live_at_once() {
 
 /// T10: switching the active tab updates the active session. Red skeleton.
 #[test]
-#[ignore = "blocked by T10"]
 fn switching_active_tab_updates_active_session() {
     let project = PathBuf::from("/home/user/work/demo");
     let mut tabs = SessionTabs::new();
@@ -42,7 +40,6 @@ fn switching_active_tab_updates_active_session() {
 /// Spec §7: state updates change the display badge, with waiting_user distinct from running.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T10"]
 fn state_updates_change_badges() {
     let project = PathBuf::from("/home/user/work/demo");
     let mut tabs = SessionTabs::new();
@@ -69,7 +66,6 @@ fn state_updates_change_badges() {
 
 /// UC-3 and spec §11: status counters match running/waiting/error/queued tabs. Red skeleton.
 #[test]
-#[ignore = "blocked by T10"]
 fn counts_match_running_waiting_error_and_queued_states() {
     let project = PathBuf::from("/home/user/work/demo");
     let mut tabs = SessionTabs::new();
@@ -100,7 +96,6 @@ fn counts_match_running_waiting_error_and_queued_states() {
 
 /// T10: closing a tab removes it and keeps a remaining tab active. Red skeleton.
 #[test]
-#[ignore = "blocked by T10"]
 fn closed_tab_is_removed() {
     let project = PathBuf::from("/home/user/work/demo");
     let mut tabs = SessionTabs::new();

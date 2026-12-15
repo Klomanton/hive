@@ -7,3 +7,5 @@ pub mod input;
 pub mod message;
 pub mod model_picker;
 pub mod projects;
+pub mod session_tabs;
+pub mod status_badge;

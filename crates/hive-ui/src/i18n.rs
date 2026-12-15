@@ -110,3 +110,60 @@ pub const QUEUE_STEER: &str = "steer";
 
 /// Queue summary prefix for follow-up messages.
 pub const QUEUE_FOLLOW_UP: &str = "follow-up";
+
+/// Default title prefix for newly opened session tabs.
+pub const SESSION_DEFAULT_TITLE: &str = "Session";
+
+/// Short close control on a session tab.
+pub const CLOSE_TAB_BUTTON: &str = "×";
+
+/// Confirmation prompt before closing a running session.
+pub const CLOSE_CONFIRMATION: &str = "This session is running. Close it anyway?";
+
+/// Button that confirms closing a running session.
+pub const CLOSE_CONFIRM: &str = "Close anyway";
+
+/// Status badge label: session created, not started.
+pub const STATUS_CREATED: &str = "Created";
+
+/// Status badge label: waiting for the concurrency limit.
+pub const STATUS_QUEUED: &str = "Queued";
+
+/// Status badge label: process started, RPC not answered yet.
+pub const STATUS_STARTING: &str = "Starting";
+
+/// Status badge label: process alive, no run in progress.
+pub const STATUS_IDLE: &str = "Idle";
+
+/// Status badge label: a run is in progress.
+pub const STATUS_RUNNING: &str = "Running";
+
+/// Status badge label: waiting for the user's answer.
+pub const STATUS_WAITING_USER: &str = "Waiting";
+
+/// Status badge label: context compaction in progress.
+pub const STATUS_COMPACTING: &str = "Compacting";
+
+/// Status badge label: run finished successfully.
+pub const STATUS_DONE: &str = "Done";
+
+/// Status badge label: provider error or failed run.
+pub const STATUS_ERROR: &str = "Error";
+
+/// Status badge label: stopped by the user.
+pub const STATUS_STOPPED: &str = "Stopped";
+
+/// Status badge label: process gone after daemon restart.
+pub const STATUS_INTERRUPTED: &str = "Interrupted";
+
+/// Counts summary label: running sessions.
+pub const COUNTS_RUNNING: &str = "running";
+
+/// Counts summary label: sessions waiting for the user.
+pub const COUNTS_WAITING: &str = "waiting";
+
+/// Counts summary label: sessions in error.
+pub const COUNTS_ERROR: &str = "error";
+
+/// Counts summary label: queued sessions.
+pub const COUNTS_QUEUED: &str = "queued";
