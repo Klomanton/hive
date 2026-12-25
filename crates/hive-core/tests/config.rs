@@ -147,3 +147,34 @@ api_key = "x"
     .expect_err("secret key in module section must be rejected");
     assert!(err.to_string().contains("api_key"));
 }
+
+#[test]
+fn toml_errors_redact_values_and_report_position() {
+    let broken =
+        Config::parse("[pi]\ntoken = \"super-secret-value\n").expect_err("broken TOML must fail");
+    let broken_message = broken.to_string();
+    assert!(
+        !broken_message.contains("super-secret-value"),
+        "message = {broken_message}"
+    );
+    assert!(
+        broken_message.contains("line 2"),
+        "message = {broken_message}"
+    );
+
+    let wrong_type = Config::parse("[general]\nmax_concurrent_sessions = \"secret-value-123\"\n")
+        .expect_err("wrong type must fail");
+    let wrong_type_message = wrong_type.to_string();
+    assert!(
+        !wrong_type_message.contains("secret-value-123"),
+        "message = {wrong_type_message}"
+    );
+    assert!(
+        wrong_type_message.contains("line 2"),
+        "message = {wrong_type_message}"
+    );
+    assert!(
+        wrong_type_message.contains("expected u32"),
+        "message = {wrong_type_message}"
+    );
+}

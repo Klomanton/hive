@@ -12,9 +12,12 @@ path = "src/main.rs"
 [dependencies]
 hive-core = { workspace = true }
 hive-ipc = { workspace = true }
+hive-store = { workspace = true }
+libc = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 hive-testkit = { workspace = true }
+rusqlite = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

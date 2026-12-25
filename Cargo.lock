@@ -724,7 +724,10 @@ version = "0.1.0"
 dependencies = [
  "hive-core",
  "hive-ipc",
+ "hive-store",
  "hive-testkit",
+ "libc",
+ "rusqlite",
  "serde_json",
  "tempfile",
 ]

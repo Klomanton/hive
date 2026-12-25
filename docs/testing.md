@@ -33,6 +33,31 @@ cargo test -p hive-pi resume -- --list  # list tests in one binary
   this runs 0 tests and exits 0. While a task is still open, Cargo exits non-zero
   because its skeletons are red.
 
+### Debug and acceptance scripts
+
+These standalone scripts complement `cargo test` (they need `bash` and `python3`, and
+binaries or build tools as noted):
+
+- `scripts/soak.sh [--fast|--seconds N|--sessions N|--scenario NAME]` — starts a private
+  `hived` in a temp sandbox with fake-pi, keeps sessions prompting until the deadline and
+  checks responsiveness, session errors and peak daemon RSS (`<= 300 MB`). Defaults are
+  7200 s (2 hours) and 8 sessions; `--fast` selects the 300 s T27 acceptance run.
+  `HIVE_SOAK_NO_BUILD=1` skips `cargo build` and `HIVE_BIN_DIR` points at existing
+  `hived`/`hive-cli`/`fake-pi` binaries. Contract and 3 s smoke tests live in
+  `crates/hive-cli/tests/soak.rs`.
+- `scripts/install-check.sh [--package PATH|--skip-package]` — builds the Arch package
+  with `makepkg`, extracts it into a temporary staging root, checks layout and optional
+  `desktop-file-validate`/`systemd-analyze` validators, then runs the staged `hived` in a
+  hermetic sandbox through `hive-cli up`, `doctor --json`, `status --json` and `down`.
+  `HIVE_INSTALL_CHECK_SKIP_PACKAGE=1` with `HIVE_INSTALL_CHECK_PKG=<path>` reuses a
+  prebuilt package. Contract tests live in `crates/hive-cli/tests/install_check.rs`.
+- `scripts/demo-scenario.sh [--skip-cargo-tests]` — headless walkthrough of the spec §17.1
+  demo phases (install sanity/doctor, project and session, agent question, stop, history
+  and resume, demo module action, pipeline, shell tab, bar status/focus, shutdown) in
+  hermetic sandboxes with fake-pi, printing PASS/FAIL per step and `RESULT: PASS|FAIL`.
+  `HIVE_DEMO_NO_BUILD=1` skips the build and `HIVE_BIN_DIR` points at existing binaries.
+  Contract and fast smoke tests live in `crates/hive-cli/tests/demo_scenario.rs`.
+
 ### Skeleton convention
 
 M6 (T21–T24) is implemented and all of its skeletons were promoted to the green
@@ -78,7 +103,7 @@ v1.0 list. No task is red or mixed in the table below.
 | Store | `hive-store/tests/{store,busy_retry,history,modules,upgrade}.rs` | SQLite schema, idempotent migrations (WAL), CRUD/filters/history ordering, busy retry, module tables and idempotency index, v1→v2 upgrade preserving rows |
 | fake-pi transport/client | `hive-pi/tests/{client,frame_reader,state_machine,pipeline_inside,resume,ui_bridge}.rs` | JSONL framing (partial lines, CRLF), RPC commands, id correlation, stream end on crash, state mapping and quota errors, extension-UI request classification, FIFO dialog queue, timeout expiry and auto-trust-safe policy |
 | Daemon e2e over the unix socket | `hive-daemon/tests/*.rs` | Real `hived` listening on a temp unix socket with `DaemonOptions.pi_bin = fake-pi` and `DaemonOptions.pi_extra_args = --scenario <path>`. In-process tests use `hive_testkit::SandboxEnv`, which points all four `HIVE_*_DIR` variables as well as `HOME` and `XDG_*` (`XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR`) at a temp sandbox and serializes env mutation. Covers handshake, session lifecycle, events, shutdown/SIGTERM child cleanup, concurrency, resume, UI flow, plus M3 layers: notifier/status file (`notify.rs`, `notify_daemon.rs`), daemon notification lines and focus-file suppression (`notify_daemon.rs`), auth-check subprocess tests with fake executable shell scripts (`subs_daemon.rs`), `subs.status` readiness and `subs.changed` quota errors (`subs_status.rs`, `subs_daemon.rs`), and daemon-side UI bridge flows (`ui_flow.rs`, `ui_bridge_flow.rs`); M4 layers: host isolation/timeout/panic (`modules_host.rs`), cache TTL/stale fallback and filter-on-read (`modules_cache.rs`), action queue/rate limit/idempotency/audit (`modules_action_queue.rs`), and demo module IPC/e2e (`modules_e2e.rs`); M5 layers: fake-pi orchestration through `run_orchestration` (`orchestrator.rs`) and concurrency queue/limit/abort/prompt/resume/close-queued (`concurrency.rs`); M6 layer: the 5 s `status.json` heartbeat (`notify_daemon.rs`) |
-| CLI | `hive-cli/tests/{cli,bar_widget,packaging,release}.rs` | `hive-cli` binaries and shell-level lifecycle; bar widget QML/manifest contract, hidden-when-absent and hostile-status sanitisation; packaging files (systemd user unit, desktop entry, icon, PKGBUILD); release deliverables, CI and license contracts (all green in v1.0) |
+| CLI and acceptance scripts | `hive-cli/tests/{cli,doctor,bar_widget,packaging,release,soak,install_check,demo_scenario}.rs` | `hive-cli` binaries and shell-level lifecycle; `hive-cli doctor [--json]` read-only diagnostics over `version`, `paths`, `config`, `socket`, `database`, `pi`, `subs`, `modules` and `trackers` (fresh sandbox, invalid config/secret rejection with redacted TOML values, corrupted database, socket permissions, read-only database inspection that leaves a healthy DB byte-identical and fails future schema versions, bounded `pi --version` probe with a hanging child process group, live fake-pi lifecycle); text output is `[ok|warn|fail] <name>: <detail>` plus a summary line, `--json` is `{ok, checks: [{name, status, detail}], summary: {ok, warn, fail}}`, and it exits 0 unless any check fails (warnings keep exit 0) in `doctor.rs`; bar widget QML/manifest contract, hidden-when-absent and hostile-status sanitisation; packaging files (systemd user unit, desktop entry, icon, PKGBUILD); release deliverables, CI and license contracts; script contracts and fast smokes for `scripts/soak.sh`, `scripts/install-check.sh` and `scripts/demo-scenario.sh` (all green in v1.0) |
 | UI view models and Iced views | `hive-ui/tests/*.rs` | Pure view-model tests (projects, sessions, chat, history, prompt dialogs, modules, action dialogs, pipeline, subs, terminal tabs, streaming semantics in `chat_stream.rs`, cached theme in `theme.rs`, seq-gap resync in `app_resync.rs`) plus Iced 0.14 headless render tests (`gui_smoke.rs`, `chat_view.rs`, `session_tabs_view.rs`, `history_page.rs`, `modules_page.rs`, `action_dialog_page.rs`, `terminal_page.rs`, `ui_completeness.rs`) that build the real view `Element`s and materialize the widget tree with `iced::advanced::widget::Tree::new` (tiny-skia renderer features, no window or GPU; `App::local` requires no HOME, theme file or daemon), and daemon integration tests over the unix socket (`client.rs`, `app_daemon.rs`, `history_page.rs`, `ui_dialog.rs`, `subs_refresh.rs`, `ui_fire_and_forget.rs`, `modules_page.rs`, `action_dialog_page.rs`) against fake-pi or minimal stub servers with `SandboxEnv`. M3 adds UI dialog tests (`prompt_dialog.rs` view model, `ui_dialog.rs` headless render + daemon round-trip), fire-and-forget extension UI tests (`ui_fire_and_forget.rs`), subscriptions view/page tests (`subs_view.rs`, `subs_page.rs`, `subs_refresh.rs`, including local-mode fixture loading, quota red badge, and background Refresh), and focus-file tests (`ui_focus.rs`). M4 adds source-module view-model/page tests (`modules_view.rs`, `modules_page.rs`: grouping, filters, error isolation, Run agent, English page strings) and action dialog tests (`action_dialog.rs`, `action_dialog_page.rs`: field validation, dry-run preview, confirm/cancel). M5 adds pipeline view-model tests (`pipeline_view.rs`: stepper steps, approve/request-changes verdict highlighting) and headless render tests (`pipeline_page.rs`: stepper and verdict banner fixtures, empty run, English strings). M6 adds terminal view-model/page tests (`terminal_view.rs`: tab open/activate/close, per-tab project path and title, empty-state text; `terminal_page.rs`: English strings, empty state, live PTY pane output/input, app terminal tab open/submit/close independent of session tabs) |
 | Terminal | `hive-term/tests/terminal.rs` | Real Linux PTY via `libc::forkpty` (6 tests): `echo_pwd_prints_project_path`, `output_markers_arrive_in_order`, `resize_before_and_after_output_succeeds`, `close_kills_shell_and_its_children`, `drop_kills_shell_process`, `two_panes_are_independent`; plain-text ANSI-stripped screen buffer (not a full terminal emulator, ADR 0010) |
 | Shared fixtures and fake-pi | `crates/hive-testkit/` | `fixtures/` tree, the fake-pi binary/scenario runner and the `SandboxEnv` XDG/env isolation guard used by in-process daemon tests |
@@ -281,8 +306,21 @@ T25–T35 are v1.1 (`docs/plan-v1.1.md`) and are out of scope of this suite.
   `pkgbuild_passes_makepkg_printsrcinfo_when_available` skip their external command
   assertion when `omarchy` / `makepkg` is not installed, so the suite still passes on
   minimal machines.
-- **Soak test**: the 2-hour, 8-session soak from spec §13/§15 is T27 (v1.1) and is not
-  part of `cargo test`; `scripts/soak.sh` is the standalone helper.
+- **Diagnostics and acceptance automation**: `hive-cli doctor` is implemented (spec §17.4
+  criterion closed) with read-only database inspection and redacted config errors, covered
+  by `crates/hive-cli/tests/doctor.rs`. `scripts/install-check.sh` automates the packaging
+  and staged-runtime check, `scripts/demo-scenario.sh` automates the spec §17.1 phases
+  headlessly with fake-pi (pipeline/shell phases delegate to the focused cargo tests), and
+  `scripts/soak.sh --fast` automates the 5-minute T27/§17.2 acceptance soak. Remaining
+  manual checks: the default 2-hour, 8-session soak from spec §13/§15 (not part of
+  `cargo test`; `scripts/soak.sh` with no options is the assisted run — it fails on
+  `error`/`interrupted` sessions, daemon death/unresponsiveness or peak RSS above 300 MB;
+  `--seconds N`, `--sessions N`, `--scenario NAME` and `HIVE_SOAK_NO_BUILD`/`HIVE_BIN_DIR`
+  shorten or reuse binaries), real-GUI window/desktop interactions (the headless Iced and
+  fake-pi tests do not open a window or desktop notification daemon), and the real-pi smoke
+  checklist (spec §15). `crates/hive-cli/tests/{soak,install_check,demo_scenario}.rs` pin
+  the script contracts and run fast smokes (3 s soak, `--skip-cargo-tests` demo) when the
+  helper binaries are built next to `hive-cli`.
 - **Real pi smoke tests**: creating a session, prompting, answering a UI request,
   stopping and resuming against the real `pi` are a manual checklist before release
   (spec §15); all automated integration tests use fake-pi.

@@ -255,3 +255,9 @@ fn tracker_writes_transitions() {
     assert!(write.is_terminal());
     assert_eq!(store.tracker_writes().expect("list").len(), 1);
 }
+
+#[test]
+fn integrity_check_reports_ok() {
+    let (_dir, store) = temp_store();
+    assert_eq!(store.integrity_check().expect("integrity check"), "ok");
+}

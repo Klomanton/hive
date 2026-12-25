@@ -44,6 +44,18 @@ impl Store {
         Self::from_connection(conn)
     }
 
+    /// Opens an existing database read-only without configuring pragmas or running migrations.
+    ///
+    /// Intended for diagnostics that must inspect a live database without mutating it.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
+        Ok(Self { conn })
+    }
+
     /// In-memory database, used by tests that do not need WAL.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -71,6 +83,14 @@ impl Store {
             .conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         Ok(mode)
+    }
+
+    /// Runs `PRAGMA integrity_check` and returns its first row (`ok` on a healthy database).
+    pub fn integrity_check(&self) -> Result<String, StoreError> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        Ok(result)
     }
 
     // -- projects -------------------------------------------------------------------------

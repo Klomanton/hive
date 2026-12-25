@@ -52,8 +52,8 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   supervisor, event bus with `seq`, notifications/status file, source module host/cache/action
   queue, subscription status, orchestration task and shell-independent service lifecycle.
 - `hive-cli` is the `hive-cli` binary: shell-level lifecycle (`up`, `down`), `status [--json]`,
-  `projects`, `sessions`, `send`, `focus`, `events`, and a `doctor` placeholder (v1.1/later
-  hardening).
+  `projects`, `sessions`, `send`, `focus`, `events`, and `doctor [--json]` diagnostics
+  (read-only database inspection, config/paths/socket/pi/subs/modules/trackers checks).
 - `hive-ui` is the library crate behind the GUI binary `hive`: pure view models (`projects`,
   `sessions`, `chat`, `history`, `modules`, `subs`, `pipeline`, `terminal`, `prompt_dialog`,
   `action_dialog`), Iced views under `views/`, theme, i18n constants, headless test helpers, and

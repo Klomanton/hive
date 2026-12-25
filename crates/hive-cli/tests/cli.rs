@@ -382,13 +382,3 @@ fn events_without_daemon_fails_with_not_running() {
     assert_eq!(since.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&since.stderr).contains("not running"));
 }
-
-#[test]
-fn doctor_reports_not_implemented_with_code_two() {
-    let sandbox = Sandbox::new();
-    let output = sandbox.cli(&["doctor"]);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("not implemented"), "stderr = {stderr}");
-    assert!(stderr.contains("doctor"), "stderr = {stderr}");
-}

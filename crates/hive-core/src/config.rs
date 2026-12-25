@@ -210,6 +210,38 @@ pub enum PipelineMode {
     Hive,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TomlError {
+    message: String,
+    line: Option<usize>,
+    column: Option<usize>,
+}
+
+impl TomlError {
+    fn from_de(error: &toml::de::Error, source: &str) -> Self {
+        let (line, column) = error
+            .span()
+            .map(|span| line_column(source, span.start))
+            .map_or((None, None), |(line, column)| (Some(line), Some(column)));
+        Self {
+            message: sanitize_toml_message(error.message()),
+            line,
+            column,
+        }
+    }
+}
+
+impl std::fmt::Display for TomlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.line, self.column) {
+            (Some(line), Some(column)) => {
+                write!(f, "line {line}, column {column}: {}", self.message)
+            }
+            _ => f.write_str(&self.message),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read config {path}: {source}")]
@@ -219,9 +251,63 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error("invalid config TOML: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(TomlError),
     #[error("secret key `{key}` must not carry a value; hive does not store secrets")]
     SecretKey { key: String },
+}
+
+fn toml_error(error: toml::de::Error, source: &str) -> ConfigError {
+    ConfigError::Toml(TomlError::from_de(&error, source))
+}
+
+/// Returns 1-based line and column for a byte offset in the TOML source.
+fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(source.len());
+    while offset > 0 && !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = source[line_start..offset].chars().count() + 1;
+    (line, column)
+}
+
+/// Keeps error messages readable without echoing any quoted TOML value or key from the input.
+fn sanitize_toml_message(message: &str) -> String {
+    const REDACTED: &str = "<redacted>";
+    let mut sanitized = String::with_capacity(message.len());
+    let mut chars = message.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '"' && ch != '`' {
+            sanitized.push(ch);
+            continue;
+        }
+        let mut quoted = String::new();
+        let mut closed = false;
+        while let Some(next) = chars.next() {
+            if ch == '"' && next == '\\' {
+                quoted.push(next);
+                if let Some(escaped) = chars.next() {
+                    quoted.push(escaped);
+                }
+                continue;
+            }
+            if next == ch {
+                closed = true;
+                break;
+            }
+            quoted.push(next);
+        }
+        if closed {
+            sanitized.push(ch);
+            sanitized.push_str(REDACTED);
+            sanitized.push(ch);
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
 }
 
 impl Config {
@@ -236,9 +322,9 @@ impl Config {
 
     /// Parses and validates config text: unknown keys are ignored, secret keys are rejected.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let value: toml::Value = toml::from_str(text)?;
+        let value: toml::Value = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         reject_secrets(&value)?;
-        let config: Config = value.try_into()?;
+        let config: Config = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         Ok(config)
     }
 }

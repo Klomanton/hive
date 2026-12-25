@@ -9,7 +9,7 @@
   Linux/Wayland only.
 - Лицензия: MIT. Проект публичный.
 - Репозиторий: `~/work/hive`.
-- Статус: v1.0 (M0–M6, задачи T1–T24 и T72–T74) реализован.
+- Статус: v1.0 (M0–M6, задачи T1–T24 и T72–T74) реализован; post-M6: `hive-cli doctor`, `scripts/soak.sh`, `scripts/install-check.sh` и `scripts/demo-scenario.sh` автоматизируют проверки критериев §17.1/§17.2/§17.4 (ручные real-GUI/real-pi проверки и полный 2-часовой soak остаются).
 
 ## Решения (ADR кратко)
 

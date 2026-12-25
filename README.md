@@ -197,15 +197,21 @@ cp -r contrib/omarchy/plugins/klomanton.hive ~/.config/omarchy/plugins/ \
 
 ### Smoke check
 
-With `hived` running, verify the daemon is reachable and the protocol handshake succeeds:
+With `hived` running, run the post-install smoke check:
 
 ```bash
+hive-cli doctor
+hive-cli doctor --json
 hive-cli status
 hive-cli status --json
 ```
 
-`hive-cli status --json` prints the daemon version, protocol version, socket path, session counts
-and project count. Launch `hive` from the app launcher or run `hive` directly.
+`hive-cli doctor` is a read-only diagnostic pass over `version`, `paths`, `config`, `socket`,
+`database`, `pi`, `subs`, `modules` and `trackers`; it prints `[ok|warn|fail] <name>: <detail>`
+lines plus a summary, exits non-zero only when a check fails, and `--json` emits
+`{ok, checks: [{name, status, detail}], summary: {ok, warn, fail}}`. `hive-cli status --json`
+prints the daemon version, protocol version, socket path, session counts and project count.
+Launch `hive` from the app launcher or run `hive` directly.
 
 ## Known limitations
 
@@ -245,6 +251,16 @@ scripts/test-foundation.sh          # fmt + clippy + tests, as in CI
 scripts/test-spec.sh                # per-task ignored-skeleton summary: 0/0 for all tasks
 cargo test --workspace -- --ignored # same check directly (no ignored tests in v1.0)
 ```
+
+Standalone acceptance/debug scripts (see [docs/testing.md](docs/testing.md) for details):
+
+- `scripts/soak.sh [--fast|--seconds N|--sessions N|--scenario NAME]` — private `hived` +
+  fake-pi soak (default 2 hours / 8 sessions, `--fast` = 300 s acceptance run, RSS ≤ 300 MB).
+- `scripts/install-check.sh` — build the Arch package, stage it in a temp root, check layout and
+  run the staged daemon through `hive-cli up`/`doctor`/`status`/`down` in a hermetic sandbox.
+- `scripts/demo-scenario.sh [--skip-cargo-tests]` — headless demo of the spec §17.1 phases with
+  fake-pi (install sanity/doctor, sessions, agent question, stop/resume, demo module, pipeline,
+  shell tab, bar status/focus, shutdown).
 
 v1.0 has no ignored test skeletons; see [docs/testing.md](docs/testing.md) for the test layers,
 task → tests map and conventions.
