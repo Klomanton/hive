@@ -1,5 +1,6 @@
 //! Unix socket server, request dispatch and the session actor of `hived`, see spec §4, §6.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -190,26 +191,77 @@ fn drain_due_actions(daemon: &Arc<Daemon>) {
     });
 }
 
+/// Result of feeding one supervisor update to the session actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateOutcome {
+    Applied,
+    Stale,
+}
+
 async fn consume_updates(daemon: Arc<Daemon>, mut rx: mpsc::UnboundedReceiver<Update>) {
+    let mut logged_stale: HashSet<(SessionId, u32)> = HashSet::new();
     while let Some(update) = rx.recv().await {
-        match update {
-            Update::PiEvent { session_id, event } => on_pi_event(&daemon, &session_id, event),
+        let (session_id, pid) = match &update {
+            Update::PiEvent {
+                session_id, pid, ..
+            }
+            | Update::UiRequest {
+                session_id, pid, ..
+            }
+            | Update::Exited {
+                session_id, pid, ..
+            } => (session_id.clone(), *pid),
+        };
+        let outcome = match update {
+            Update::PiEvent {
+                session_id,
+                pid,
+                event,
+            } => on_pi_event(&daemon, &session_id, pid, event),
             Update::UiRequest {
                 session_id,
+                pid,
                 request,
-            } => on_ui_request(&daemon, &session_id, request),
+            } => on_ui_request(&daemon, &session_id, pid, request),
             Update::Exited {
                 session_id,
+                pid,
                 code,
                 stderr_tail,
-            } => on_exit(&daemon, &session_id, code, stderr_tail),
+            } => on_exit(&daemon, &session_id, pid, code, stderr_tail),
+        };
+        if outcome == UpdateOutcome::Stale && logged_stale.insert((session_id.clone(), pid)) {
+            daemon.log(
+                "info",
+                &format!(
+                    "ignored stale update from exited pi pid={pid} session={}",
+                    session_id.as_str()
+                ),
+            );
         }
     }
 }
 
-fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
-    let Some(session) = lock(&daemon.sessions).get(session_id).cloned() else {
-        return;
+/// Returns the currently live session for `session_id` only when it is still owned by `pid`.
+fn live_session_matching_pid(
+    daemon: &Arc<Daemon>,
+    session_id: &SessionId,
+    pid: u32,
+) -> Option<Arc<Session>> {
+    lock(&daemon.sessions)
+        .get(session_id)
+        .filter(|session| session.pid() == pid)
+        .cloned()
+}
+
+fn on_pi_event(
+    daemon: &Arc<Daemon>,
+    session_id: &SessionId,
+    pid: u32,
+    event: PiEvent,
+) -> UpdateOutcome {
+    let Some(session) = live_session_matching_pid(daemon, session_id, pid) else {
+        return UpdateOutcome::Stale;
     };
     let ts = now_unix();
     let payload = serde_json::to_value(&event).unwrap_or(Value::Null);
@@ -320,17 +372,19 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
         persist_state(daemon, session_id, next, reason.as_deref());
         publish_state(daemon, session_id, next);
     }
+    UpdateOutcome::Applied
 }
 
 fn on_ui_request(
     daemon: &Arc<Daemon>,
     session_id: &SessionId,
+    pid: u32,
     request: hive_pi::ExtensionUiRequest,
-) {
-    daemon.log("info", &safe_log_line(&request));
-    let Some(session) = lock(&daemon.sessions).get(session_id).cloned() else {
-        return;
+) -> UpdateOutcome {
+    let Some(session) = live_session_matching_pid(daemon, session_id, pid) else {
+        return UpdateOutcome::Stale;
     };
+    daemon.log("info", &safe_log_line(&request));
     let now_ms = now_unix_ms();
     let policy = daemon.config.general.ui_policy;
     let (outcome, deadline_ms) = session.submit_ui_request(request.clone(), now_ms, policy);
@@ -379,6 +433,7 @@ fn on_ui_request(
         }
         SubmitOutcome::AutoAcknowledged => {}
     }
+    UpdateOutcome::Applied
 }
 
 fn schedule_ui_expiry(
@@ -433,11 +488,24 @@ fn now_unix_ms() -> u64 {
 fn on_exit(
     daemon: &Arc<Daemon>,
     session_id: &SessionId,
+    pid: u32,
     code: Option<i32>,
     stderr_tail: Vec<String>,
-) {
-    let Some(session) = lock(&daemon.sessions).remove(session_id) else {
-        return; // closed explicitly by the user
+) -> UpdateOutcome {
+    let removed = {
+        let mut sessions = lock(&daemon.sessions);
+        let matches = sessions
+            .get(session_id)
+            .is_some_and(|session| session.pid() == pid);
+        if matches {
+            sessions.remove(session_id)
+        } else {
+            None
+        }
+    };
+    let Some(session) = removed else {
+        // Already closed by the user or replaced by a new process under the same session id.
+        return UpdateOutcome::Stale;
     };
     let current = session.state();
     if current.is_terminal() {
@@ -448,7 +516,7 @@ fn on_exit(
         remember_ended_session(daemon, session_id, current, since);
         prune_session_tracking(daemon, session_id);
         daemon.schedule_status_flush();
-        return;
+        return UpdateOutcome::Applied;
     }
     let next = if code == Some(0) {
         SessionState::Stopped
@@ -481,6 +549,7 @@ fn on_exit(
     remember_ended_session(daemon, session_id, next, ts);
     publish_state(daemon, session_id, next);
     prune_session_tracking(daemon, session_id);
+    UpdateOutcome::Applied
 }
 
 fn remember_ended_session(
@@ -2185,4 +2254,133 @@ fn new_session_id() -> SessionId {
         .unwrap_or(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
     SessionId::new(format!("{nanos:x}-{:x}-{counter:x}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor;
+    use hive_core::SessionSummary;
+    use hive_pi::ui::ExtensionUiRequest;
+    use hive_pi::Event as PiEvent;
+    use hive_testkit::{binary_path, scenario_path, SandboxEnv};
+
+    #[test]
+    fn stale_updates_from_replaced_pid_leave_new_session_untouched() {
+        let env = SandboxEnv::new();
+        let options = DaemonOptions {
+            socket_path: Some(env.socket_file()),
+            db_path: Some(env.db_file()),
+            pi_bin: Some(binary_path().expect("fake-pi binary")),
+            pi_extra_args: Vec::new(),
+        };
+        let (daemon, _updates_rx) = Daemon::new(options).expect("daemon");
+        let id = SessionId::new("replaced-session");
+        let now = now_unix();
+        let summary = SessionSummary {
+            id: id.clone(),
+            project_path: env.root().to_path_buf(),
+            title: None,
+            preset: None,
+            model: Some("fake/model".to_owned()),
+            thinking: Some("high".to_owned()),
+            state: SessionState::Running,
+            pi_session_id: None,
+            pi_session_file: None,
+            created_at: now,
+            updated_at: now,
+            ended_at: None,
+            last_error: None,
+        };
+        lock(&daemon.store)
+            .upsert_project(&Project {
+                path: env.root().to_path_buf(),
+                name: "replaced".to_owned(),
+                added_at: now,
+                last_used_at: None,
+            })
+            .expect("insert project");
+        lock(&daemon.store)
+            .insert_session(&summary)
+            .expect("insert session");
+        let spawn_options = SpawnOptions {
+            binary: binary_path().expect("fake-pi binary"),
+            cwd: env.root().to_path_buf(),
+            session_id: Some(id.as_str().to_owned()),
+            model: Some("fake/model".to_owned()),
+            thinking: Some("high".to_owned()),
+            extra_args: vec![
+                "--scenario".to_owned(),
+                scenario_path("session_history")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            ..SpawnOptions::default()
+        };
+        let old =
+            supervisor::start(id.clone(), &spawn_options, daemon.updates.clone()).expect("old pi");
+        let new =
+            supervisor::start(id.clone(), &spawn_options, daemon.updates.clone()).expect("new pi");
+        assert_ne!(old.pid(), new.pid());
+        new.set_state(SessionState::Running);
+        lock(&daemon.sessions).insert(id.clone(), Arc::clone(&new));
+        let seq_before = lock(&daemon.bus).latest_seq();
+
+        let outcome = on_pi_event(
+            &daemon,
+            &id,
+            old.pid(),
+            PiEvent::AgentSettled { aborted: false },
+        );
+        assert_eq!(outcome, UpdateOutcome::Stale);
+        assert_eq!(new.state(), SessionState::Running);
+        assert_eq!(lock(&daemon.bus).latest_seq(), seq_before);
+        assert!(lock(&daemon.ended_sessions).is_empty());
+        assert!(lock(&daemon.store)
+            .events_for_session(&id, None)
+            .expect("events")
+            .is_empty());
+
+        let outcome = on_ui_request(
+            &daemon,
+            &id,
+            old.pid(),
+            ExtensionUiRequest::new("ui-old", "confirm"),
+        );
+        assert_eq!(outcome, UpdateOutcome::Stale);
+        assert_eq!(new.ui_pending_len(), 0);
+        assert_eq!(new.state(), SessionState::Running);
+        assert_eq!(lock(&daemon.bus).latest_seq(), seq_before);
+
+        let outcome = on_exit(&daemon, &id, old.pid(), Some(0), vec!["stale".to_owned()]);
+        assert_eq!(outcome, UpdateOutcome::Stale);
+        assert!(lock(&daemon.sessions)
+            .get(&id)
+            .is_some_and(|live| live.pid() == new.pid()));
+        assert_eq!(new.state(), SessionState::Running);
+        assert!(lock(&daemon.ended_sessions).is_empty());
+        assert_eq!(
+            lock(&daemon.store)
+                .session(&id)
+                .expect("store session")
+                .expect("session row")
+                .state,
+            SessionState::Running
+        );
+        assert_eq!(lock(&daemon.bus).latest_seq(), seq_before);
+
+        let outcome = on_pi_event(
+            &daemon,
+            &id,
+            new.pid(),
+            PiEvent::AgentSettled { aborted: false },
+        );
+        assert_eq!(outcome, UpdateOutcome::Applied);
+        assert_eq!(new.state(), SessionState::Done);
+        assert!(lock(&daemon.bus).latest_seq() > seq_before);
+
+        old.signal_group(libc::SIGKILL);
+        new.signal_group(libc::SIGKILL);
+        daemon.shutdown_worker();
+    }
 }

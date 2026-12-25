@@ -242,3 +242,127 @@ fn resume_unknown_session_is_not_found() {
 
     stop_daemon(conn, handle);
 }
+
+const RESUME_RACE_ITERATIONS: usize = 5;
+const DETACHED_HOLD_MS: u64 = 700;
+const STALE_EXIT_WAIT: Duration = Duration::from_millis(DETACHED_HOLD_MS + 350);
+
+#[test]
+fn close_kill_then_immediate_resume_survives_stale_old_process_exit() {
+    let (_env, socket_path, handle) = start_daemon("resume_race");
+    let scenario_text = scenario_path("resume_race").to_string_lossy().into_owned();
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_string_lossy().into_owned();
+
+    for iteration in 0..RESUME_RACE_ITERATIONS {
+        let created = conn.call_ok(
+            "sessions.create",
+            json!({
+                "project": project_path,
+                "model": "fake/model",
+                "thinking": "high",
+                "initial_prompt": "Hello",
+            }),
+        );
+        let session_id = created["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session id missing from create response: {created}"))
+            .to_owned();
+        wait_for_state(&mut conn, &session_id, "done");
+
+        conn.call_ok(
+            "sessions.close",
+            json!({"session_id": session_id, "kill_process": true}),
+        );
+        let resumed = conn.call_ok("sessions.resume", json!({"session_id": session_id}));
+        assert_eq!(
+            resumed["id"], session_id,
+            "iteration {iteration}: resume returned wrong session: {resumed}"
+        );
+        wait_for_state(&mut conn, &session_id, "idle");
+
+        // Let the old pi's detached helper release its inherited pipes so the old waiter
+        // delivers Exited while the resumed process is already live under the same id.
+        std::thread::sleep(STALE_EXIT_WAIT);
+
+        let messages = conn.call_ok("sessions.messages", json!({"session_id": session_id}));
+        let loaded = messages["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("iteration {iteration}: messages array: {messages}"));
+        assert_eq!(
+            loaded.len(),
+            2,
+            "iteration {iteration}: resumed session lost its live process: {messages}"
+        );
+
+        let response = conn.call(
+            "sessions.prompt",
+            json!({"session_id": session_id, "text": "Hello again"}),
+        );
+        assert!(
+            response.is_ok(),
+            "iteration {iteration}: prompt on resumed session failed: {:?}",
+            response.error
+        );
+        wait_for_state(&mut conn, &session_id, "done");
+
+        assert_eq!(
+            conn.call_ok(
+                "sessions.close",
+                json!({"session_id": session_id, "kill_process": true}),
+            ),
+            json!({}),
+            "iteration {iteration}: final close failed"
+        );
+    }
+
+    wait_until(Duration::from_secs(2), || {
+        matching_processes(&scenario_text).is_empty()
+    });
+    assert!(
+        matching_processes(&scenario_text).is_empty(),
+        "pi process survived sessions.close: {:?}",
+        matching_processes(&scenario_text)
+    );
+
+    stop_daemon(conn, handle);
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn matching_processes(needle: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let cmdline_path = std::path::Path::new("/proc").join(&name).join("cmdline");
+        let Ok(bytes) = std::fs::read(&cmdline_path) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+        if cmdline.contains(needle) {
+            found.push(pid);
+        }
+    }
+    found
+}

@@ -27,6 +27,12 @@ pub struct Scenario {
     /// Steps played after a `prompt` command was accepted.
     #[serde(default)]
     pub prompt: Vec<Step>,
+    /// Test knob: after every accepted `prompt`, spawn a detached helper process group that
+    /// inherits stdout/stderr and keeps the pipes open for this many milliseconds (0 = off).
+    /// Used to reproduce close/resume races where the old pi's exit is observed after its
+    /// replacement process is already live.
+    #[serde(default)]
+    pub detached_hold_ms: u64,
 }
 
 /// One step after a prompt.

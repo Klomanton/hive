@@ -4,7 +4,9 @@
 //! file is selected with `--scenario <path>` or `FAKE_PI_SCENARIO`.
 
 use std::io::{self, BufRead, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,6 +23,10 @@ fn main() {
 }
 
 fn run() -> i32 {
+    if let Some(ms) = hold_ms_from_args() {
+        std::thread::sleep(Duration::from_millis(ms));
+        return 0;
+    }
     let Some(scenario_path) = scenario_from_args() else {
         eprintln!("fake-pi: scenario is required (--scenario <path> or FAKE_PI_SCENARIO)");
         return 2;
@@ -107,6 +113,9 @@ fn handle_command(
         ),
         "prompt" => {
             write_response(id, "prompt", Some(json!({ "disposition": "started" })));
+            if scenario.detached_hold_ms > 0 {
+                spawn_detached_holder(scenario.detached_hold_ms);
+            }
             let steps = scenario.prompt.clone();
             let responses = Arc::clone(responses_rx);
             std::thread::spawn(move || play_steps(&steps, &responses));
@@ -243,6 +252,34 @@ fn write_record(record: &Value) {
         return;
     }
     let _ = stdout.flush();
+}
+
+/// Spawns a helper in its own process group that inherits stdout/stderr and sleeps briefly.
+///
+/// It survives a `kill(-pi_pid, SIGKILL)` of fake-pi's process group, keeping the daemon's
+/// stdout/stderr pipes open so the old process exit is observed later.
+fn spawn_detached_holder(ms: u64) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .arg("--hold-ms")
+        .arg(ms.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .process_group(0)
+        .spawn();
+}
+
+fn hold_ms_from_args() -> Option<u64> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--hold-ms" {
+            return args.next().and_then(|value| value.parse().ok());
+        }
+    }
+    None
 }
 
 fn scenario_from_args() -> Option<PathBuf> {

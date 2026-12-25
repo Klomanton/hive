@@ -25,14 +25,17 @@ pub const STDERR_TAIL_LINES: usize = 50;
 pub enum Update {
     PiEvent {
         session_id: SessionId,
+        pid: u32,
         event: Event,
     },
     UiRequest {
         session_id: SessionId,
+        pid: u32,
         request: ExtensionUiRequest,
     },
     Exited {
         session_id: SessionId,
+        pid: u32,
         code: Option<i32>,
         stderr_tail: Vec<String>,
     },
@@ -228,6 +231,7 @@ pub fn start(
 
     // Reader thread: responses resolve pending requests, events go to the daemon actor.
     let reader_id = id.clone();
+    let reader_pid = pid;
     let reader_session = Arc::clone(&session);
     let reader_updates = updates.clone();
     thread::Builder::new()
@@ -252,12 +256,14 @@ pub fn start(
                     Ok(Record::Event(event)) => {
                         let _ = reader_updates.send(Update::PiEvent {
                             session_id: reader_id.clone(),
+                            pid: reader_pid,
                             event,
                         });
                     }
                     Ok(Record::UiRequest(request)) => {
                         let _ = reader_updates.send(Update::UiRequest {
                             session_id: reader_id.clone(),
+                            pid: reader_pid,
                             request,
                         });
                     }
@@ -293,6 +299,7 @@ pub fn start(
             let tail: Vec<String> = lock(&stderr_tail).iter().cloned().collect();
             let _ = updates.send(Update::Exited {
                 session_id: id,
+                pid,
                 code: status.ok().and_then(|status| status.code()),
                 stderr_tail: tail,
             });
