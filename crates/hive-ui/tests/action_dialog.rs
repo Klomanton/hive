@@ -37,7 +37,6 @@ fn custom_action(id: &str, fields: Vec<FieldSpec>) -> ActionSpec {
 /// Spec §9.2 / UC-5: the comment action renders a required text field and validation fails until
 /// it is filled. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn comment_action_requires_text_and_validates() {
     let mut dialog = ActionDialog::from_spec(demo_action("comment"));
     assert_eq!(dialog.state, ActionDialogState::Editing);
@@ -68,7 +67,6 @@ fn comment_action_requires_text_and_validates() {
 
 /// Spec §9.3: `status.in_progress` declares no fields and validates immediately. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn in_progress_action_has_no_fields() {
     let dialog = ActionDialog::from_spec(demo_action("status.in_progress"));
     assert_eq!(dialog.state, ActionDialogState::Editing);
@@ -81,7 +79,6 @@ fn in_progress_action_has_no_fields() {
 /// Spec §9.1: select fields render options and the selected index maps to the option string in
 /// the payload preview. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn select_field_maps_selected_index_to_option_value() {
     let spec = custom_action(
         "set_state",
@@ -126,7 +123,6 @@ fn select_field_maps_selected_index_to_option_value() {
 
 /// Spec §9.1: duration fields accept minute/hour syntax and reject invalid values. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn duration_field_validates_and_previews_minutes() {
     let spec = custom_action(
         "log_time",
@@ -164,7 +160,6 @@ fn duration_field_validates_and_previews_minutes() {
 /// Spec §9.2: a dry-run preview shows the payload and never transitions the dialog to Done.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn dry_run_preview_shows_payload_and_never_becomes_done() {
     let mut dialog = ActionDialog::from_spec(demo_action("comment"));
     dialog.set_text("text", "hello").expect("set comment text");
@@ -191,7 +186,6 @@ fn dry_run_preview_shows_payload_and_never_becomes_done() {
 /// Spec §9.2: confirmation is only accepted after the dry-run preview; confirming from Editing
 /// leaves the dialog unchanged. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn confirm_from_editing_is_rejected() {
     let mut dialog = ActionDialog::from_spec(demo_action("status.in_progress"));
     assert_eq!(dialog.confirm(), ActionDialogState::Editing);
@@ -206,7 +200,6 @@ fn confirm_from_editing_is_rejected() {
 /// Spec §9.2 / UC-5: cancelling yields Cancelled and never Done, even if a late result arrives.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn cancel_yields_cancelled_and_never_done() {
     let mut editing = ActionDialog::from_spec(demo_action("status.in_progress"));
     assert_eq!(editing.cancel(), ActionDialogState::Cancelled);
@@ -236,7 +229,6 @@ fn cancel_yields_cancelled_and_never_done() {
 /// Spec §9.2: a module error moves the dialog to Failed with a human-readable reason. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn failed_result_yields_failed_with_reason() {
     let mut dialog = ActionDialog::from_spec(demo_action("comment"));
     dialog.set_text("text", "boom").expect("set comment text");
@@ -258,7 +250,6 @@ fn failed_result_yields_failed_with_reason() {
 /// UC-5: a successful real result moves the dialog to Done with the module message. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn successful_result_yields_done_with_message() {
     let mut dialog = ActionDialog::from_spec(demo_action("status.in_progress"));
     dialog.request_dry_run().expect("dry-run request");
@@ -281,7 +272,6 @@ fn successful_result_yields_done_with_message() {
 
 /// Spec §9.1: unknown field ids error on both `set_text` and `select`. Red skeleton.
 #[test]
-#[ignore = "blocked by T74"]
 fn unknown_field_id_set_and_select_error() {
     let spec = custom_action(
         "combo",

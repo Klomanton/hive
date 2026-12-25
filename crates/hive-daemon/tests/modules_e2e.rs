@@ -168,7 +168,6 @@ fn action_result(value: &Value) -> &Value {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn modules_list_items_item_and_configure_over_ipc() {
     let (_env, socket_path, _db_path, handle) = start_daemon();
     let mut conn = TestConn::connect(&socket_path);
@@ -235,7 +234,6 @@ fn modules_list_items_item_and_configure_over_ipc() {
 }
 
 #[test]
-#[ignore = "blocked by T73"]
 fn demo_module_items_contract() {
     let (_env, socket_path, _db_path, handle) = start_daemon();
     let mut conn = TestConn::connect(&socket_path);
@@ -282,7 +280,6 @@ fn demo_module_items_contract() {
 }
 
 #[test]
-#[ignore = "blocked by T74"]
 fn modules_act_dry_run_errors_and_degradation() {
     let (_env, socket_path, db_path, handle) = start_daemon();
     let mut conn = TestConn::connect(&socket_path);
@@ -441,4 +438,86 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+#[test]
+fn modules_act_rejects_payload_item_id_mismatch() {
+    let (_env, socket_path, _db_path, handle) = start_daemon();
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+
+    for payload in [json!({"item_id": "demo-7"}), json!({"itemId": "demo-7"})] {
+        let response = conn.call(
+            "modules.act",
+            json!({
+                "module": "demo",
+                "id": "demo-1",
+                "action": "status.in_progress",
+                "payload": payload,
+                "dry_run": true,
+            }),
+        );
+        let error = response
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("mismatched payload item id must be rejected: {response:?}"));
+        assert_eq!(error.code, hive_ipc::ErrorCode::InvalidRequest);
+        assert!(
+            error.message.contains("does not match"),
+            "readable mismatch error expected: {error:?}"
+        );
+    }
+
+    let dry_run = conn.call_ok(
+        "modules.act",
+        json!({
+            "module": "demo",
+            "id": "demo-1",
+            "action": "status.in_progress",
+            "payload": {"item_id": "demo-1"},
+            "dry_run": true,
+        }),
+    );
+    assert_eq!(action_result(&dry_run)["dryRun"].as_bool(), Some(true));
+
+    stop_daemon(conn, handle);
+}
+
+#[test]
+fn successful_write_invalidates_module_items_cache() {
+    let (_env, socket_path, _db_path, handle) = start_daemon();
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+
+    let before = conn.call_ok("modules.items", json!({"module": "demo"}));
+    let before_item = items_array(&before)
+        .iter()
+        .find(|item| item["id"] == "demo-1")
+        .expect("demo-1 in initial cache")
+        .clone();
+    assert_eq!(before_item["state"], "todo");
+
+    let acted = conn.call_ok(
+        "modules.act",
+        json!({
+            "module": "demo",
+            "id": "demo-1",
+            "action": "status.in_progress",
+            "payload": {"item_id": "demo-1"},
+            "dry_run": false,
+        }),
+    );
+    assert_eq!(action_result(&acted)["dryRun"].as_bool(), Some(false));
+
+    let after = conn.call_ok("modules.items", json!({"module": "demo"}));
+    let after_item = items_array(&after)
+        .iter()
+        .find(|item| item["id"] == "demo-1")
+        .expect("demo-1 after write");
+    assert_eq!(
+        after_item["state"], "in_progress",
+        "successful write must invalidate cached items: {after}"
+    );
+
+    stop_daemon(conn, handle);
 }

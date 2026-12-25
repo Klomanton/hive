@@ -97,7 +97,6 @@ fn request(
 
 /// Spec §3 UC-6 mode B / T19: plan with 3 tasks -> 3 parallel coders -> reviewer approve -> done.
 #[test]
-#[ignore = "blocked by T19"]
 fn happy_path_three_coders_then_approve() {
     let dir = tempfile::tempdir().expect("tempdir");
     let planner = plan_scenario(dir.path());
@@ -125,7 +124,6 @@ fn happy_path_three_coders_then_approve() {
 
 /// Spec §3 UC-6 / T19: one crashing coder is reported but does not abort the run.
 #[test]
-#[ignore = "blocked by T19"]
 fn failed_coder_does_not_abort_run() {
     let dir = tempfile::tempdir().expect("tempdir");
     let planner = plan_scenario(dir.path());
@@ -162,7 +160,6 @@ fn failed_coder_does_not_abort_run() {
 /// Spec §3 UC-6 / T19: `REQUEST_CHANGES` starts one fix round routed to the same coder session
 /// ids, then the second reviewer run approves.
 #[test]
-#[ignore = "blocked by T19"]
 fn request_changes_fix_round_reuses_coder_sessions_then_approves() {
     let dir = tempfile::tempdir().expect("tempdir");
     let planner = plan_scenario(dir.path());

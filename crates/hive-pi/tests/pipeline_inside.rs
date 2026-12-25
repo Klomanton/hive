@@ -16,7 +16,6 @@ fn fixture_events(name: &str) -> Vec<Event> {
 /// UC-6 mode A and T18: two `subagent` tool calls render as two completed steps, and the
 /// reviewer message ends with `VERDICT: APPROVE`. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn pipeline_fixture_yields_two_done_steps_and_approve_verdict() {
     let run = PipelineRun::from_events(&fixture_events("pipeline_inside"));
 
@@ -37,7 +36,6 @@ fn pipeline_fixture_yields_two_done_steps_and_approve_verdict() {
 /// UC-6 mode A and T18: the reviewer can request changes from the assistant's final message.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn request_changes_fixture_yields_request_changes_verdict() {
     let run = PipelineRun::from_events(&fixture_events("pipeline_request_changes"));
 
@@ -49,7 +47,6 @@ fn request_changes_fixture_yields_request_changes_verdict() {
 /// Spec §5.3 and T18: a `subagent` call ending with `isError: true` marks its step failed.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn failed_subagent_tool_call_marks_step_failed() {
     let mut run = PipelineRun::new();
     run.apply_event(&Event::ToolExecutionStart {
@@ -75,7 +72,6 @@ fn failed_subagent_tool_call_marks_step_failed() {
 /// T18: verdict parsing tolerates case variations and trailing text after the verdict word.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn extract_verdict_handles_case_and_trailing_text() {
     assert_eq!(extract_verdict("VERDICT: APPROVE"), Some(Verdict::Approve));
     assert_eq!(
@@ -98,7 +94,6 @@ fn extract_verdict_handles_case_and_trailing_text() {
 
 /// T18: when several verdict lines appear, the last recognized line wins. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn extract_verdict_last_line_wins() {
     let text = "VERDICT: REQUEST_CHANGES\nnotes\nVERDICT: APPROVE";
     assert_eq!(extract_verdict(text), Some(Verdict::Approve));
@@ -108,7 +103,6 @@ fn extract_verdict_last_line_wins() {
 
 /// T18: text without a verdict line has no verdict. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn extract_verdict_returns_none_without_verdict_line() {
     assert_eq!(extract_verdict(""), None);
     assert_eq!(extract_verdict("Review complete, looks good."), None);
@@ -119,7 +113,6 @@ fn extract_verdict_returns_none_without_verdict_line() {
 /// Spec §5.1 and T18: known planner presets produce the `--preset <name>` argument pair.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn preset_args_for_known_presets() {
     assert_eq!(preset_args("planner"), vec!["--preset", "planner"]);
     assert_eq!(preset_args("planner-zai"), vec!["--preset", "planner-zai"]);

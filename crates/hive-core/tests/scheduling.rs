@@ -22,7 +22,6 @@ fn override_request(id: &str, role: Role, choice: SubscriptionChoice) -> Session
 
 /// Spec §3 UC-3 / plan T20: six submissions with limit 3 start three and queue three.
 #[test]
-#[ignore = "blocked by T20"]
 fn six_submissions_with_limit_three_start_three_and_queue_three() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     let mut started = Vec::new();
@@ -62,7 +61,6 @@ fn six_submissions_with_limit_three_start_three_and_queue_three() {
 /// Plan T20: finishing one session frees its slot and starts the next queued request in FIFO
 /// order, never exceeding the concurrency limit.
 #[test]
-#[ignore = "blocked by T20"]
 fn on_finished_starts_next_queued_request_in_fifo_order() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     for index in 0..6 {
@@ -93,7 +91,6 @@ fn on_finished_starts_next_queued_request_in_fifo_order() {
 /// Plan T20: a manual override is respected even when the role prefers Active; an override whose
 /// subscription is unavailable is queued rather than silently moved to the other subscription.
 #[test]
-#[ignore = "blocked by T20"]
 fn override_is_respected_and_unavailable_override_is_queued() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     let id = SessionId::new("override-fallback");
@@ -166,7 +163,6 @@ fn override_is_respected_and_unavailable_override_is_queued() {
 /// Spec §10 / plan T20: Planner and Reviewer prefer the active subscription, falling back only
 /// when Active is unavailable.
 #[test]
-#[ignore = "blocked by T20"]
 fn planner_and_reviewer_prefer_active() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     let planner = SessionId::new("planner");
@@ -208,7 +204,6 @@ fn planner_and_reviewer_prefer_active() {
 /// max(1, max_concurrent / 2) = 1 active coders are on Active, otherwise Fallback. The concrete
 /// sequence for six coders is Active, Fallback, Fallback, then three queued.
 #[test]
-#[ignore = "blocked by T20"]
 fn coders_distribute_active_and_fallback_per_documented_rule() {
     assert_eq!(
         assign_choice(Role::Coder, true, true, None, 0, 3),
@@ -261,7 +256,6 @@ fn coders_distribute_active_and_fallback_per_documented_rule() {
 /// Spec §10 / plan T20: when the fallback subscription is unavailable, sessions that prefer
 /// Fallback (loaded coders) stay on Active.
 #[test]
-#[ignore = "blocked by T20"]
 fn fallback_unavailable_keeps_active() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     assert_eq!(
@@ -299,7 +293,6 @@ fn fallback_unavailable_keeps_active() {
 
 /// Spec §10 / plan T20: no subscription available queues the request; no slot is consumed.
 #[test]
-#[ignore = "blocked by T20"]
 fn no_subscription_available_queues_request() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     let id = SessionId::new("no-subs");
@@ -316,7 +309,6 @@ fn no_subscription_available_queues_request() {
 
 /// Plan T20: finishing a session with an empty queue frees the slot and returns None.
 #[test]
-#[ignore = "blocked by T20"]
 fn on_finished_with_empty_queue_returns_none() {
     let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
     let id = SessionId::new("solo");
@@ -331,4 +323,43 @@ fn on_finished_with_empty_queue_returns_none() {
     assert_eq!(scheduler.on_finished(&id), None);
     assert_eq!(scheduler.active_count(), 0);
     assert_eq!(scheduler.queued_len(), 0);
+}
+
+/// M5/T20 review finding: `is_active` reports only sessions that currently hold a slot.
+#[test]
+fn is_active_tracks_slot_holders_only() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 2 });
+    let a = SessionId::new("a");
+    let b = SessionId::new("b");
+    let c = SessionId::new("c");
+
+    assert_eq!(
+        scheduler.submit(request("a", Role::Coder), true, true),
+        Decision::Start(StartDecision {
+            id: a.clone(),
+            choice: SubscriptionChoice::Active,
+        })
+    );
+    assert_eq!(
+        scheduler.submit(request("b", Role::Coder), true, true),
+        Decision::Start(StartDecision {
+            id: b.clone(),
+            choice: SubscriptionChoice::Fallback,
+        })
+    );
+    assert_eq!(
+        scheduler.submit(request("c", Role::Coder), true, true),
+        Decision::Queue
+    );
+    assert!(scheduler.is_active(&a));
+    assert!(scheduler.is_active(&b));
+    assert!(!scheduler.is_active(&c));
+
+    let next = scheduler
+        .on_finished(&a)
+        .expect("finishing an active session starts the queued one");
+    assert_eq!(next.id, c);
+    assert!(!scheduler.is_active(&a));
+    assert!(scheduler.is_active(&b));
+    assert!(scheduler.is_active(&SessionId::new("c")));
 }

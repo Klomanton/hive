@@ -137,7 +137,6 @@ fn host_with(modules: Vec<Arc<dyn Module>>) -> ModuleHost {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn panicking_module_fetch_is_isolated_and_empty_registry_is_empty() {
     assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(3));
 
@@ -165,7 +164,6 @@ fn panicking_module_fetch_is_isolated_and_empty_registry_is_empty() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn hanging_module_fetch_times_out_within_deadline() {
     let hang: Arc<dyn Module> = Arc::new(DummyModule::new("hang", Behavior::HangFetch));
     let host = host_with(vec![hang]);
@@ -186,7 +184,6 @@ fn hanging_module_fetch_times_out_within_deadline() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn unavailable_health_surfaces_in_module_list() {
     let offline: Arc<dyn Module> =
         Arc::new(DummyModule::new("offline", Behavior::UnavailableHealth));
@@ -206,7 +203,6 @@ fn unavailable_health_surfaces_in_module_list() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn panicking_describe_does_not_take_down_host() {
     let flaky: Arc<dyn Module> = Arc::new(DummyModule::new("flaky", Behavior::PanicFirstDescribe));
     let host = host_with(vec![flaky]);

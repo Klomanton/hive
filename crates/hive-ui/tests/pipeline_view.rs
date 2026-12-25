@@ -17,7 +17,6 @@ fn fixture_events(name: &str) -> Vec<Event> {
 /// T18 acceptance: the fixture with two `subagent` calls renders as a two-step stepper with
 /// completed steps. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn pipeline_fixture_renders_two_step_stepper() {
     let run = PipelineRun::from_events(&fixture_events("pipeline_inside"));
     let view = PipelineViewModel::from_run(&run);
@@ -32,7 +31,6 @@ fn pipeline_fixture_renders_two_step_stepper() {
 
 /// T18 acceptance: `VERDICT: APPROVE` highlights the verdict as success. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn approve_verdict_is_success() {
     let run = PipelineRun::from_events(&fixture_events("pipeline_inside"));
     let view = PipelineViewModel::from_run(&run);
@@ -44,7 +42,6 @@ fn approve_verdict_is_success() {
 /// UC-6 mode A and T18: `VERDICT: REQUEST_CHANGES` highlights the verdict as a warning.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn request_changes_verdict_is_warning() {
     let run = PipelineRun::from_events(&fixture_events("pipeline_request_changes"));
     let view = PipelineViewModel::from_run(&run);
@@ -55,7 +52,6 @@ fn request_changes_verdict_is_warning() {
 
 /// T18: before the reviewer reports a verdict there is nothing to highlight. Red skeleton.
 #[test]
-#[ignore = "blocked by T18"]
 fn no_verdict_before_review() {
     let mut run = PipelineRun::new();
     run.apply_event(&Event::AgentStart);

@@ -18,13 +18,15 @@ use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscript
 use hive_core::SessionSummary;
 use hive_ipc::{
     check_protocol, decode_line, encode_line, Event, HelloParams, HelloResult, IpcError, Request,
-    Response, SeqGuard, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_PROJECTS_ADD,
-    METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT, METHOD_SESSIONS_CLOSE,
-    METHOD_SESSIONS_CREATE, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT,
-    METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING,
-    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS,
-    PROTOCOL_VERSION,
+    Response, SeqGuard, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_MODULES_ACT,
+    METHOD_MODULES_CONFIGURE, METHOD_MODULES_ITEM, METHOD_MODULES_ITEMS, METHOD_MODULES_LIST,
+    METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT,
+    METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES,
+    METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL,
+    METHOD_SESSIONS_SET_THINKING, METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE,
+    METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
 };
+use hive_mod_api::Filter;
 use serde_json::{json, Value};
 
 /// Timeout of a single synchronous request/response exchange.
@@ -305,6 +307,62 @@ impl DaemonClient {
         self.request(
             METHOD_SESSIONS_MESSAGES,
             json!({ "session_id": session_id }),
+        )
+    }
+
+    /// `modules.list`: returns the registered source modules with enabled flag and health.
+    pub fn modules_list(&mut self) -> Result<Value, ClientError> {
+        self.request(METHOD_MODULES_LIST, json!({}))
+    }
+
+    /// `modules.items`: fetches the universal item list of one module.
+    pub fn modules_items(
+        &mut self,
+        module: &str,
+        filter: Option<Filter>,
+        refresh: bool,
+    ) -> Result<Value, ClientError> {
+        let mut params = json!({
+            "module": module,
+            "refresh": refresh,
+        });
+        if let Some(filter) = filter {
+            params["filter"] = json!(filter);
+        }
+        self.request(METHOD_MODULES_ITEMS, params)
+    }
+
+    /// `modules.item`: returns one item with its description, fields and action specs.
+    pub fn modules_item(&mut self, module: &str, id: &str) -> Result<Value, ClientError> {
+        self.request(METHOD_MODULES_ITEM, json!({ "module": module, "id": id }))
+    }
+
+    /// `modules.act`: performs or dry-runs one action declared by a module.
+    pub fn modules_act(
+        &mut self,
+        module: &str,
+        id: &str,
+        action: &str,
+        payload: Value,
+        dry_run: bool,
+    ) -> Result<Value, ClientError> {
+        self.request(
+            METHOD_MODULES_ACT,
+            json!({
+                "module": module,
+                "id": id,
+                "action": action,
+                "payload": payload,
+                "dry_run": dry_run,
+            }),
+        )
+    }
+
+    /// `modules.configure`: validates and applies one module's config section.
+    pub fn modules_configure(&mut self, module: &str, config: Value) -> Result<Value, ClientError> {
+        self.request(
+            METHOD_MODULES_CONFIGURE,
+            json!({ "module": module, "config": config }),
         )
     }
 

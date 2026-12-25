@@ -19,7 +19,6 @@ fn row_ids(rows: &[ItemRow]) -> Vec<&str> {
 /// UC-5 / spec §9.3: the demo module renders 20 fixture items grouped by subtitle in source
 /// order. Red skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn demo_items_render_in_groups_and_preserve_order() {
     let (module, tab) = demo_tab();
     assert_eq!(module.id(), "demo");
@@ -84,7 +83,6 @@ fn demo_items_render_in_groups_and_preserve_order() {
 
 /// Spec §9.3 / §12: state, query and label filters narrow the visible rows. Red skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn filters_by_state_query_and_label() {
     let (_module, mut tab) = demo_tab();
 
@@ -115,7 +113,6 @@ fn filters_by_state_query_and_label() {
 /// Spec §9.3: `demo-error` is present in the fixture and the truncated group exposes a marker.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn demo_error_item_and_truncated_marker() {
     let (_module, tab) = demo_tab();
     let rows = tab.items();
@@ -143,7 +140,6 @@ fn demo_error_item_and_truncated_marker() {
 /// UC-5 / spec §12: the agent prompt carries the module, item id, title and optional context.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn run_agent_prompt_contains_item_context() {
     let (_module, tab) = demo_tab();
     let prompt = tab
@@ -175,7 +171,6 @@ fn run_agent_prompt_contains_item_context() {
 /// Spec §9.1 / §14: a module error only affects its own tab and keeps the reason visible. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn module_error_is_isolated_per_tab() {
     let (_module, mut demo) = demo_tab();
     let mut other = ModuleTab::new("other", "Other tasks");
@@ -205,7 +200,6 @@ fn module_error_is_isolated_per_tab() {
 /// Spec §12: loading, disabled and empty tabs show explanatory text instead of an empty list.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn empty_and_disabled_tabs_show_explanatory_text() {
     let mut tab = ModuleTab::new("demo", "Demo tasks");
     assert_eq!(tab.state, ModuleTabState::Loading);
@@ -236,7 +230,6 @@ fn empty_and_disabled_tabs_show_explanatory_text() {
 /// Spec §9.1 / §9.3: item rows expose the three action specs declared by the demo module. Red
 /// skeleton.
 #[test]
-#[ignore = "blocked by T73"]
 fn item_row_exposes_module_action_specs() {
     let (module, mut tab) = demo_tab();
     tab.set_actions(&module);

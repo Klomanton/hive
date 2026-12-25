@@ -233,7 +233,7 @@ pi --mode rpc \
 | `projects.list` | — | список `{path, name, last_used, valid}` |
 | `projects.add` / `projects.remove` | `path` | проект |
 | `sessions.list` | `project?`, `state?`, `limit?` | сводки сессий |
-| `sessions.create` | `project`, `model`, `thinking`, `preset?`, `initial_prompt?` | сводка сессии |
+| `sessions.create` | `project`, `model`, `thinking`, `preset?`, `initial_prompt?`, `subscription?` (`active`\|`fallback`, ручной override) | сводка сессии |
 | `sessions.resume` | `session_id` или `pi_session_file` | сводка |
 | `sessions.prompt` | `session_id`, `text`, `images?` | `{}` |
 | `sessions.steer` / `sessions.follow_up` | `session_id`, `text` | `{}` |
@@ -440,6 +440,9 @@ struct ActionSpec {
 UI показывает: активная подписка + модель, резервная, время последней проверки, состояние
 `ready | not_ready | invalid | unknown`, ошибки квоты из стрима за последние 24 ч.
 Автопереключение в v1 отсутствует: смена модели — ручная, в конкретной сессии или как дефолт.
+В v1 демон трактует выбранную подписку только как routing-метаданные и не переключает модели
+автоматически; неизвестные или отсутствующие сведения о подписке считаются доступными, чтобы
+сессии не блокировались.
 
 ## 11. Уведомления и бар
 

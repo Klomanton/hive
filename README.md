@@ -4,12 +4,14 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and Nexus/Trello tasks with
 confirmed writes.
 
-**Status: pre-alpha.** M0, M1, M2 and M3 are implemented: the Rust workspace, the SQLite store, the
-pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi supervisor, event
-stream with `seq`, graceful shutdown), the `hive-cli` client (`up`, `down`, `status`, `projects`,
-`sessions`, `send`, `focus`, `events`) and the `hive` GUI binary on top of `hived`/`hive-cli`. The
-GUI binary is `hive` (its crate is `hive-ui`, which holds the view models; the binary is not named
-`hive-ui`), and the daemon binary is `hived`.
+**Status: pre-alpha.** M0, M1, M2, M3, M4 and M5 are implemented: the Rust workspace, the SQLite
+store, the pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi
+supervisor, event stream with `seq`, graceful shutdown, source modules, orchestration, concurrency
+limit and queue), the `hive-cli` client (`up`, `down`, `status`, `projects`, `sessions`, `send`,
+`focus`, `events`) and the `hive` GUI binary on top of `hived`/`hive-cli` (projects, chat,
+history, subscriptions, source modules, pipeline stepper). The GUI binary is `hive` (its crate is
+`hive-ui`, which holds the view models; the binary is not named `hive-ui`), and the daemon binary
+is `hived`.
 
 The M2 GUI (Iced 0.14) provides:
 
@@ -57,8 +59,56 @@ The M3 additions provide:
   action triggers forced checks in the background with a Refreshing indicator, so the GUI never
   blocks on auth checks.
 
-The v1 test suite for the remaining tasks (M4–M6 and T72–T74) still exists as red specification
-skeletons (`#[ignore = "blocked by Tn"]`); next is M4 (modules).
+The M4 additions provide the source-module system (v1):
+
+- the `hive-mod-api` contract (`Module`, `Item`, `ActionSpec`, `FieldSpec`, `SideEffect`, `Health`)
+  and a built-in module registry in the daemon, configured with `[modules] enabled` (default
+  `demo`) and per-module `[modules.<id>]` sections;
+- an isolated `ModuleHost`: every module call runs off the daemon task with a hard 3 s timeout and
+  panic recovery, so a failing, hanging or panicking module only marks its own tab as `Error`,
+  records `last_error` and publishes a `modules.state` event while sessions and other modules keep
+  working;
+- a `module_items` SQLite cache with a 60 s TTL; fresh items are served from the cache, expired
+  entries are refreshed, filters are applied on read, and a failed refresh falls back to the stale
+  snapshot with a readable error;
+- `modules.list`, `modules.items`, `modules.item`, `modules.act` and `modules.configure` IPC
+  methods, plus `modules.state` and `modules.items_updated` events;
+- the demo module (`hive-mod-demo`): 20 fixture items (including `demo-error` for intentional
+  degradation), three write actions (`status.in_progress`, `status.review`, `comment`) with
+  dry-run support, per-action rate limit 5/min and daily idempotency;
+- the action confirmation flow: an `ActionDialog` built from `ActionSpec` (text, duration and
+  select fields), a dry-run payload preview, explicit confirmation, cancel that never mutates, and
+  a sequential `ActionQueue` with rate-limit pausing and writes audited in `module_actions` with
+  unique idempotency keys;
+- the universal source-module tab in the GUI: one tab per module with independent
+  loading/error/disabled states, grouping by subtitle preserving item order, state/query/label
+  filters, item details with action buttons, and a Run agent action that creates a session with
+  the item context in its prompt.
+
+The M5 additions provide pipelines and concurrency:
+
+- pipeline inside pi: planner presets (`planner`, `planner-zai`), a stepper reconstructed from
+  `subagent` tool calls, reviewer verdict parsing (`VERDICT: APPROVE` /
+  `VERDICT: REQUEST_CHANGES`, the last verdict line wins) and verdict highlighting; the GUI
+  session pane renders the stepper and the verdict banner above the chat when a run has steps or a
+  verdict;
+- hive-side orchestration: a numbered-plan contract (`1. Title`, `2) Title`) with indented bodies
+  and fallback parsing (markdown headings, then bullets), a state machine
+  plan -> parallel coders -> reviewer -> fix rounds up to `max_fix_rounds` (default 2) reusing the
+  same coder session ids, a failed coder recorded without aborting the run, and the
+  `run_orchestration` fake-pi integration seam in
+  `crates/hive-daemon/src/orchestrator_task.rs`;
+- concurrency and subscriptions: `Scheduler` enforces `general.max_concurrent_sessions` (default
+  3) with a FIFO queue of `queued` sessions that start when a slot frees (terminal state, abort or
+  close), and prompt/resume of an inactive session are refused with a readable error when the
+  limit is full; role/subscription routing (`Planner`/`Reviewer` prefer active, coders spread
+  active/fallback by the documented threshold, manual `subscription` override) is routing metadata
+  only in v1 (no automatic model switch, spec §10); `state.snapshot` includes `counts` with
+  `queued`; `sessions.create` accepts an optional `subscription: "active"|"fallback"`.
+
+M5 (T18–T20) is implemented and all of its skeleton tests were promoted to the green suite; the
+remaining red specification skeletons (`#[ignore = "blocked by Tn"]`) are M6 (T21 shell tab, T22
+bar widget, T23 packaging, T24 release); next is M6.
 
 ## Documents
 
@@ -89,7 +139,7 @@ crates/
   hive-store/     SQLite schema, migrations, repositories, busy retry
   hive-pi/        pi RPC client: spawn, JSONL transport, commands/events, state mapping
   hive-ipc/       daemon <-> client protocol (JSONL, methods, events, seq)
-  hive-daemon/    hived binary: unix socket, pi supervisor, event stream, modules/notify
+  hive-daemon/    hived binary: unix socket, pi supervisor, event stream, modules/notify, orchestration/scheduler
   hive-cli/       hive-cli binary: scripts, bar widget, diagnostics
   hive-mod-api/   embeddable module contract (Module, Item, ActionSpec, registry)
   hive-mod-demo/  demo module for v1 (fixtures, dry-run, rate limit)

@@ -39,7 +39,6 @@ fn finish_round(orchestrator: &mut Orchestrator, session_ids: &[&str]) {
 /// Spec §3 UC-6 / T19: numbered task lines with optional indented bodies are the primary plan
 /// contract.
 #[test]
-#[ignore = "blocked by T19"]
 fn parse_numbered_plan_with_three_tasks_and_bodies() {
     let text = "Plan:\n\
         1. Fix parser\n\
@@ -76,7 +75,6 @@ fn parse_numbered_plan_with_three_tasks_and_bodies() {
 
 /// Spec §3 UC-6 / T19: text without a numbered list is rejected by the primary parser.
 #[test]
-#[ignore = "blocked by T19"]
 fn parse_plan_rejects_text_without_numbered_tasks() {
     assert_eq!(
         parse_plan("## Plan\n- fix parser\n- add tests\n"),
@@ -87,7 +85,6 @@ fn parse_plan_rejects_text_without_numbered_tasks() {
 
 /// Spec T19: fallback parsing accepts markdown headings and bullet lists and never panics.
 #[test]
-#[ignore = "blocked by T19"]
 fn parse_plan_fallback_parses_bullets_and_headings() {
     let bullets = parse_plan_fallback("- Fix parser\n* Add tests\n");
     assert_eq!(
@@ -134,7 +131,6 @@ fn parse_plan_fallback_parses_bullets_and_headings() {
 
 /// Spec §8.3 / T19: default pipeline limits.
 #[test]
-#[ignore = "blocked by T19"]
 fn default_config_matches_spec() {
     assert_eq!(
         OrchestratorConfig::default(),
@@ -147,7 +143,6 @@ fn default_config_matches_spec() {
 
 /// Spec §3 UC-6 mode B / T19: plan -> 3 coders -> review -> approve -> done.
 #[test]
-#[ignore = "blocked by T19"]
 fn happy_path_three_tasks_reaches_done() {
     let mut orchestrator = Orchestrator::new(OrchestratorConfig::default());
     orchestrator.start_planning();
@@ -191,7 +186,6 @@ fn happy_path_three_tasks_reaches_done() {
 
 /// Spec §3 UC-6 / T19: a failed coder does not abort the run; all tasks still reach review.
 #[test]
-#[ignore = "blocked by T19"]
 fn failed_coder_is_recorded_without_aborting() {
     let mut orchestrator = Orchestrator::new(OrchestratorConfig::default());
     orchestrator.start_planning();
@@ -225,7 +219,6 @@ fn failed_coder_is_recorded_without_aborting() {
 
 /// Spec §3 UC-6 / T19: two `REQUEST_CHANGES` rounds route fixes to the same coder sessions.
 #[test]
-#[ignore = "blocked by T19"]
 fn two_request_changes_rounds_reuse_coder_sessions() {
     let mut orchestrator = Orchestrator::new(OrchestratorConfig::default());
     orchestrator.start_planning();
@@ -290,7 +283,6 @@ fn two_request_changes_rounds_reuse_coder_sessions() {
 
 /// Spec §3 UC-6 / T19: exceeding `max_fix_rounds` fails the run.
 #[test]
-#[ignore = "blocked by T19"]
 fn third_request_changes_fails_with_max_fix_rounds_exceeded() {
     let mut orchestrator = Orchestrator::new(OrchestratorConfig::default());
     orchestrator.start_planning();

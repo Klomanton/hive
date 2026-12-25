@@ -19,13 +19,19 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hive_core::scheduling::{Scheduler, SchedulingConfig};
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsCache, Subscription};
 use hive_core::{Config, Paths, SessionId, SessionState, SessionSummary};
 use hive_ipc::{Event, IpcError};
+use hive_mod_api::Registry;
 use hive_store::Store;
 use tokio::sync::mpsc;
 
 use crate::logging::Logger;
+use crate::modules::{
+    builtin_registry, ActionQueue, EventPublisher, LogHook, ModuleCache, ModuleHost, SystemClock,
+    WriteHook, DEFAULT_TIMEOUT,
+};
 use crate::notify::{
     write_status_file, DaemonInfo, Notification, Notifier, NotifyEvent, StatusCounts, StatusFile,
     StatusSession, StatusSub, StatusSubs, StatusWriter,
@@ -144,6 +150,20 @@ pub(crate) struct EndedSession {
     pub ended_at: i64,
 }
 
+/// Spawn data kept for a session that the concurrency scheduler queued until a slot frees.
+///
+/// The subscription choice made by the scheduler is routing metadata only in v1: it is not
+/// persisted here because the daemon does not auto-switch the session model (ADR 8, spec §10).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingStart {
+    pub project_path: PathBuf,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub preset: Option<String>,
+    pub initial_prompt: Option<String>,
+}
+
 /// How long recently ended sessions stay in the bar status snapshot.
 pub(crate) const ENDED_SESSION_TTL_SECS: i64 = 600;
 /// Maximum number of recently ended sessions kept in the bar status snapshot.
@@ -167,8 +187,16 @@ pub struct Daemon {
     pub options: DaemonOptions,
     pub paths: Paths,
     pub config: Config,
-    pub store: Mutex<Store>,
+    pub store: Arc<Mutex<Store>>,
+    pub module_host: Arc<ModuleHost>,
+    pub module_cache: Arc<ModuleCache>,
+    pub action_queue: Mutex<ActionQueue>,
+    pub(crate) module_registry: Arc<Registry>,
     pub sessions: Mutex<HashMap<hive_core::SessionId, Arc<Session>>>,
+    pub scheduler: Mutex<Scheduler>,
+    pub(crate) pending_starts: Mutex<HashMap<SessionId, PendingStart>>,
+    /// Serializes claiming a queued session for spawn against closing it while still queued.
+    pub(crate) queued_start_gate: Mutex<()>,
     pub bus: Mutex<EventBus>,
     pub updates: mpsc::UnboundedSender<Update>,
     pub shutdown: tokio::sync::Notify,
@@ -178,6 +206,7 @@ pub struct Daemon {
     pub status_writer: Mutex<StatusWriter>,
     pub status_path: PathBuf,
     pub status_dirty: AtomicBool,
+    pub(crate) action_drain_active: AtomicBool,
     pub session_since: Mutex<HashMap<SessionId, i64>>,
     pub launched_from_ui: Mutex<HashSet<SessionId>>,
     pub subs_cache: Mutex<SubsCache>,
@@ -235,37 +264,105 @@ impl Daemon {
         };
         let notifier = Notifier::new(config.notifications.clone());
         let status_writer = StatusWriter::new(status_path.clone());
-        let store = hive_store::open_with_busy_retry(&paths.db_file)?;
+        let store = Arc::new(Mutex::new(hive_store::open_with_busy_retry(
+            &paths.db_file,
+        )?));
         let logger = Logger::new(&paths.logs_dir)?;
         let subs_cache = Mutex::new(SubsCache::new(Paths::expand_tilde(&config.pi.agent_dir)));
         let quota_log = Mutex::new(QuotaLog::default());
+        // Clamp 0 to 1: a limit of zero would queue every session forever and deadlock all runs.
+        let max_concurrent = config.general.max_concurrent_sessions.max(1);
+        let scheduler = Mutex::new(Scheduler::new(SchedulingConfig { max_concurrent }));
+        let pending_starts = Mutex::new(HashMap::new());
         let (updates, updates_rx) = mpsc::unbounded_channel();
         let (worker_tx, worker_rx) = std_mpsc::channel();
-        let daemon = Arc::new(Self {
-            options,
-            paths,
-            config,
-            store: Mutex::new(store),
-            sessions: Mutex::new(HashMap::new()),
-            bus: Mutex::new(EventBus::new()),
-            updates,
-            shutdown: tokio::sync::Notify::new(),
-            logger,
-            started_at: hive_core::domain::now_unix(),
-            notifier: Mutex::new(notifier),
-            status_writer: Mutex::new(status_writer),
-            status_path,
-            status_dirty: AtomicBool::new(false),
-            session_since: Mutex::new(HashMap::new()),
-            launched_from_ui: Mutex::new(HashSet::new()),
-            subs_cache,
-            quota_log,
-            ended_sessions: Mutex::new(HashMap::new()),
-            worker: Worker {
-                sender: Mutex::new(Some(worker_tx)),
-                handle: Mutex::new(None),
-            },
+        let module_registry = builtin_registry();
+        let enabled_modules = config.modules.enabled.clone();
+        let daemon = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let publisher_weak = weak.clone();
+            let publisher: EventPublisher =
+                Arc::new(move |event: &str, data: serde_json::Value| {
+                    if let Some(daemon) = publisher_weak.upgrade() {
+                        daemon.publish(event, data);
+                    }
+                });
+            let module_host = Arc::new(
+                ModuleHost::new(Arc::clone(&module_registry))
+                    .with_publisher(publisher)
+                    .with_store(Arc::clone(&store))
+                    .with_enabled(enabled_modules),
+            );
+            let module_cache = Arc::new(ModuleCache::new(Arc::clone(&store)));
+            let write_weak = weak.clone();
+            let write_hook: WriteHook = Arc::new(move |module_id: &str| {
+                if let Some(daemon) = write_weak.upgrade() {
+                    match daemon.module_cache.invalidate(module_id) {
+                        Ok(()) => {
+                            daemon.publish(
+                                hive_ipc::event_names::MODULES_ITEMS_UPDATED,
+                                serde_json::json!({
+                                    "module": module_id,
+                                    "invalidated": true,
+                                }),
+                            );
+                        }
+                        Err(err) => daemon.log(
+                            "warn",
+                            &format!("cannot invalidate module cache for `{module_id}`: {err}"),
+                        ),
+                    }
+                }
+            });
+            let log_weak = weak.clone();
+            let log_hook: LogHook = Arc::new(move |level: &str, message: &str| {
+                if let Some(daemon) = log_weak.upgrade() {
+                    daemon.log(level, message);
+                }
+            });
+            let action_queue = Mutex::new(
+                ActionQueue::new(
+                    Arc::clone(&store),
+                    Arc::clone(&module_host),
+                    Arc::new(SystemClock),
+                )
+                .with_write_hook(write_hook)
+                .with_logger(log_hook),
+            );
+            Self {
+                options,
+                paths,
+                config,
+                store: Arc::clone(&store),
+                module_host,
+                module_cache,
+                action_queue,
+                module_registry,
+                sessions: Mutex::new(HashMap::new()),
+                scheduler,
+                pending_starts,
+                queued_start_gate: Mutex::new(()),
+                bus: Mutex::new(EventBus::new()),
+                updates,
+                shutdown: tokio::sync::Notify::new(),
+                logger,
+                started_at: hive_core::domain::now_unix(),
+                notifier: Mutex::new(notifier),
+                status_writer: Mutex::new(status_writer),
+                status_path,
+                status_dirty: AtomicBool::new(false),
+                action_drain_active: AtomicBool::new(false),
+                session_since: Mutex::new(HashMap::new()),
+                launched_from_ui: Mutex::new(HashSet::new()),
+                subs_cache,
+                quota_log,
+                ended_sessions: Mutex::new(HashMap::new()),
+                worker: Worker {
+                    sender: Mutex::new(Some(worker_tx)),
+                    handle: Mutex::new(None),
+                },
+            }
         });
+        apply_module_config(&daemon);
         let worker_daemon = Arc::downgrade(&daemon);
         let worker_handle = std::thread::Builder::new()
             .name("hive-worker".to_owned())
@@ -484,6 +581,42 @@ impl Daemon {
                 self.log("warn", &format!("status.json write failed: {err}"));
                 false
             }
+        }
+    }
+}
+
+/// Applies `[modules.<id>]` sections from the parsed config file to enabled modules.
+///
+/// A rejected config is logged and recorded as the module's last error; the daemon keeps
+/// starting so sessions remain available.
+fn apply_module_config(daemon: &Daemon) {
+    let Ok(text) = std::fs::read_to_string(&daemon.paths.config_file) else {
+        return;
+    };
+    let Ok(root) = text.parse::<toml::Value>() else {
+        return;
+    };
+    let Some(modules) = root.get("modules").and_then(toml::Value::as_table) else {
+        return;
+    };
+    for id in daemon.module_registry.ids() {
+        if !daemon
+            .config
+            .modules
+            .enabled
+            .iter()
+            .any(|enabled| enabled == &id)
+        {
+            continue;
+        }
+        let Some(section) = modules.get(&id) else {
+            continue;
+        };
+        if let Err(err) = daemon
+            .module_host
+            .call_configure(&id, section, DEFAULT_TIMEOUT)
+        {
+            daemon.log("warn", &format!("module `{id}` config rejected: {err}"));
         }
     }
 }

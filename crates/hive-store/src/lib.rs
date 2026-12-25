@@ -198,6 +198,10 @@ impl Store {
         modules::module_items_fetched_at(&self.conn, module)
     }
 
+    pub fn clear_module_items(&self, module: &str) -> Result<(), StoreError> {
+        modules::clear_module_items(&self.conn, module)
+    }
+
     pub fn record_module_action(&self, action: &NewModuleAction) -> Result<i64, StoreError> {
         modules::record_module_action(&self.conn, action)
     }

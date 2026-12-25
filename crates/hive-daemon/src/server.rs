@@ -6,18 +6,22 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hive_core::domain::now_unix;
+use hive_core::scheduling::{Decision, Role, SessionRequest, SubscriptionChoice};
+use hive_core::subs::load_from_agent_dir;
 use hive_core::{Project, SessionId, SessionState, SessionSummary};
 use hive_ipc::event_names;
 use hive_ipc::{
     decode_line, encode_line, is_known_method, HelloResult, IpcError, Request, Response,
-    METHOD_DAEMON_SHUTDOWN, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_NOTIFY_TEST,
-    METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT,
-    METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_FOLLOW_UP, METHOD_SESSIONS_LIST,
-    METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RENAME,
-    METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING,
-    METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS,
-    PROTOCOL_VERSION,
+    METHOD_DAEMON_SHUTDOWN, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_MODULES_ACT,
+    METHOD_MODULES_CONFIGURE, METHOD_MODULES_ITEM, METHOD_MODULES_ITEMS, METHOD_MODULES_LIST,
+    METHOD_NOTIFY_TEST, METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE,
+    METHOD_SESSIONS_ABORT, METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE,
+    METHOD_SESSIONS_FOLLOW_UP, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES,
+    METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RENAME, METHOD_SESSIONS_RESUME,
+    METHOD_SESSIONS_SET_MODEL, METHOD_SESSIONS_SET_THINKING, METHOD_SESSIONS_STEER,
+    METHOD_SESSIONS_UI_RESPONSE, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
 };
+use hive_mod_api::{Filter, Health, ItemDetail, ModuleError};
 use hive_pi::state::is_quota_error;
 use hive_pi::ui::ExtensionUiResponse;
 use hive_pi::ui_bridge::{safe_log_line, SubmitOutcome};
@@ -30,10 +34,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::modules::{QueueOutcome, QueuedAction, DEFAULT_TIMEOUT};
+use crate::notify::StatusCounts;
 use crate::subs::PiAuthCheck;
 use crate::supervisor::{self, Session, Update};
 use crate::{
-    lock, Daemon, DaemonError, DaemonOptions, EndedSession, ENDED_SESSIONS_CAP,
+    lock, Daemon, DaemonError, DaemonOptions, EndedSession, PendingStart, ENDED_SESSIONS_CAP,
     ENDED_SESSION_TTL_SECS,
 };
 
@@ -145,10 +151,36 @@ async fn status_loop(daemon: Arc<Daemon>) {
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     loop {
         interval.tick().await;
+        drain_due_actions(&daemon);
         if daemon.status_dirty.load(Ordering::Acquire) {
             daemon.request_status_flush();
         }
     }
+}
+
+struct DrainGuard(Arc<Daemon>);
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.0.action_drain_active.store(false, Ordering::Release);
+    }
+}
+
+fn drain_due_actions(daemon: &Arc<Daemon>) {
+    let now_ms = now_unix_ms();
+    let due = {
+        let queue = lock(&daemon.action_queue);
+        queue.pending_len() > 0 && queue.next_eligible_ms().is_none_or(|at| at <= now_ms)
+    };
+    if !due || daemon.action_drain_active.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || {
+        let guard = DrainGuard(daemon);
+        let now_ms = now_unix_ms();
+        let _ = lock(&guard.0.action_queue).drain(now_ms);
+    });
 }
 
 async fn consume_updates(daemon: Arc<Daemon>, mut rx: mpsc::UnboundedReceiver<Update>) {
@@ -202,7 +234,7 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
         PiEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,
-            ..
+            args,
         } => {
             daemon.publish(
                 event_names::SESSION_TOOL,
@@ -211,14 +243,16 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
                     "tool_call_id": tool_call_id,
                     "tool_name": tool_name,
                     "phase": "start",
+                    "args": args,
                 }),
             );
         }
         PiEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
+            result,
             is_error,
-            ..
+            duration_ms,
         } => {
             daemon.publish(
                 event_names::SESSION_TOOL,
@@ -228,6 +262,8 @@ fn on_pi_event(daemon: &Arc<Daemon>, session_id: &SessionId, event: PiEvent) {
                     "tool_name": tool_name,
                     "phase": "end",
                     "is_error": is_error,
+                    "result": result,
+                    "duration_ms": duration_ms,
                 }),
             );
         }
@@ -503,12 +539,18 @@ fn persist_state(
     }
 }
 
-fn publish_state(daemon: &Daemon, session_id: &SessionId, state: SessionState) {
+fn publish_state(daemon: &Arc<Daemon>, session_id: &SessionId, state: SessionState) {
     daemon.publish(
         event_names::SESSION_STATE,
         json!({"session_id": session_id.as_str(), "state": state.as_str()}),
     );
     daemon.record_state_transition(session_id, state);
+    // Every terminal transition releases its concurrency slot here, regardless of which path
+    // (pi event, abort, close, prompt/resume error) produced it. `Scheduler::on_finished`
+    // ignores ids that no longer hold a slot, so repeated terminal publishes are harmless.
+    if state.is_terminal() {
+        release_slot_and_maybe_start_next(daemon, session_id);
+    }
 }
 
 // -- connection loop ------------------------------------------------------------------------
@@ -667,6 +709,11 @@ async fn handle_method(
         METHOD_STATE_SNAPSHOT => Ok(state_snapshot(daemon)?.into()),
         METHOD_EVENTS_SUBSCRIBE => events_subscribe(daemon, request),
         METHOD_SUBS_STATUS => Ok(subs_status(daemon, request).await?.into()),
+        METHOD_MODULES_LIST => Ok(modules_list(daemon).await?.into()),
+        METHOD_MODULES_ITEMS => Ok(modules_items(daemon, request).await?.into()),
+        METHOD_MODULES_ITEM => Ok(modules_item(daemon, request).await?.into()),
+        METHOD_MODULES_ACT => Ok(modules_act(daemon, request).await?.into()),
+        METHOD_MODULES_CONFIGURE => Ok(modules_configure(daemon, request).await?.into()),
         METHOD_NOTIFY_TEST => Ok(crate::notify_test(daemon).into()),
         METHOD_DAEMON_SHUTDOWN => Ok(json!({}).into()),
         other => {
@@ -719,6 +766,8 @@ struct CreateParams {
     initial_prompt: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    subscription: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -812,10 +861,18 @@ fn internal(err: impl std::fmt::Display) -> IpcError {
 }
 
 fn live_session(daemon: &Arc<Daemon>, id: &str) -> Result<Arc<Session>, IpcError> {
-    lock(&daemon.sessions)
-        .get(&SessionId::new(id))
-        .cloned()
-        .ok_or_else(|| IpcError::not_found(format!("session `{id}` is not running")))
+    let session_id = SessionId::new(id);
+    if let Some(session) = lock(&daemon.sessions).get(&session_id).cloned() {
+        return Ok(session);
+    }
+    if lock(&daemon.pending_starts).contains_key(&session_id) {
+        return Err(IpcError::invalid_request(format!(
+            "session `{id}` is queued and has not started yet"
+        )));
+    }
+    Err(IpcError::not_found(format!(
+        "session `{id}` is not running"
+    )))
 }
 
 fn summary_json(daemon: &Arc<Daemon>, id: &SessionId) -> Result<Value, IpcError> {
@@ -823,6 +880,260 @@ fn summary_json(daemon: &Arc<Daemon>, id: &SessionId) -> Result<Value, IpcError>
         Some(summary) => serde_json::to_value(&summary).map_err(internal),
         None => Err(IpcError::not_found(format!("session `{id}` not found"))),
     }
+}
+
+// -- modules --------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ModuleItemsParams {
+    module: String,
+    #[serde(default)]
+    filter: Option<Filter>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
+struct ModuleItemParams {
+    module: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ModuleConfigureParams {
+    module: String,
+    config: Value,
+}
+
+fn module_error_ipc(error: ModuleError) -> IpcError {
+    match error {
+        ModuleError::NotFound(message) => IpcError::not_found(message),
+        ModuleError::Invalid(message) => IpcError::invalid_request(message),
+        ModuleError::Rejected(message) => IpcError::new(hive_ipc::ErrorCode::Conflict, message),
+        ModuleError::Unavailable(message) if message.contains("timed out") => {
+            IpcError::new(hive_ipc::ErrorCode::Timeout, message)
+        }
+        ModuleError::Unavailable(message) | ModuleError::Failed(message) => {
+            IpcError::new(hive_ipc::ErrorCode::Internal, message)
+        }
+    }
+}
+
+async fn modules_list(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || modules_list_sync(&daemon))
+        .await
+        .map_err(|err| internal(format!("modules.list task failed: {err}")))?
+}
+
+fn modules_list_sync(daemon: &Daemon) -> Result<Value, IpcError> {
+    let mut modules = Vec::new();
+    for info in daemon.module_host.list() {
+        let capabilities = daemon
+            .module_registry
+            .get(&info.id)
+            .map(|module| {
+                let capabilities = module.capabilities();
+                json!({
+                    "items": capabilities.items,
+                    "actions": capabilities.actions,
+                    "refresh": capabilities.refresh,
+                })
+            })
+            .unwrap_or_else(|| json!({"items": false, "actions": false, "refresh": false}));
+        let health = match info.health {
+            Health::Ready => json!("Ready"),
+            Health::Unavailable(reason) => json!({"Unavailable": reason}),
+        };
+        modules.push(json!({
+            "id": info.id,
+            "version": info.version,
+            "display_name": info.display_name,
+            "enabled": info.enabled,
+            "capabilities": capabilities,
+            "health": health,
+            "last_error": info.last_error,
+        }));
+    }
+    Ok(Value::Array(modules))
+}
+
+async fn modules_items(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: ModuleItemsParams = parse_params(request)?;
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || modules_items_sync(&daemon, params))
+        .await
+        .map_err(|err| internal(format!("modules.items task failed: {err}")))?
+}
+
+fn modules_items_sync(daemon: &Daemon, params: ModuleItemsParams) -> Result<Value, IpcError> {
+    let filter = params.filter.unwrap_or_default();
+    let now = now_unix();
+    let lookup = if params.refresh {
+        daemon
+            .module_cache
+            .refresh_or_stale(&daemon.module_host, &params.module, &filter, now)
+            .map_err(module_error_ipc)?
+    } else {
+        daemon
+            .module_cache
+            .items_or_fetch(&daemon.module_host, &params.module, &filter, now)
+            .map_err(module_error_ipc)?
+    };
+    let items = serde_json::to_value(&lookup.items).map_err(internal)?;
+    let error = lookup.error.as_ref().map(ToString::to_string);
+    daemon.publish(
+        event_names::MODULES_ITEMS_UPDATED,
+        json!({
+            "module": &params.module,
+            "count": lookup.items.len(),
+            "stale": lookup.stale,
+        }),
+    );
+    Ok(json!({
+        "module": &params.module,
+        "items": items,
+        "from_cache": lookup.from_cache,
+        "stale": lookup.stale,
+        "error": error,
+    }))
+}
+
+async fn modules_item(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: ModuleItemParams = parse_params(request)?;
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || modules_item_sync(&daemon, params))
+        .await
+        .map_err(|err| internal(format!("modules.item task failed: {err}")))?
+}
+
+fn modules_item_sync(daemon: &Daemon, params: ModuleItemParams) -> Result<Value, IpcError> {
+    let detail = daemon
+        .module_host
+        .call_describe(&params.module, &params.id, DEFAULT_TIMEOUT)
+        .map_err(module_error_ipc)?;
+    let actions = daemon
+        .module_host
+        .call_actions(&params.module, &detail.item, DEFAULT_TIMEOUT)
+        .map_err(module_error_ipc)?;
+    let detail = ItemDetail { actions, ..detail };
+    serde_json::to_value(detail).map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct ModuleActParams {
+    module: String,
+    id: String,
+    action: String,
+    #[serde(default)]
+    payload: Option<Value>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn action_outcome_json(outcome: &QueueOutcome) -> Result<Value, IpcError> {
+    let status = if outcome.queued {
+        "queued"
+    } else {
+        outcome.status.as_str()
+    };
+    let result = outcome
+        .result
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(internal)?;
+    Ok(json!({
+        "module": outcome.module,
+        "id": outcome.item_id,
+        "item_id": outcome.item_id,
+        "action": outcome.action,
+        "status": status,
+        "queued": outcome.queued,
+        "audit_id": outcome.audit_id,
+        "result": result,
+        "error": outcome.error,
+    }))
+}
+
+async fn modules_act(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: ModuleActParams = parse_params(request)?;
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || modules_act_sync(&daemon, params))
+        .await
+        .map_err(|err| internal(format!("modules.act task failed: {err}")))?
+}
+
+fn modules_act_sync(daemon: &Daemon, params: ModuleActParams) -> Result<Value, IpcError> {
+    let mut payload = match params.payload {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(IpcError::invalid_request(format!(
+                "modules.act `payload` must be a JSON object, got {other}"
+            )))
+        }
+    };
+    for field in ["item_id", "itemId"] {
+        if let Some(value) = payload.get(field) {
+            match value.as_str() {
+                Some(item_id) if item_id == params.id => {}
+                Some(item_id) => {
+                    return Err(IpcError::invalid_request(format!(
+                        "modules.act payload `{field}` (`{item_id}`) does not match request `id` (`{}`)",
+                        params.id
+                    )));
+                }
+                None => {
+                    return Err(IpcError::invalid_request(format!(
+                        "modules.act payload `{field}` must be a string matching request `id`"
+                    )));
+                }
+            }
+        }
+    }
+    payload.insert("item_id".to_owned(), Value::String(params.id.clone()));
+    let queued = QueuedAction::new(
+        params.module,
+        params.id,
+        params.action,
+        Value::Object(payload),
+        params.dry_run,
+    );
+
+    let mut queue = lock(&daemon.action_queue);
+    let now_ms = now_unix_ms();
+    let _ = queue.drain(now_ms);
+    let submitted = queue.submit(queued).map_err(module_error_ipc)?;
+    if !submitted.queued {
+        return action_outcome_json(&submitted);
+    }
+    let outcomes = queue.drain(now_ms);
+    match outcomes.into_iter().next() {
+        Some(outcome) => action_outcome_json(&outcome),
+        None => action_outcome_json(&submitted),
+    }
+}
+
+async fn modules_configure(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: ModuleConfigureParams = parse_params(request)?;
+    let daemon = Arc::clone(daemon);
+    tokio::task::spawn_blocking(move || modules_configure_sync(&daemon, params))
+        .await
+        .map_err(|err| internal(format!("modules.configure task failed: {err}")))?
+}
+
+fn modules_configure_sync(
+    daemon: &Daemon,
+    params: ModuleConfigureParams,
+) -> Result<Value, IpcError> {
+    let config: toml::Value = serde_json::from_value(params.config)
+        .map_err(|err| IpcError::invalid_request(format!("invalid module config: {err}")))?;
+    daemon
+        .module_host
+        .call_configure(&params.module, &config, DEFAULT_TIMEOUT)
+        .map_err(module_error_ipc)?;
+    Ok(json!({}))
 }
 
 // -- projects -------------------------------------------------------------------------------
@@ -900,8 +1211,224 @@ fn sessions_list(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcEr
     serde_json::to_value(&sessions).map_err(internal)
 }
 
+/// Parses the optional per-session subscription override: `"active"` or `"fallback"`.
+fn parse_subscription_override(
+    value: Option<&str>,
+) -> Result<Option<SubscriptionChoice>, IpcError> {
+    match value {
+        None => Ok(None),
+        Some("active") => Ok(Some(SubscriptionChoice::Active)),
+        Some("fallback") => Ok(Some(SubscriptionChoice::Fallback)),
+        Some(other) => Err(IpcError::invalid_request(format!(
+            "invalid `subscription` `{other}`: expected `active` or `fallback`"
+        ))),
+    }
+}
+
+/// Role of a new session in the concurrency scheduler: planner presets are `Planner`.
+fn session_role(preset: Option<&str>) -> Role {
+    match preset {
+        Some("planner") | Some("planner-zai") => Role::Planner,
+        _ => Role::Coder,
+    }
+}
+
+/// Subscription availability flags `(active_available, fallback_available)` for the scheduler.
+///
+/// Policy: unknown or missing subscription information defaults to available so a first run
+/// without `~/.pi/agent` never blocks sessions. A subscription is treated as unavailable only
+/// when it is positively known (the pi agent files name its provider) and the daemon quota log
+/// has a recent quota error for that provider. In v1 the scheduler's choice is routing metadata
+/// only: the daemon does not auto-switch the session model (ADR 8, spec §10).
+fn subscription_availability(daemon: &Daemon, now: i64) -> (bool, bool) {
+    let agent_dir = hive_core::Paths::expand_tilde(&daemon.config.pi.agent_dir);
+    let subs = load_from_agent_dir(&agent_dir);
+    let quota = lock(&daemon.quota_log);
+    let available = |subscription: Option<&hive_core::subs::Subscription>| match subscription {
+        Some(subscription) => !quota.has_recent_quota_error(&subscription.provider, now),
+        None => true,
+    };
+    (
+        available(subs.active.as_ref()),
+        available(subs.fallback.as_ref()),
+    )
+}
+
+fn pi_binary(daemon: &Daemon) -> PathBuf {
+    daemon
+        .options
+        .pi_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&daemon.config.pi.binary))
+}
+
+fn pi_extra_args(daemon: &Daemon) -> Vec<String> {
+    if daemon.options.pi_extra_args.is_empty() {
+        daemon.config.pi.extra_args.clone()
+    } else {
+        daemon.options.pi_extra_args.clone()
+    }
+}
+
+/// Releases the concurrency slot held by `finished_id` and starts the next queued session.
+///
+/// Skipped queue entries (cancelled or closed while queued, so they have no pending spawn data)
+/// are released in turn so the slot passes on to the next queued request.
+fn release_slot_and_maybe_start_next(daemon: &Arc<Daemon>, finished_id: &SessionId) {
+    let mut releasing = finished_id.clone();
+    loop {
+        let Some(start) = lock(&daemon.scheduler).on_finished(&releasing) else {
+            break;
+        };
+        let start_id = start.id;
+        let Some(pending) = lock(&daemon.pending_starts).remove(&start_id) else {
+            // No spawn data: the session was closed while queued; keep draining.
+            releasing = start_id;
+            continue;
+        };
+        let daemon = Arc::clone(daemon);
+        tokio::spawn(async move {
+            if let Err(err) = start_queued_session(&daemon, &start_id, pending).await {
+                daemon.log(
+                    "warn",
+                    &format!("cannot start queued session {}: {err}", start_id.as_str()),
+                );
+            }
+        });
+        break;
+    }
+}
+
+/// Spawns a previously queued session and runs the same handshake and initial prompt sequence
+/// as a fresh `sessions.create`, moving it `Queued -> Starting -> Idle -> Running`.
+///
+/// Re-reads the store row before touching anything: the session may have been closed (or
+/// otherwise cancelled) after the scheduler granted it a slot, in which case the slot is
+/// released again and nothing is spawned. The check and `Starting` transition run under
+/// `queued_start_gate`, which `sessions_close` also takes, so a closed queued session is never
+/// spawned afterwards.
+async fn start_queued_session(
+    daemon: &Arc<Daemon>,
+    id: &SessionId,
+    pending: PendingStart,
+) -> Result<(), String> {
+    let session = {
+        let gate = lock(&daemon.queued_start_gate);
+        let stored = {
+            let store = lock(&daemon.store);
+            store.session(id)
+        };
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(err) => {
+                let message = format!("cannot read queued session state: {err}");
+                persist_state(daemon, id, SessionState::Error, Some(&message));
+                publish_state(daemon, id, SessionState::Error);
+                return Err(message);
+            }
+        };
+        if !stored.is_some_and(|summary| summary.state == SessionState::Queued) {
+            // Closed or cancelled while queued: never spawn pi and pass the granted slot on.
+            drop(gate);
+            release_slot_and_maybe_start_next(daemon, id);
+            return Ok(());
+        }
+        persist_state(daemon, id, SessionState::Starting, None);
+        publish_state(daemon, id, SessionState::Starting);
+
+        let spawn_options = SpawnOptions {
+            binary: pi_binary(daemon),
+            cwd: pending.project_path,
+            session_id: Some(id.as_str().to_owned()),
+            session_file: None,
+            name: pending.name,
+            model: pending.model,
+            provider: None,
+            thinking: pending.thinking,
+            preset: pending.preset,
+            session_dir: None,
+            extra_args: pi_extra_args(daemon),
+        };
+        let session = match supervisor::start(id.clone(), &spawn_options, daemon.updates.clone()) {
+            Ok(session) => session,
+            Err(err) => {
+                let message = format!("cannot spawn pi: {err}");
+                persist_state(daemon, id, SessionState::Error, Some(&message));
+                publish_state(daemon, id, SessionState::Error);
+                return Err(message);
+            }
+        };
+        lock(&daemon.launched_from_ui).insert(id.clone());
+        lock(&daemon.ended_sessions).remove(id);
+        lock(&daemon.sessions).insert(id.clone(), Arc::clone(&session));
+        session
+    };
+
+    let handshake = match session.request(Command::GetState, PI_REQUEST_TIMEOUT).await {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            let message = format!("pi did not answer get_state: {err}");
+            session.set_state(SessionState::Error);
+            persist_state(daemon, id, SessionState::Error, Some(&message));
+            publish_state(daemon, id, SessionState::Error);
+            return Err(message);
+        }
+    };
+    let handshake_saved = {
+        let store = lock(&daemon.store);
+        match store.session(id) {
+            Ok(Some(mut summary)) => {
+                summary.pi_session_id = handshake
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                summary.pi_session_file = handshake
+                    .get("sessionFile")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                summary.state = SessionState::Idle;
+                summary.updated_at = now_unix();
+                store
+                    .update_session(&summary)
+                    .map_err(|err| err.to_string())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+    if let Err(err) = handshake_saved {
+        let message = format!("cannot persist queued session handshake: {err}");
+        session.set_state(SessionState::Error);
+        persist_state(daemon, id, SessionState::Error, Some(&message));
+        publish_state(daemon, id, SessionState::Error);
+        return Err(message);
+    }
+    if session.set_state(SessionState::Idle) {
+        publish_state(daemon, id, SessionState::Idle);
+    }
+
+    if let Some(prompt) = pending.initial_prompt.filter(|text| !text.is_empty()) {
+        if session.set_state(SessionState::Running) {
+            persist_state(daemon, id, SessionState::Running, None);
+            publish_state(daemon, id, SessionState::Running);
+        }
+        if let Err(err) = session
+            .request(Command::prompt(prompt), PI_REQUEST_TIMEOUT)
+            .await
+        {
+            let message = format!("pi rejected prompt: {err}");
+            session.set_state(SessionState::Error);
+            persist_state(daemon, id, SessionState::Error, Some(&message));
+            publish_state(daemon, id, SessionState::Error);
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
 async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
     let params: CreateParams = parse_params(request)?;
+    let override_choice = parse_subscription_override(params.subscription.as_deref())?;
     let project_path = hive_core::Paths::expand_tilde(&params.project);
     if !project_path.is_dir() {
         return Err(IpcError::invalid_request(format!(
@@ -935,12 +1462,32 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
 
     let model = params
         .model
+        .clone()
         .unwrap_or_else(|| daemon.config.general.default_model.clone());
     let thinking = params
         .thinking
+        .clone()
         .unwrap_or_else(|| daemon.config.general.default_thinking.clone());
     let id = new_session_id();
-    lock(&daemon.launched_from_ui).insert(id.clone());
+
+    let role = session_role(params.preset.as_deref());
+    let (active_available, fallback_available) = subscription_availability(daemon, now);
+    let decision = lock(&daemon.scheduler).submit(
+        SessionRequest {
+            id: id.clone(),
+            role,
+            override_choice,
+        },
+        active_available,
+        fallback_available,
+    );
+
+    let queued = matches!(decision, Decision::Queue);
+    let state = if queued {
+        SessionState::Queued
+    } else {
+        SessionState::Starting
+    };
     let summary = SessionSummary {
         id: id.clone(),
         project_path: project_path.clone(),
@@ -948,7 +1495,7 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
         preset: params.preset.clone(),
         model: Some(model.clone()),
         thinking: Some(thinking.clone()),
-        state: SessionState::Starting,
+        state,
         pi_session_id: None,
         pi_session_file: None,
         created_at: now,
@@ -956,45 +1503,74 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
         ended_at: None,
         last_error: None,
     };
-    {
+    let inserted = {
         let store = lock(&daemon.store);
-        store.insert_session(&summary).map_err(internal)?;
-        let _ = store.touch_project(&project_path_str, now);
+        let result = store.insert_session(&summary).map_err(internal);
+        if result.is_ok() {
+            let _ = store.touch_project(&project_path_str, now);
+        }
+        result
+    };
+    if let Err(err) = inserted {
+        if queued {
+            lock(&daemon.scheduler).cancel(&id);
+        } else {
+            release_slot_and_maybe_start_next(daemon, &id);
+        }
+        return Err(err);
     }
     daemon.publish(event_names::SESSIONS_CREATED, json!({"session": summary}));
 
-    let binary = daemon
-        .options
-        .pi_bin
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&daemon.config.pi.binary));
-    let extra_args = if daemon.options.pi_extra_args.is_empty() {
-        daemon.config.pi.extra_args.clone()
-    } else {
-        daemon.options.pi_extra_args.clone()
-    };
+    if queued {
+        lock(&daemon.pending_starts).insert(
+            id.clone(),
+            PendingStart {
+                project_path,
+                name: params.name,
+                model: Some(model),
+                thinking: Some(thinking),
+                preset: params.preset,
+                initial_prompt: params.initial_prompt,
+            },
+        );
+        publish_state(daemon, &id, SessionState::Queued);
+        return summary_json(daemon, &id);
+    }
+
+    lock(&daemon.launched_from_ui).insert(id.clone());
     let spawn_options = SpawnOptions {
-        binary,
+        binary: pi_binary(daemon),
         cwd: project_path,
         session_id: Some(id.as_str().to_owned()),
         session_file: None,
-        name: params.name.clone(),
+        name: params.name,
         model: Some(model),
         provider: None,
         thinking: Some(thinking),
-        preset: params.preset.clone(),
+        preset: params.preset,
         session_dir: None,
-        extra_args,
+        extra_args: pi_extra_args(daemon),
     };
-    let session = supervisor::start(id.clone(), &spawn_options, daemon.updates.clone())
-        .map_err(|err| internal(format!("cannot spawn pi: {err}")))?;
+    let session = match supervisor::start(id.clone(), &spawn_options, daemon.updates.clone()) {
+        Ok(session) => session,
+        Err(err) => {
+            release_slot_and_maybe_start_next(daemon, &id);
+            return Err(internal(format!("cannot spawn pi: {err}")));
+        }
+    };
     lock(&daemon.sessions).insert(id.clone(), Arc::clone(&session));
     publish_state(daemon, &id, SessionState::Starting);
 
-    let handshake = session
-        .request(Command::GetState, PI_REQUEST_TIMEOUT)
-        .await
-        .map_err(|err| internal(format!("pi did not answer get_state: {err}")))?;
+    let handshake = match session.request(Command::GetState, PI_REQUEST_TIMEOUT).await {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            let message = format!("pi did not answer get_state: {err}");
+            session.set_state(SessionState::Error);
+            persist_state(daemon, &id, SessionState::Error, Some(&message));
+            publish_state(daemon, &id, SessionState::Error);
+            return Err(internal(message));
+        }
+    };
     {
         let store = lock(&daemon.store);
         if let Ok(Some(mut summary)) = store.session(&id) {
@@ -1061,20 +1637,42 @@ async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
     if lock(&daemon.sessions).contains_key(&summary.id) {
         return summary_json(daemon, &summary.id);
     }
-
-    let binary = daemon
-        .options
-        .pi_bin
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&daemon.config.pi.binary));
-    let extra_args = if daemon.options.pi_extra_args.is_empty() {
-        daemon.config.pi.extra_args.clone()
+    // Resume obeys the same concurrency limit as `sessions.create`: the resumed session must
+    // hold a scheduler slot before pi is spawned, otherwise it could push the number of running
+    // sessions over `max_concurrent_sessions`. If it is not already active, clear any stale
+    // queue bookkeeping for it and submit it now; when no slot is available return a readable
+    // error and leave the stored row untouched.
+    if !lock(&daemon.scheduler).is_active(&summary.id) {
+        lock(&daemon.pending_starts).remove(&summary.id);
+        lock(&daemon.scheduler).cancel(&summary.id);
+        let role = session_role(summary.preset.as_deref());
+        let now = now_unix();
+        let (active_available, fallback_available) = subscription_availability(daemon, now);
+        let decision = lock(&daemon.scheduler).submit(
+            SessionRequest {
+                id: summary.id.clone(),
+                role,
+                override_choice: None,
+            },
+            active_available,
+            fallback_available,
+        );
+        match decision {
+            Decision::Start(_) => {}
+            Decision::Queue => {
+                lock(&daemon.scheduler).cancel(&summary.id);
+                return Err(IpcError::invalid_request(
+                    "concurrency limit reached: cannot resume session while the limit is full; retry later",
+                ));
+            }
+        }
     } else {
-        daemon.options.pi_extra_args.clone()
-    };
+        lock(&daemon.pending_starts).remove(&summary.id);
+    }
+
     let (provider, _model_id) = split_model(summary.model.as_deref());
     let spawn_options = SpawnOptions {
-        binary,
+        binary: pi_binary(daemon),
         cwd: summary.project_path.clone(),
         session_id: Some(summary.id.as_str().to_owned()),
         session_file: summary.pi_session_file.clone(),
@@ -1084,10 +1682,16 @@ async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
         thinking: summary.thinking.clone(),
         preset: summary.preset.clone(),
         session_dir: None,
-        extra_args,
+        extra_args: pi_extra_args(daemon),
     };
-    let session = supervisor::start(summary.id.clone(), &spawn_options, daemon.updates.clone())
-        .map_err(|err| internal(format!("cannot spawn pi: {err}")))?;
+    let session =
+        match supervisor::start(summary.id.clone(), &spawn_options, daemon.updates.clone()) {
+            Ok(session) => session,
+            Err(err) => {
+                release_slot_and_maybe_start_next(daemon, &summary.id);
+                return Err(internal(format!("cannot spawn pi: {err}")));
+            }
+        };
     lock(&daemon.launched_from_ui).insert(summary.id.clone());
     lock(&daemon.ended_sessions).remove(&summary.id);
     lock(&daemon.sessions).insert(summary.id.clone(), Arc::clone(&session));
@@ -1095,10 +1699,16 @@ async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
         publish_state(daemon, &summary.id, SessionState::Starting);
     }
 
-    let handshake = session
-        .request(Command::GetState, PI_REQUEST_TIMEOUT)
-        .await
-        .map_err(|err| internal(format!("pi did not answer get_state: {err}")))?;
+    let handshake = match session.request(Command::GetState, PI_REQUEST_TIMEOUT).await {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            let message = format!("pi did not answer get_state: {err}");
+            session.set_state(SessionState::Error);
+            persist_state(daemon, &summary.id, SessionState::Error, Some(&message));
+            publish_state(daemon, &summary.id, SessionState::Error);
+            return Err(internal(message));
+        }
+    };
     {
         let store = lock(&daemon.store);
         let _ = store.update_session_state(&summary.id, SessionState::Idle, now_unix());
@@ -1131,6 +1741,35 @@ async fn sessions_prompt(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
     }
     let session = live_session(daemon, &params.session_id)?;
     let id = SessionId::new(params.session_id.clone());
+    if !lock(&daemon.scheduler).is_active(&id) {
+        let role = {
+            let summary = lock(&daemon.store)
+                .session(&id)
+                .map_err(internal)?
+                .ok_or_else(|| {
+                    IpcError::not_found(format!("session `{}` not found", params.session_id))
+                })?;
+            session_role(summary.preset.as_deref())
+        };
+        let now = now_unix();
+        let (active_available, fallback_available) = subscription_availability(daemon, now);
+        let decision = lock(&daemon.scheduler).submit(
+            SessionRequest {
+                id: id.clone(),
+                role,
+                override_choice: None,
+            },
+            active_available,
+            fallback_available,
+        );
+        if matches!(decision, Decision::Queue) {
+            // Reject without queueing the prompt or touching the session state.
+            lock(&daemon.scheduler).cancel(&id);
+            return Err(IpcError::invalid_request(
+                "concurrency limit reached: session stays idle; retry later",
+            ));
+        }
+    }
     if session.state() != SessionState::Running && session.set_state(SessionState::Running) {
         persist_state(daemon, &id, SessionState::Running, None);
         publish_state(daemon, &id, SessionState::Running);
@@ -1199,6 +1838,8 @@ async fn sessions_abort(daemon: &Arc<Daemon>, request: &Request) -> Result<Value
 
 fn sessions_close(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
     let params: CloseParams = parse_params(request)?;
+    // Serializes closing a queued row with `start_queued_session` claiming it for spawn.
+    let _queued_start_gate = lock(&daemon.queued_start_gate);
     let id = SessionId::new(params.session_id.clone());
     let session = lock(&daemon.sessions).remove(&id);
     if let Some(session) = session {
@@ -1224,15 +1865,24 @@ fn sessions_close(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcE
             daemon.schedule_status_flush();
         }
         prune_session_tracking(daemon, &id);
-    } else if lock(&daemon.store)
-        .session(&id)
-        .map_err(internal)?
-        .is_none()
-    {
-        return Err(IpcError::not_found(format!(
-            "session `{}` not found",
-            params.session_id
-        )));
+    } else {
+        let existing = lock(&daemon.store).session(&id).map_err(internal)?;
+        let Some(existing) = existing else {
+            return Err(IpcError::not_found(format!(
+                "session `{}` not found",
+                params.session_id
+            )));
+        };
+        // A queued session has no live process and holds no concurrency slot: drop its pending
+        // spawn data and remove it from the scheduler queue so it can never start later.
+        let pending = lock(&daemon.pending_starts).remove(&id);
+        let cancelled = lock(&daemon.scheduler).cancel(&id);
+        if pending.is_some() || cancelled || existing.state == SessionState::Queued {
+            let ts = now_unix();
+            persist_state(daemon, &id, SessionState::Stopped, None);
+            remember_ended_session(daemon, &id, SessionState::Stopped, ts);
+            publish_state(daemon, &id, SessionState::Stopped);
+        }
     }
     daemon.publish(
         event_names::SESSIONS_REMOVED,
@@ -1466,9 +2116,26 @@ fn state_snapshot(daemon: &Arc<Daemon>) -> Result<Value, IpcError> {
     let sessions = lock(&daemon.store)
         .sessions(&SessionFilter::default())
         .map_err(internal)?;
+    let mut counts = StatusCounts {
+        running: 0,
+        waiting: 0,
+        error: 0,
+        queued: 0,
+    };
+    for session in &sessions {
+        // `Compacting` is a flag on top of a run, so it counts as running.
+        match session.state {
+            SessionState::Running | SessionState::Compacting => counts.running += 1,
+            SessionState::WaitingUser => counts.waiting += 1,
+            SessionState::Error => counts.error += 1,
+            SessionState::Queued => counts.queued += 1,
+            _ => {}
+        }
+    }
     Ok(json!({
         "projects": projects,
         "sessions": sessions,
+        "counts": counts,
         "seq": seq,
         "daemon_version": hive_ipc::DAEMON_VERSION,
         "protocol": PROTOCOL_VERSION,

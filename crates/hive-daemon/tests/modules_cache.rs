@@ -117,7 +117,6 @@ fn host_with(module: Arc<dyn Module>) -> Arc<ModuleHost> {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn refresh_stores_demo_items_and_items_reads_them_back() {
     assert_eq!(DEFAULT_TIMEOUT, std::time::Duration::from_secs(3));
     let (_dir, store) = temp_store();
@@ -145,7 +144,6 @@ fn refresh_stores_demo_items_and_items_reads_them_back() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn fresh_cache_skips_fetch_and_expired_cache_refetches() {
     let (_dir, store) = temp_store();
     let stub = Arc::new(StubModule::new("counter", false));
@@ -181,7 +179,6 @@ fn fresh_cache_skips_fetch_and_expired_cache_refetches() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn failing_module_returns_stale_cached_snapshot_and_reports_error() {
     let (_dir, store) = temp_store();
     let stub = Arc::new(StubModule::new("flaky", true));
@@ -216,7 +213,6 @@ fn failing_module_returns_stale_cached_snapshot_and_reports_error() {
 }
 
 #[test]
-#[ignore = "blocked by T72"]
 fn unknown_module_is_an_error() {
     let (_dir, store) = temp_store();
     let demo: Arc<dyn Module> = Arc::new(DemoModule::new());
@@ -227,4 +223,102 @@ fn unknown_module_is_an_error() {
         .items_or_fetch(&host, "missing", &Filter::default(), 1_000)
         .expect_err("unknown module must be an error");
     assert!(matches!(err, ModuleError::NotFound(_)), "err = {err:?}");
+}
+
+#[test]
+fn filtered_refresh_keeps_full_snapshot_and_filters_on_read() {
+    let (_dir, store) = temp_store();
+    let demo: Arc<dyn Module> = Arc::new(DemoModule::new());
+    let host = host_with(demo);
+    let cache = ModuleCache::new(Arc::clone(&store));
+
+    let group_filter = Filter {
+        query: None,
+        group: Some("HIVE".to_owned()),
+    };
+    let filtered = cache
+        .refresh(&host, "demo", &group_filter, 1_000)
+        .expect("filtered refresh");
+    assert!(!filtered.is_empty());
+    assert!(filtered.iter().all(|item| item
+        .subtitle
+        .as_deref()
+        .is_some_and(|subtitle| subtitle.to_lowercase().contains("hive"))));
+
+    let snapshot = cache.items("demo").expect("cached snapshot");
+    assert_eq!(
+        snapshot.len(),
+        20,
+        "filtered refresh must keep the full unfiltered snapshot"
+    );
+
+    let cached = cache
+        .items_or_fetch(&host, "demo", &group_filter, 1_010)
+        .expect("fresh filtered cache lookup");
+    assert!(cached.from_cache);
+    assert!(!cached.stale);
+    assert_eq!(cached.items.len(), filtered.len());
+    assert!(cached.items.iter().all(|item| item
+        .subtitle
+        .as_deref()
+        .is_some_and(|subtitle| subtitle.to_lowercase().contains("hive"))));
+
+    let query_filter = Filter {
+        query: Some("DEMO-1".to_owned()),
+        group: None,
+    };
+    let queried = cache
+        .items_or_fetch(&host, "demo", &query_filter, 1_020)
+        .expect("query filtered cache lookup");
+    assert!(queried.from_cache);
+    assert!(!queried.items.is_empty());
+    assert!(queried.items.iter().all(|item| {
+        item.title.to_lowercase().contains("demo-1") || item.id.to_lowercase().contains("demo-1")
+    }));
+    assert_eq!(cache.items("demo").expect("snapshot").len(), 20);
+}
+
+#[test]
+fn failed_refresh_stale_fallback_keeps_filter_applied() {
+    let (_dir, store) = temp_store();
+    let stub = Arc::new(StubModule::new("flaky", true));
+    let module: Arc<dyn Module> = stub.clone();
+    let host = host_with(module);
+    let cache = ModuleCache::new(store);
+
+    cache
+        .refresh(&host, "flaky", &Filter::default(), 1_000)
+        .expect("seed snapshot");
+    stub.set_failing(true);
+
+    let matching = Filter {
+        query: Some("flaky-1".to_owned()),
+        group: None,
+    };
+    let stale = cache
+        .refresh_or_stale(&host, "flaky", &matching, 1_100)
+        .expect("stale fallback with filter");
+    assert!(stale.stale);
+    assert!(stale.from_cache);
+    assert_eq!(stale.items.len(), 1);
+    assert_eq!(stale.items[0].id, "flaky-1");
+    assert!(stale.error.is_some());
+
+    let excluded = Filter {
+        query: Some("no-such-item".to_owned()),
+        group: None,
+    };
+    let stale_filtered = cache
+        .refresh_or_stale(&host, "flaky", &excluded, 1_200)
+        .expect("stale fallback with non-matching filter");
+    assert!(stale_filtered.stale);
+    assert!(
+        stale_filtered.items.is_empty(),
+        "filter must be applied to the stale snapshot: {:?}",
+        stale_filtered.items
+    );
+    assert!(cache
+        .items_filtered("flaky", &excluded)
+        .expect("filtered snapshot read")
+        .is_empty());
 }

@@ -210,7 +210,6 @@ fn session_state(session: &Value) -> &str {
 /// three sessions starts at most two and queues the third; the queued session starts after a slot
 /// frees and no more than two sessions ever occupy a slot simultaneously.
 #[test]
-#[ignore = "blocked by T20"]
 fn concurrency_limit_queues_extra_sessions_and_starts_them_after_slot_frees() {
     let env = SandboxEnv::new();
     let config_dir = env.config_dir();
@@ -368,6 +367,247 @@ fn concurrency_limit_queues_extra_sessions_and_starts_them_after_slot_frees() {
         "event stream observed {max_slots} sessions holding slots simultaneously"
     );
     drop(subscriber);
+
+    runtime.shutdown();
+}
+
+fn single_slot_config(env: &SandboxEnv) -> (String, String) {
+    let config_dir = env.config_dir();
+    let project_dir = env.root().join("project");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+    let status_file = env.state_dir().join("status.json");
+    fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[general]\nmax_concurrent_sessions = 1\n[bar]\nstatus_file = \"{}\"\n",
+            status_file.display()
+        ),
+    )
+    .expect("write config");
+    (
+        project_dir.to_string_lossy().into_owned(),
+        status_file.to_string_lossy().into_owned(),
+    )
+}
+
+fn wait_for_state(conn: &mut TestConn, id: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let listed = conn.call_ok("sessions.list", json!({}));
+        let sessions = listed
+            .as_array()
+            .unwrap_or_else(|| panic!("sessions.list must return an array: {listed}"));
+        if sessions
+            .iter()
+            .find(|session| session["id"] == id)
+            .is_some_and(|session| session_state(session) == expected)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session `{id}` did not reach `{expected}`: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn create_session(conn: &mut TestConn, project: &str, prompt: Option<&str>) -> (String, Value) {
+    let mut params = json!({
+        "project": project,
+        "model": "fake/model",
+        "thinking": "high",
+    });
+    if let Some(prompt) = prompt {
+        params["initial_prompt"] = json!(prompt);
+    }
+    let created = conn.call_ok("sessions.create", params);
+    let id = created["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("session id missing from create response: {created}"))
+        .to_owned();
+    (id, created)
+}
+
+/// M5/T20 review finding: aborting the slot-holding session must release the slot and start the
+/// queued session instead of stalling the queue forever.
+#[test]
+fn aborting_running_session_releases_slot_and_starts_queued() {
+    let env = SandboxEnv::new();
+    let (project, _status_file) = single_slot_config(&env);
+    let runtime = DaemonRuntime::start(&env);
+    let mut conn = TestConn::connect(&runtime.socket_path);
+    conn.hello();
+
+    let (first_id, first) = create_session(&mut conn, &project, Some("stream slowly"));
+    assert_eq!(session_state(&first), "running");
+    let (second_id, second) = create_session(&mut conn, &project, Some("stream slowly"));
+    assert_eq!(
+        session_state(&second),
+        "queued",
+        "second session must queue with limit 1"
+    );
+
+    assert_eq!(
+        conn.call_ok("sessions.abort", json!({"session_id": first_id})),
+        json!({})
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let listed = conn.call_ok("sessions.list", json!({}));
+        let sessions = listed.as_array().expect("sessions list array");
+        let state = sessions
+            .iter()
+            .find(|session| session["id"] == second_id)
+            .map(session_state)
+            .unwrap_or_default();
+        if state != "queued" {
+            assert!(
+                matches!(state, "starting" | "idle" | "running" | "done"),
+                "queued session did not start after abort: {listed}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "queued session was not started after abort: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    runtime.shutdown();
+}
+
+/// M5/T20 review finding: re-prompting an idle/done session must reserve a slot through the
+/// scheduler and fail cleanly without changing state or queueing when the limit is full.
+#[test]
+fn prompt_on_inactive_session_is_rejected_when_limit_is_full() {
+    let env = SandboxEnv::new();
+    let (project, _status_file) = single_slot_config(&env);
+    let runtime = DaemonRuntime::start(&env);
+    let socket_path = runtime.socket_path.clone();
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+
+    let (first_id, _) = create_session(&mut conn, &project, Some("stream slowly"));
+    wait_for_state(&mut conn, &first_id, "done");
+
+    let (second_id, second) = create_session(&mut conn, &project, Some("stream slowly"));
+    assert_eq!(session_state(&second), "running");
+
+    let response = conn.call(
+        "sessions.prompt",
+        json!({"session_id": first_id, "text": "prompt while full"}),
+    );
+    let error = response
+        .error
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected concurrency error, got {response:?}"));
+    assert_eq!(error.code, hive_ipc::ErrorCode::InvalidRequest);
+    assert!(
+        error.message.contains("concurrency limit"),
+        "unexpected error message: {}",
+        error.message
+    );
+    wait_for_state(&mut conn, &first_id, "done");
+
+    conn.call_ok("sessions.abort", json!({"session_id": second_id}));
+    conn.call_ok(
+        "sessions.prompt",
+        json!({"session_id": first_id, "text": "prompt after slot frees"}),
+    );
+
+    runtime.shutdown();
+}
+
+/// M5/T20 review finding: resuming a stored session must also respect the concurrency limit,
+/// leave the stored state unchanged on rejection, and proceed once a slot frees.
+#[test]
+fn resume_is_rejected_when_limit_is_full_and_succeeds_after_slot_frees() {
+    let env = SandboxEnv::new();
+    let (project, _status_file) = single_slot_config(&env);
+    let runtime = DaemonRuntime::start(&env);
+    let mut conn = TestConn::connect(&runtime.socket_path);
+    conn.hello();
+
+    let (first_id, _) = create_session(&mut conn, &project, Some("stream slowly"));
+    wait_for_state(&mut conn, &first_id, "done");
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": first_id, "kill_process": false}),
+    );
+
+    let (second_id, second) = create_session(&mut conn, &project, Some("stream slowly"));
+    assert_eq!(session_state(&second), "running");
+
+    let response = conn.call("sessions.resume", json!({"session_id": first_id}));
+    let error = response
+        .error
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected concurrency error, got {response:?}"));
+    assert_eq!(error.code, hive_ipc::ErrorCode::InvalidRequest);
+    assert!(
+        error.message.contains("concurrency limit"),
+        "unexpected error message: {}",
+        error.message
+    );
+    wait_for_state(&mut conn, &first_id, "done");
+
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": second_id, "kill_process": false}),
+    );
+    let resumed = conn.call_ok("sessions.resume", json!({"session_id": first_id}));
+    assert_eq!(resumed["id"], first_id);
+
+    runtime.shutdown();
+}
+
+/// M5/T20 review finding: closing a queued session records it as stopped in the ended-session
+/// snapshot (bar status) and it must never spawn later when a slot frees.
+#[test]
+fn closing_queued_session_marks_stopped_and_never_spawns() {
+    let env = SandboxEnv::new();
+    let (project, status_file) = single_slot_config(&env);
+    let status_path = PathBuf::from(&status_file);
+    let runtime = DaemonRuntime::start(&env);
+    let mut conn = TestConn::connect(&runtime.socket_path);
+    conn.hello();
+
+    let (first_id, _) = create_session(&mut conn, &project, Some("stream slowly"));
+    let (second_id, second) = create_session(&mut conn, &project, Some("stream slowly"));
+    assert_eq!(session_state(&second), "queued");
+
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": second_id, "kill_process": false}),
+    );
+    wait_for_state(&mut conn, &second_id, "stopped");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status: Option<hive_daemon::notify::StatusFile> = fs::read_to_string(&status_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        if status.is_some_and(|status| {
+            status.sessions.iter().any(|session| {
+                session.id.as_str() == second_id && session.state.as_str() == "stopped"
+            })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closed queued session missing as stopped from bar status"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    conn.call_ok("sessions.abort", json!({"session_id": first_id}));
+    std::thread::sleep(Duration::from_millis(300));
+    wait_for_state(&mut conn, &second_id, "stopped");
 
     runtime.shutdown();
 }

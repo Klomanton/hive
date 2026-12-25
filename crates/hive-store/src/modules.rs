@@ -217,6 +217,11 @@ pub fn module_items_fetched_at(conn: &Connection, module: &str) -> Result<Option
     Ok(fetched_at)
 }
 
+pub fn clear_module_items(conn: &Connection, module: &str) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM module_items WHERE module = ?1", [module])?;
+    Ok(())
+}
+
 pub fn record_module_action(
     conn: &Connection,
     action: &NewModuleAction,

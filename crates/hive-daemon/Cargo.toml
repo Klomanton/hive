@@ -17,6 +17,7 @@ path = "src/main.rs"
 hive-core = { workspace = true }
 hive-ipc = { workspace = true }
 hive-mod-api = { workspace = true }
+hive-mod-demo = { workspace = true }
 hive-pi = { workspace = true }
 hive-store = { workspace = true }
 libc = { workspace = true }
@@ -28,6 +29,5 @@ tokio = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
-hive-mod-demo = { workspace = true }
 hive-testkit = { workspace = true }
 tempfile = { workspace = true }

@@ -1,8 +1,7 @@
 //! Session concurrency limit and role/subscription routing (spec §3 UC-3, §7 `queued`, §10,
 //! §13; plan T20).
-//!
-//! The code in this module is a red specification skeleton: types and signatures are final,
-//! behavior is filled in by T20.
+
+use std::collections::VecDeque;
 
 use crate::domain::SessionId;
 
@@ -59,17 +58,47 @@ pub enum Decision {
     Queue,
 }
 
+/// An active session holding a concurrency slot.
+#[derive(Debug, Clone)]
+struct ActiveSession {
+    id: SessionId,
+    role: Role,
+    choice: SubscriptionChoice,
+}
+
+/// A queued request together with the availability flags seen at submit time.
+#[derive(Debug, Clone)]
+struct QueuedRequest {
+    request: SessionRequest,
+    active_available: bool,
+    fallback_available: bool,
+}
+
 /// Enforces the concurrency limit and routes sessions to the active/fallback subscription.
-#[allow(dead_code)]
 pub struct Scheduler {
     config: SchedulingConfig,
-    // T20 adds active session bookkeeping and the FIFO request queue.
+    active: Vec<ActiveSession>,
+    queue: VecDeque<QueuedRequest>,
 }
 
 impl Scheduler {
     /// Creates a scheduler with the given concurrency limit.
-    pub fn new(_config: SchedulingConfig) -> Self {
-        todo!("T20: create the scheduler")
+    pub fn new(config: SchedulingConfig) -> Self {
+        Self {
+            config,
+            active: Vec::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Number of active Coder sessions assigned to the Active subscription.
+    fn active_coders(&self) -> u32 {
+        self.active
+            .iter()
+            .filter(|session| {
+                session.role == Role::Coder && session.choice == SubscriptionChoice::Active
+            })
+            .count() as u32
     }
 
     /// Submits a session request and decides whether it starts or queues.
@@ -84,13 +113,60 @@ impl Scheduler {
     ///
     /// The availability flags are remembered with the queued request so [`Scheduler::on_finished`]
     /// can evaluate it later against the same rule.
+    ///
+    /// A duplicate request for an `id` that is already active or already queued is not added a
+    /// second time: it returns `Decision::Queue` and leaves the existing bookkeeping intact.
     pub fn submit(
         &mut self,
-        _request: SessionRequest,
-        _active_available: bool,
-        _fallback_available: bool,
+        request: SessionRequest,
+        active_available: bool,
+        fallback_available: bool,
     ) -> Decision {
-        todo!("T20: enforce the concurrency limit and route the session to a subscription")
+        let duplicate = self.active.iter().any(|session| session.id == request.id)
+            || self
+                .queue
+                .iter()
+                .any(|queued| queued.request.id == request.id);
+        if duplicate {
+            return Decision::Queue;
+        }
+
+        if self.active.len() as u32 >= self.config.max_concurrent {
+            self.queue.push_back(QueuedRequest {
+                request,
+                active_available,
+                fallback_available,
+            });
+            return Decision::Queue;
+        }
+
+        let choice = assign_choice(
+            request.role,
+            active_available,
+            fallback_available,
+            request.override_choice,
+            self.active_coders(),
+            self.config.max_concurrent,
+        );
+        match choice {
+            Some(choice) => {
+                let id = request.id;
+                self.active.push(ActiveSession {
+                    id: id.clone(),
+                    role: request.role,
+                    choice,
+                });
+                Decision::Start(StartDecision { id, choice })
+            }
+            None => {
+                self.queue.push_back(QueuedRequest {
+                    request,
+                    active_available,
+                    fallback_available,
+                });
+                Decision::Queue
+            }
+        }
     }
 
     /// Frees the concurrency slot held by `id` and starts the next queued request.
@@ -99,23 +175,65 @@ impl Scheduler {
     /// started only when a subscription can be assigned to it. Returns `None` when `id` was not
     /// active, the queue is empty, or the queue head has no available subscription; in the last
     /// case the request stays queued.
-    pub fn on_finished(&mut self, _id: &SessionId) -> Option<StartDecision> {
-        todo!("T20: release the slot and start the next queued request in FIFO order")
+    pub fn on_finished(&mut self, id: &SessionId) -> Option<StartDecision> {
+        let position = self.active.iter().position(|session| &session.id == id)?;
+        self.active.remove(position);
+
+        let active_coders = self.active_coders();
+        let head = self.queue.front()?;
+        let choice = assign_choice(
+            head.request.role,
+            head.active_available,
+            head.fallback_available,
+            head.request.override_choice,
+            active_coders,
+            self.config.max_concurrent,
+        )?;
+
+        let queued = self.queue.pop_front()?;
+        let id = queued.request.id;
+        self.active.push(ActiveSession {
+            id: id.clone(),
+            role: queued.request.role,
+            choice,
+        });
+        Some(StartDecision { id, choice })
     }
 
     /// Number of sessions currently holding a concurrency slot.
     pub fn active_count(&self) -> u32 {
-        todo!("T20: return the active session count")
+        self.active.len() as u32
     }
 
     /// Number of requests waiting in the queue.
     pub fn queued_len(&self) -> usize {
-        todo!("T20: return the queued request count")
+        self.queue.len()
+    }
+
+    /// Whether `id` currently holds a concurrency slot.
+    pub fn is_active(&self, id: &SessionId) -> bool {
+        self.active.iter().any(|session| &session.id == id)
     }
 
     /// Whether `id` is currently waiting in the queue.
-    pub fn is_queued(&self, _id: &SessionId) -> bool {
-        todo!("T20: report whether a session is queued")
+    pub fn is_queued(&self, id: &SessionId) -> bool {
+        self.queue.iter().any(|queued| &queued.request.id == id)
+    }
+
+    /// Removes a queued request for `id` without touching active slots.
+    ///
+    /// Returns `true` when the request was queued and removed; an active or unknown `id` is a
+    /// no-op returning `false`.
+    pub fn cancel(&mut self, id: &SessionId) -> bool {
+        let Some(position) = self
+            .queue
+            .iter()
+            .position(|queued| &queued.request.id == id)
+        else {
+            return false;
+        };
+        self.queue.remove(position);
+        true
     }
 }
 
@@ -132,12 +250,43 @@ impl Scheduler {
 ///    available.
 /// 4. If neither subscription is available, returns `None`.
 pub fn assign_choice(
-    _role: Role,
-    _active_available: bool,
-    _fallback_available: bool,
-    _override_choice: Option<SubscriptionChoice>,
-    _active_coders: u32,
-    _max_concurrent: u32,
+    role: Role,
+    active_available: bool,
+    fallback_available: bool,
+    override_choice: Option<SubscriptionChoice>,
+    active_coders: u32,
+    max_concurrent: u32,
 ) -> Option<SubscriptionChoice> {
-    todo!("T20: assign active/fallback subscription according to role and override")
+    let available = |choice: SubscriptionChoice| match choice {
+        SubscriptionChoice::Active => active_available,
+        SubscriptionChoice::Fallback => fallback_available,
+    };
+
+    if let Some(override_choice) = override_choice {
+        return available(override_choice).then_some(override_choice);
+    }
+
+    let preferred = match role {
+        Role::Planner | Role::Reviewer => SubscriptionChoice::Active,
+        Role::Coder => {
+            let active_coder_limit = (max_concurrent / 2).max(1);
+            if active_coders < active_coder_limit {
+                SubscriptionChoice::Active
+            } else {
+                SubscriptionChoice::Fallback
+            }
+        }
+    };
+    let other = match preferred {
+        SubscriptionChoice::Active => SubscriptionChoice::Fallback,
+        SubscriptionChoice::Fallback => SubscriptionChoice::Active,
+    };
+
+    if available(preferred) {
+        Some(preferred)
+    } else if available(other) {
+        Some(other)
+    } else {
+        None
+    }
 }

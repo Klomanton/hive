@@ -376,17 +376,17 @@ fn malformed_json_and_unimplemented_method_report_errors_and_keep_connection() {
 
     conn.hello();
 
-    let response = conn.call("modules.list", json!({}));
+    let response = conn.call("modules.act", json!({}));
     let error = response
         .error
         .as_ref()
-        .unwrap_or_else(|| panic!("expected modules.list error, got {response:?}"));
+        .unwrap_or_else(|| panic!("expected modules.act error, got {response:?}"));
     assert!(
         matches!(
             error.code,
             ErrorCode::NotImplemented | ErrorCode::InvalidRequest
         ),
-        "modules.list must be recognized, got {error:?}"
+        "modules.act must be recognized, got {error:?}"
     );
     assert_ne!(error.code, ErrorCode::UnknownMethod);
     assert_eq!(response.id, "req-2");

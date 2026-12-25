@@ -14,17 +14,22 @@ use std::time::{Duration, Instant};
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsStatus};
 use hive_core::{Config, Paths, SessionState, SessionSummary};
 use hive_ipc::ErrorCode;
+use hive_mod_api::{ActionResult, Filter, Item, ItemDetail, ModuleError};
+use hive_pi::pipeline_inside::PipelineRun;
 use hive_pi::resume::ResumeError;
 use hive_pi::{Event, ExtensionUiRequest, ExtensionUiResponse};
 use iced::widget::{button, column, container, pane_grid, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use serde_json::{json, Value};
 
+use crate::action_dialog::{ActionDialog, ActionDialogState};
 use crate::chat::ChatModel;
 use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
 use crate::headless::{pi_binary_available, shortcut_for, Action, KeyCombo};
 use crate::history::HistoryView;
 use crate::i18n;
+use crate::modules::{ModuleTab, ModuleTabState};
+use crate::pipeline::PipelineViewModel;
 use crate::projects::ProjectList;
 use crate::prompt_dialog::{DialogQueue, DialogState, PromptDialog, PromptDialogKind};
 use crate::sessions::{ProjectSessions, SessionTabs};
@@ -42,6 +47,7 @@ pub struct PaneContent {
     pub title: String,
     pub chat: ChatModel,
     pub input: String,
+    pub pipeline: PipelineRun,
 }
 
 /// Top-level page shown in the main window.
@@ -50,6 +56,7 @@ pub enum AppPage {
     Workspace,
     History,
     Subs,
+    Modules,
 }
 
 /// Messages handled by the GUI.
@@ -93,6 +100,39 @@ pub enum Message {
     OpenSubs,
     CloseSubs,
     RefreshSubs,
+    OpenModules,
+    CloseModules,
+    RefreshModules,
+    SelectModuleTab(String),
+    ModuleQueryChanged(String),
+    ModuleStateFilterChanged(String),
+    ModuleLabelFilterChanged(String),
+    ClearModuleFilters,
+    OpenModuleItem {
+        module: String,
+        item: String,
+    },
+    RunModuleAgent {
+        module: String,
+        item: String,
+    },
+    ModuleActionSelected {
+        module: String,
+        item: String,
+        action: String,
+    },
+    ActionDialogTextChanged {
+        field: String,
+        value: String,
+    },
+    ActionDialogSelect {
+        field: String,
+        index: usize,
+    },
+    ActionDialogPreview,
+    ActionDialogConfirm,
+    ActionDialogCancel,
+    ActionDialogClose,
     HistorySearchChanged(String),
     HistoryProjectFilterChanged(Option<String>),
     HistoryStateFilterChanged(Option<SessionState>),
@@ -117,6 +157,61 @@ struct DaemonConnection {
 struct SubsFetchResult {
     request_id: u64,
     result: Result<(SubsStatus, QuotaLog), ClientError>,
+}
+
+/// Result of one background module request; request ids discard stale responses.
+enum ModuleFetchResult {
+    List {
+        request_id: u64,
+        refresh: bool,
+        result: Result<Value, ClientError>,
+    },
+    Items {
+        request_id: u64,
+        module: String,
+        result: Result<Value, ClientError>,
+    },
+    Detail {
+        request_id: u64,
+        module: String,
+        item: String,
+        result: Result<Value, ClientError>,
+    },
+    Act {
+        request_id: u64,
+        dry_run: bool,
+        result: Result<Value, ClientError>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct ModuleListEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default = "default_module_enabled")]
+    enabled: bool,
+}
+
+fn default_module_enabled() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+struct ModuleItemsResponse {
+    #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default)]
+    stale: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Target module/item of the currently open action confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActionDialogContext {
+    module: String,
+    item: String,
 }
 
 /// Top-level GUI state.
@@ -152,6 +247,20 @@ pub struct App {
     subs_request_id: u64,
     subs_tx: Sender<SubsFetchResult>,
     subs_rx: Receiver<SubsFetchResult>,
+    modules: Vec<ModuleTab>,
+    active_module: Option<String>,
+    module_detail: Option<ItemDetail>,
+    module_detail_target: Option<(String, String)>,
+    module_list_request_id: u64,
+    module_item_request_id: u64,
+    module_item_requests: BTreeMap<String, u64>,
+    module_detail_request_id: u64,
+    module_fetch_tx: Sender<ModuleFetchResult>,
+    module_fetch_rx: Receiver<ModuleFetchResult>,
+    action_dialog: Option<ActionDialog>,
+    action_dialog_context: Option<ActionDialogContext>,
+    action_dialog_request_id: u64,
+    action_dialog_pending: bool,
     extension_statuses: BTreeMap<String, String>,
     known_sessions: BTreeMap<String, SessionSummary>,
     dialogs: BTreeMap<String, DialogQueue>,
@@ -221,8 +330,10 @@ impl App {
             title,
             chat,
             input: String::new(),
+            pipeline: PipelineRun::new(),
         });
         let (subs_tx, subs_rx) = mpsc::channel();
+        let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
         Self {
             config,
             projects,
@@ -255,6 +366,20 @@ impl App {
             subs_request_id: 0,
             subs_tx,
             subs_rx,
+            modules: Vec::new(),
+            active_module: None,
+            module_detail: None,
+            module_detail_target: None,
+            module_list_request_id: 0,
+            module_item_request_id: 0,
+            module_item_requests: BTreeMap::new(),
+            module_detail_request_id: 0,
+            module_fetch_tx,
+            module_fetch_rx,
+            action_dialog: None,
+            action_dialog_context: None,
+            action_dialog_request_id: 0,
+            action_dialog_pending: false,
             extension_statuses: BTreeMap::new(),
             known_sessions: BTreeMap::new(),
             dialogs: BTreeMap::new(),
@@ -322,6 +447,57 @@ impl App {
     /// Whether a background `subs.status` request is currently in flight.
     pub fn subs_refreshing(&self) -> bool {
         self.subs_refreshing
+    }
+
+    /// Source-module tabs loaded from `modules.list` and `modules.items`.
+    pub fn module_tabs(&self) -> &[ModuleTab] {
+        &self.modules
+    }
+
+    /// Alias for [`App::module_tabs`].
+    pub fn modules(&self) -> &[ModuleTab] {
+        &self.modules
+    }
+
+    /// Identifier of the currently selected module tab, if any.
+    pub fn active_module_id(&self) -> Option<&str> {
+        self.active_module.as_deref()
+    }
+
+    /// Currently selected module tab, if any.
+    pub fn active_module(&self) -> Option<&ModuleTab> {
+        self.active_module
+            .as_deref()
+            .and_then(|id| self.modules.iter().find(|tab| tab.module_id == id))
+    }
+
+    /// Detail of the selected module item, if loaded.
+    pub fn module_detail(&self) -> Option<&ItemDetail> {
+        self.module_detail.as_ref()
+    }
+
+    /// Module/item pair the current detail belongs to.
+    pub fn module_detail_target(&self) -> Option<(&str, &str)> {
+        self.module_detail_target
+            .as_ref()
+            .map(|(module, item)| (module.as_str(), item.as_str()))
+    }
+
+    /// Open action confirmation dialog, if any.
+    pub fn action_dialog(&self) -> Option<&ActionDialog> {
+        self.action_dialog.as_ref()
+    }
+
+    /// Module/item pair targeted by the open action dialog, if any.
+    pub fn action_dialog_context(&self) -> Option<(&str, &str)> {
+        self.action_dialog_context
+            .as_ref()
+            .map(|context| (context.module.as_str(), context.item.as_str()))
+    }
+
+    /// True while a dry-run or confirmed action request is in flight.
+    pub fn action_dialog_pending(&self) -> bool {
+        self.action_dialog_pending
     }
 
     /// Per-session status marker set by a fire-and-forget `setStatus` request.
@@ -509,6 +685,75 @@ impl App {
             Message::RefreshSubs => {
                 self.refresh_subs();
             }
+            Message::OpenModules => {
+                self.open_modules();
+            }
+            Message::CloseModules => {
+                self.close_modules();
+            }
+            Message::RefreshModules => {
+                self.refresh_modules();
+            }
+            Message::SelectModuleTab(id) => {
+                self.select_module_tab(&id);
+            }
+            Message::ModuleQueryChanged(value) => {
+                if let Some(tab) = self.active_module_tab_mut() {
+                    tab.query = non_empty_filter(value);
+                }
+            }
+            Message::ModuleStateFilterChanged(value) => {
+                if let Some(tab) = self.active_module_tab_mut() {
+                    tab.state_filter = non_empty_filter(value);
+                }
+            }
+            Message::ModuleLabelFilterChanged(value) => {
+                if let Some(tab) = self.active_module_tab_mut() {
+                    tab.label_filter = non_empty_filter(value);
+                }
+            }
+            Message::ClearModuleFilters => {
+                if let Some(tab) = self.active_module_tab_mut() {
+                    tab.query = None;
+                    tab.state_filter = None;
+                    tab.label_filter = None;
+                }
+            }
+            Message::OpenModuleItem { module, item } => {
+                self.open_module_item(&module, &item);
+            }
+            Message::RunModuleAgent { module, item } => {
+                self.run_module_agent(&module, &item);
+            }
+            Message::ModuleActionSelected {
+                module,
+                item,
+                action,
+            } => {
+                self.select_module_action(&module, &item, &action);
+            }
+            Message::ActionDialogTextChanged { field, value } => {
+                if let Some(dialog) = self.action_dialog.as_mut() {
+                    let _ = dialog.set_text(&field, value);
+                }
+            }
+            Message::ActionDialogSelect { field, index } => {
+                if let Some(dialog) = self.action_dialog.as_mut() {
+                    let _ = dialog.select(&field, index);
+                }
+            }
+            Message::ActionDialogPreview => {
+                self.preview_action_dialog();
+            }
+            Message::ActionDialogConfirm => {
+                self.confirm_action_dialog();
+            }
+            Message::ActionDialogCancel => {
+                self.cancel_action_dialog();
+            }
+            Message::ActionDialogClose => {
+                self.close_action_dialog();
+            }
             Message::HistorySearchChanged(query) => {
                 self.history.search(&query);
             }
@@ -602,6 +847,9 @@ impl App {
                     button(text(i18n::SUBS_BUTTON))
                         .on_press(Message::OpenSubs)
                         .style(button::secondary),
+                    button(text(i18n::MODULES_BUTTON))
+                        .on_press(Message::OpenModules)
+                        .style(button::secondary),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -616,6 +864,15 @@ impl App {
                     .style(button::secondary),
                 button(text(i18n::SUBS_REFRESH))
                     .on_press(Message::RefreshSubs)
+                    .style(button::secondary),
+            ]
+            .spacing(8),
+            AppPage::Modules => row![
+                button(text(i18n::MODULES_BACK))
+                    .on_press(Message::CloseModules)
+                    .style(button::secondary),
+                button(text(i18n::MODULES_REFRESH))
+                    .on_press(Message::RefreshModules)
                     .style(button::secondary),
             ]
             .spacing(8),
@@ -646,6 +903,14 @@ impl App {
                 self.error_details.as_deref(),
                 self.details_open,
                 self.subs_refreshing,
+            ),
+            AppPage::Modules => views::modules::view_tabs(
+                &self.modules,
+                self.active_module.as_deref(),
+                self.status.as_deref(),
+                self.error_details.as_deref(),
+                self.details_open,
+                self.module_detail.as_ref(),
             ),
         };
 
@@ -680,6 +945,10 @@ impl App {
 
         if let Some((dialog, total)) = self.visible_dialog() {
             let overlay = views::prompt_dialog::view(dialog, 1, total);
+            root = iced::widget::stack![root, overlay].into();
+        }
+        if let Some(dialog) = self.action_dialog.as_ref() {
+            let overlay = views::action_dialog::view(dialog);
             root = iced::widget::stack![root, overlay].into();
         }
         root
@@ -721,6 +990,16 @@ impl App {
         let theme = self.theme();
         let grid = pane_grid(&self.panes, |_pane, content, _is_maximized| {
             let body = views::chat::view(&content.chat, &content.input, &theme);
+            let body = if !content.pipeline.steps.is_empty() || content.pipeline.verdict.is_some() {
+                let pipeline = PipelineViewModel::from_run(&content.pipeline);
+                column![views::pipeline::view(&pipeline), body]
+                    .spacing(4)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                body
+            };
             let title_bar = pane_grid::TitleBar::new(text(&content.title).size(14));
             pane_grid::Content::new(body).title_bar(title_bar)
         })
@@ -802,7 +1081,25 @@ impl App {
                     self.cancel_dialog();
                     return;
                 }
-                if self.page == AppPage::History || self.page == AppPage::Subs {
+                if let Some(terminal) = self.action_dialog.as_ref().map(|dialog| {
+                    matches!(
+                        dialog.state,
+                        ActionDialogState::Cancelled
+                            | ActionDialogState::Done(_)
+                            | ActionDialogState::Failed(_)
+                    )
+                }) {
+                    if terminal {
+                        self.close_action_dialog();
+                    } else {
+                        self.cancel_action_dialog();
+                    }
+                    return;
+                }
+                if matches!(
+                    self.page,
+                    AppPage::History | AppPage::Subs | AppPage::Modules
+                ) {
                     self.page = AppPage::Workspace;
                 }
                 self.project_input = None;
@@ -960,6 +1257,7 @@ impl App {
             title,
             chat,
             input: String::new(),
+            pipeline: PipelineRun::new(),
         };
         self.session_panes.insert(id, content.clone());
         self.set_active_pane_content(content);
@@ -1080,6 +1378,579 @@ impl App {
 
     fn close_subs(&mut self) {
         self.page = AppPage::Workspace;
+    }
+
+    fn open_modules(&mut self) {
+        self.page = AppPage::Modules;
+        if self.daemon.is_some() {
+            self.request_modules_list(false);
+        } else {
+            if self.status.is_none() {
+                self.set_unavailable_status(None);
+            }
+            self.modules.clear();
+            self.active_module = None;
+            self.module_detail = None;
+            self.module_detail_target = None;
+        }
+    }
+
+    fn close_modules(&mut self) {
+        self.page = AppPage::Workspace;
+    }
+
+    fn refresh_modules(&mut self) {
+        if self.daemon.is_some() {
+            self.request_modules_list(true);
+        } else if self.status.is_none() {
+            self.set_unavailable_status(None);
+        }
+    }
+
+    fn request_modules_list(&mut self, refresh: bool) {
+        let Some(socket) = self.socket.clone() else {
+            return;
+        };
+        self.module_list_request_id += 1;
+        let request_id = self.module_list_request_id;
+        let sender = self.module_fetch_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-modules-list".to_owned())
+            .spawn(move || {
+                let result = fetch_modules_list(&socket);
+                let _ = sender.send(ModuleFetchResult::List {
+                    request_id,
+                    refresh,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            self.set_plain_status(format!(
+                "{}: {}",
+                i18n::REQUEST_FAILED,
+                one_line(&err.to_string())
+            ));
+        }
+    }
+
+    fn request_module_items(&mut self, module: String, refresh: bool) {
+        let Some(socket) = self.socket.clone() else {
+            return;
+        };
+        let is_disabled = self
+            .modules
+            .iter()
+            .find(|tab| tab.module_id == module)
+            .is_some_and(|tab| tab.state == ModuleTabState::Disabled);
+        if is_disabled {
+            return;
+        }
+        self.module_item_request_id += 1;
+        let request_id = self.module_item_request_id;
+        self.module_item_requests.insert(module.clone(), request_id);
+        if let Some(tab) = self.modules.iter_mut().find(|tab| tab.module_id == module) {
+            tab.state = ModuleTabState::Loading;
+        }
+        let sender = self.module_fetch_tx.clone();
+        let module_for_thread = module.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-module-items".to_owned())
+            .spawn(move || {
+                let result = fetch_module_items(&socket, &module_for_thread, refresh);
+                let _ = sender.send(ModuleFetchResult::Items {
+                    request_id,
+                    module: module_for_thread,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            if let Some(tab) = self.modules.iter_mut().find(|tab| tab.module_id == module) {
+                tab.set_error(format!(
+                    "{}: {}",
+                    i18n::MODULES_REQUEST_SPAWN_FAILED,
+                    one_line(&err.to_string())
+                ));
+            }
+        }
+    }
+
+    fn select_module_tab(&mut self, id: &str) {
+        if !self.modules.iter().any(|tab| tab.module_id == id) {
+            return;
+        }
+        self.active_module = Some(id.to_owned());
+        if self
+            .module_detail_target
+            .as_ref()
+            .is_some_and(|(module, _)| module != id)
+        {
+            self.module_detail = None;
+            self.module_detail_target = None;
+        }
+    }
+
+    fn active_module_tab_mut(&mut self) -> Option<&mut ModuleTab> {
+        let active = self.active_module.clone()?;
+        self.modules.iter_mut().find(|tab| tab.module_id == active)
+    }
+
+    fn open_module_item(&mut self, module: &str, item: &str) {
+        if self.daemon.is_none() {
+            if self.status.is_none() {
+                self.set_unavailable_status(None);
+            }
+            return;
+        }
+        let Some(socket) = self.socket.clone() else {
+            return;
+        };
+        self.module_detail_request_id += 1;
+        let request_id = self.module_detail_request_id;
+        let module_owned = module.to_owned();
+        let item_owned = item.to_owned();
+        self.module_detail_target = Some((module_owned.clone(), item_owned.clone()));
+        self.module_detail = None;
+        let sender = self.module_fetch_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-module-item".to_owned())
+            .spawn(move || {
+                let result = fetch_module_item(&socket, &module_owned, &item_owned);
+                let _ = sender.send(ModuleFetchResult::Detail {
+                    request_id,
+                    module: module_owned,
+                    item: item_owned,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            self.set_plain_status(format!(
+                "{}: {}",
+                i18n::REQUEST_FAILED,
+                one_line(&err.to_string())
+            ));
+        }
+    }
+
+    fn select_module_action(&mut self, module: &str, item: &str, action: &str) {
+        let from_rows = self
+            .modules
+            .iter()
+            .find(|tab| tab.module_id == module)
+            .and_then(|tab| tab.items().into_iter().find(|row| row.id == item))
+            .and_then(|row| row.actions.into_iter().find(|spec| spec.id == action));
+        let spec =
+            from_rows.or_else(|| {
+                let target_matches = self.module_detail_target.as_ref().is_some_and(
+                    |(detail_module, detail_item)| detail_module == module && detail_item == item,
+                );
+                if !target_matches {
+                    return None;
+                }
+                self.module_detail
+                    .as_ref()
+                    .filter(|detail| detail.item.id == item)
+                    .and_then(|detail| {
+                        detail
+                            .actions
+                            .iter()
+                            .find(|spec| spec.id == action)
+                            .cloned()
+                    })
+            });
+        let Some(spec) = spec else {
+            self.set_plain_status(i18n::ACTION_DIALOG_ACTION_NOT_FOUND.to_owned());
+            return;
+        };
+        self.action_dialog = Some(ActionDialog::from_spec(spec));
+        self.action_dialog_context = Some(ActionDialogContext {
+            module: module.to_owned(),
+            item: item.to_owned(),
+        });
+        self.action_dialog_request_id += 1;
+        self.action_dialog_pending = false;
+        self.clear_status();
+    }
+
+    fn preview_action_dialog(&mut self) {
+        if self.daemon.is_none() {
+            self.set_unavailable_status(None);
+            return;
+        }
+        let Some(socket) = self.socket.clone() else {
+            self.set_unavailable_status(None);
+            return;
+        };
+        let Some(context) = self.action_dialog_context.clone() else {
+            return;
+        };
+        let prepared = match self.action_dialog.as_mut() {
+            Some(dialog) => dialog
+                .request_dry_run()
+                .map(|payload| (payload, dialog.spec.id.clone())),
+            None => return,
+        };
+        let (payload, action) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.set_plain_status(format!("{}: {reason}", i18n::ACTION_DIALOG_INVALID_PAYLOAD));
+                return;
+            }
+        };
+        self.action_dialog_request_id += 1;
+        let request_id = self.action_dialog_request_id;
+        self.action_dialog_pending = true;
+        let sender = self.module_fetch_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-module-act-dry-run".to_owned())
+            .spawn(move || {
+                let result = fetch_module_action(
+                    &socket,
+                    &context.module,
+                    &context.item,
+                    &action,
+                    payload,
+                    true,
+                );
+                let _ = sender.send(ModuleFetchResult::Act {
+                    request_id,
+                    dry_run: true,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            self.action_dialog_pending = false;
+            let reason = format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string()));
+            self.set_error_status(reason.clone(), &err.to_string());
+            if let Some(dialog) = self.action_dialog.as_mut() {
+                dialog.apply_result(Err(ModuleError::Unavailable(reason)));
+            }
+        }
+    }
+
+    fn confirm_action_dialog(&mut self) {
+        if self.daemon.is_none() {
+            self.set_unavailable_status(None);
+            return;
+        }
+        let Some(socket) = self.socket.clone() else {
+            self.set_unavailable_status(None);
+            return;
+        };
+        let Some(context) = self.action_dialog_context.clone() else {
+            return;
+        };
+        let prepared = match self.action_dialog.as_mut() {
+            Some(dialog) if dialog.state == ActionDialogState::Previewing => {
+                match dialog.payload_preview() {
+                    Ok(payload) => {
+                        let action = dialog.spec.id.clone();
+                        if dialog.confirm() == ActionDialogState::Submitting {
+                            Some(Ok((payload, action)))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(reason) => Some(Err(reason)),
+                }
+            }
+            Some(_) => None,
+            None => return,
+        };
+        let (payload, action) = match prepared {
+            Some(Ok(prepared)) => prepared,
+            Some(Err(reason)) => {
+                self.set_plain_status(format!("{}: {reason}", i18n::ACTION_DIALOG_INVALID_PAYLOAD));
+                return;
+            }
+            None => return,
+        };
+        self.action_dialog_request_id += 1;
+        let request_id = self.action_dialog_request_id;
+        self.action_dialog_pending = true;
+        let sender = self.module_fetch_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-module-act".to_owned())
+            .spawn(move || {
+                let result = fetch_module_action(
+                    &socket,
+                    &context.module,
+                    &context.item,
+                    &action,
+                    payload,
+                    false,
+                );
+                let _ = sender.send(ModuleFetchResult::Act {
+                    request_id,
+                    dry_run: false,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            self.action_dialog_pending = false;
+            let reason = format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string()));
+            self.set_error_status(reason.clone(), &err.to_string());
+            if let Some(dialog) = self.action_dialog.as_mut() {
+                dialog.apply_result(Err(ModuleError::Unavailable(reason)));
+            }
+        }
+    }
+
+    fn cancel_action_dialog(&mut self) {
+        self.action_dialog_request_id += 1;
+        self.action_dialog_pending = false;
+        if let Some(dialog) = self.action_dialog.as_mut() {
+            dialog.cancel();
+        }
+    }
+
+    fn close_action_dialog(&mut self) {
+        self.action_dialog_request_id += 1;
+        self.action_dialog_pending = false;
+        self.action_dialog = None;
+        self.action_dialog_context = None;
+    }
+
+    fn run_module_agent(&mut self, module_id: &str, item_id: &str) {
+        let Some(tab) = self.modules.iter().find(|tab| tab.module_id == module_id) else {
+            return;
+        };
+        let Some(prompt) = tab.run_agent_prompt(item_id) else {
+            self.set_plain_status(i18n::MODULES_ITEM_NOT_LOADED.to_owned());
+            return;
+        };
+        let item_title = match &tab.state {
+            ModuleTabState::Ready(items) => items
+                .iter()
+                .find(|item| item.id == item_id)
+                .map(|item| item.title.clone())
+                .unwrap_or_else(|| item_id.to_owned()),
+            _ => item_id.to_owned(),
+        };
+        let Some(project_path) = self.selected_project.clone() else {
+            self.set_plain_status(i18n::MODULES_NO_ACTIVE_PROJECT.to_owned());
+            return;
+        };
+
+        if self.daemon.is_none() {
+            self.open_new_session();
+            if let Some(pane) = self.active_pane_mut() {
+                pane.chat.apply_event(&Event::MessageEnd {
+                    message: json!({ "role": "user", "content": prompt }),
+                });
+            }
+            self.clear_status();
+            self.page = AppPage::Workspace;
+            return;
+        }
+
+        let model = self.config.general.default_model.clone();
+        let thinking = self.config.general.default_thinking.clone();
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_create(
+                &project_path,
+                Some(&item_title),
+                Some(&model),
+                Some(&thinking),
+                None,
+            ),
+            None => return,
+        };
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(err) => {
+                self.record_error(&err);
+                return;
+            }
+        };
+        let session_id = summary.id.as_str().to_owned();
+        self.upsert_daemon_session(summary, true);
+        let prompted = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_prompt(&session_id, &prompt),
+            None => Ok(()),
+        };
+        match prompted {
+            Ok(()) => {
+                self.clear_status();
+                self.page = AppPage::Workspace;
+            }
+            Err(err) => self.record_error(&err),
+        }
+    }
+
+    fn drain_module_results(&mut self) {
+        loop {
+            let next = self.module_fetch_rx.try_recv();
+            match next {
+                Ok(ModuleFetchResult::List {
+                    request_id,
+                    refresh,
+                    result,
+                }) => {
+                    if request_id != self.module_list_request_id {
+                        continue;
+                    }
+                    let entries = match result {
+                        Ok(value) => match serde_json::from_value::<Vec<ModuleListEntry>>(value) {
+                            Ok(entries) => entries,
+                            Err(err) => {
+                                self.set_error_status(
+                                    format!(
+                                        "{}: {}",
+                                        i18n::REQUEST_FAILED,
+                                        one_line(&err.to_string())
+                                    ),
+                                    &err.to_string(),
+                                );
+                                continue;
+                            }
+                        },
+                        Err(err) => {
+                            self.record_error(&err);
+                            continue;
+                        }
+                    };
+                    let previous_active = self.active_module.clone();
+                    let mut tabs = Vec::with_capacity(entries.len());
+                    let mut enabled_ids = Vec::new();
+                    for entry in entries {
+                        let display_name = entry
+                            .display_name
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| entry.id.clone());
+                        let mut tab = ModuleTab::new(entry.id.clone(), display_name);
+                        if entry.enabled {
+                            enabled_ids.push(entry.id.clone());
+                        } else {
+                            tab.set_disabled();
+                        }
+                        tabs.push(tab);
+                    }
+                    self.modules = tabs;
+                    self.module_detail = None;
+                    self.module_detail_target = None;
+                    self.module_item_requests.clear();
+                    self.active_module = previous_active
+                        .filter(|id| self.modules.iter().any(|tab| &tab.module_id == id))
+                        .or_else(|| self.modules.first().map(|tab| tab.module_id.clone()));
+                    for id in enabled_ids {
+                        self.request_module_items(id, refresh);
+                    }
+                    if self.error_details.is_some()
+                        && self
+                            .status
+                            .as_deref()
+                            .is_some_and(|status| status.starts_with(i18n::REQUEST_FAILED))
+                    {
+                        self.clear_status();
+                    }
+                }
+                Ok(ModuleFetchResult::Items {
+                    request_id,
+                    module,
+                    result,
+                }) => {
+                    if self.module_item_requests.get(&module) != Some(&request_id) {
+                        continue;
+                    }
+                    let Some(tab) = self.modules.iter_mut().find(|tab| tab.module_id == module)
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(value) => match serde_json::from_value::<ModuleItemsResponse>(value) {
+                            Ok(response) => {
+                                if response.stale || response.error.is_some() {
+                                    let reason = response
+                                        .error
+                                        .filter(|reason| !reason.trim().is_empty())
+                                        .unwrap_or_else(|| i18n::MODULES_STALE_FALLBACK.to_owned());
+                                    tab.set_error(reason);
+                                } else {
+                                    tab.set_items(response.items);
+                                }
+                            }
+                            Err(err) => {
+                                tab.set_error(format!(
+                                    "{}: {}",
+                                    i18n::MODULES_INVALID_ITEMS_RESPONSE,
+                                    one_line(&err.to_string())
+                                ));
+                            }
+                        },
+                        Err(err) => {
+                            tab.set_error(one_line(&err.summary()));
+                        }
+                    }
+                }
+                Ok(ModuleFetchResult::Detail {
+                    request_id,
+                    module,
+                    item,
+                    result,
+                }) => {
+                    if request_id != self.module_detail_request_id {
+                        continue;
+                    }
+                    if self.module_detail_target.as_ref() != Some(&(module.clone(), item.clone())) {
+                        continue;
+                    }
+                    match result {
+                        Ok(value) => match serde_json::from_value::<ItemDetail>(value) {
+                            Ok(detail) => {
+                                if let Some(tab) =
+                                    self.modules.iter_mut().find(|tab| tab.module_id == module)
+                                {
+                                    tab.set_item_actions(item, detail.actions.clone());
+                                }
+                                self.module_detail = Some(detail);
+                            }
+                            Err(err) => {
+                                self.set_error_status(
+                                    format!(
+                                        "{}: {}",
+                                        i18n::REQUEST_FAILED,
+                                        one_line(&err.to_string())
+                                    ),
+                                    &err.to_string(),
+                                );
+                            }
+                        },
+                        Err(err) => self.record_error(&err),
+                    }
+                }
+                Ok(ModuleFetchResult::Act {
+                    request_id,
+                    dry_run,
+                    result,
+                }) => {
+                    if request_id != self.action_dialog_request_id {
+                        continue;
+                    }
+                    self.action_dialog_pending = false;
+                    let parsed = match result {
+                        Ok(value) => parse_action_outcome(value, dry_run),
+                        Err(err) => {
+                            self.record_error(&err);
+                            Err(ModuleError::Unavailable(one_line(&err.summary())))
+                        }
+                    };
+                    let Some(dialog) = self.action_dialog.as_mut() else {
+                        continue;
+                    };
+                    let state = dialog.apply_result(parsed);
+                    if !dry_run && matches!(state, ActionDialogState::Done(_)) {
+                        if let Some(module) = self
+                            .action_dialog_context
+                            .as_ref()
+                            .map(|context| context.module.clone())
+                        {
+                            self.request_module_items(module, true);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
     }
 
     fn local_subs_view(&self, now: i64) -> SubsView {
@@ -1282,6 +2153,7 @@ impl App {
         }
         self.expire_dialogs();
         self.drain_subs_results();
+        self.drain_module_results();
     }
 
     /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
@@ -1403,6 +2275,7 @@ impl App {
                     title: title.clone(),
                     chat,
                     input: String::new(),
+                    pipeline: PipelineRun::new(),
                 },
             );
         } else if let Some(pane) = self.session_panes.get_mut(&id) {
@@ -1504,12 +2377,12 @@ impl App {
                     Some("start") => Event::ToolExecutionStart {
                         tool_call_id,
                         tool_name,
-                        args: Value::Null,
+                        args: event.data.get("args").cloned().unwrap_or(Value::Null),
                     },
                     Some("end") => Event::ToolExecutionEnd {
                         tool_call_id,
                         tool_name,
-                        result: Value::Null,
+                        result: event.data.get("result").cloned().unwrap_or(Value::Null),
                         is_error: event
                             .data
                             .get("is_error")
@@ -1655,9 +2528,11 @@ impl App {
         if self.session_tabs.active() == Some(session_id) {
             if let Some(pane) = self.active_pane_mut() {
                 pane.chat.apply_event(event);
+                pane.pipeline.apply_event(event);
             }
         } else if let Some(pane) = self.session_panes.get_mut(session_id) {
             pane.chat.apply_event(event);
+            pane.pipeline.apply_event(event);
         }
     }
 
@@ -1828,6 +2703,7 @@ impl App {
                 title: tab.title,
                 chat,
                 input: String::new(),
+                pipeline: PipelineRun::new(),
             };
             self.session_panes.insert(id, content.clone());
             content
@@ -2110,6 +2986,86 @@ pub fn run() -> iced::Result {
 fn fetch_subs_status(socket: &Path, refresh: bool) -> Result<(SubsStatus, QuotaLog), ClientError> {
     let mut client = DaemonClient::connect(socket)?;
     client.subs_status(refresh)
+}
+
+fn fetch_modules_list(socket: &Path) -> Result<Value, ClientError> {
+    let mut client = DaemonClient::connect(socket)?;
+    client.modules_list()
+}
+
+fn fetch_module_items(socket: &Path, module: &str, refresh: bool) -> Result<Value, ClientError> {
+    let mut client = DaemonClient::connect(socket)?;
+    let filter: Option<Filter> = None;
+    client.modules_items(module, filter, refresh)
+}
+
+fn fetch_module_item(socket: &Path, module: &str, item: &str) -> Result<Value, ClientError> {
+    let mut client = DaemonClient::connect(socket)?;
+    client.modules_item(module, item)
+}
+
+fn fetch_module_action(
+    socket: &Path,
+    module: &str,
+    item: &str,
+    action: &str,
+    payload: Value,
+    dry_run: bool,
+) -> Result<Value, ClientError> {
+    let mut client = DaemonClient::connect(socket)?;
+    client.modules_act(module, item, action, payload, dry_run)
+}
+
+fn parse_action_outcome(outcome: Value, dry_run: bool) -> Result<ActionResult, ModuleError> {
+    let status = outcome
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let queued = outcome
+        .get("queued")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let error = outcome
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    if let Some(error) = error {
+        return Err(ModuleError::Failed(error.to_owned()));
+    }
+    if status == "failed" {
+        return Err(ModuleError::Failed(
+            i18n::ACTION_DIALOG_ACTION_FAILED.to_owned(),
+        ));
+    }
+    if status == "skipped" {
+        return Err(ModuleError::Rejected(
+            i18n::ACTION_DIALOG_SKIPPED.to_owned(),
+        ));
+    }
+    if let Some(result) = outcome.get("result").filter(|value| !value.is_null()) {
+        return serde_json::from_value::<ActionResult>(result.clone()).map_err(|err| {
+            ModuleError::Failed(format!("{}: {err}", i18n::ACTION_DIALOG_INVALID_RESULT))
+        });
+    }
+    if queued || status == "queued" {
+        return Ok(ActionResult {
+            message: i18n::ACTION_DIALOG_QUEUED.to_owned(),
+            dry_run,
+            payload_preview: None,
+        });
+    }
+    Err(ModuleError::Failed(
+        i18n::ACTION_DIALOG_MISSING_RESULT.to_owned(),
+    ))
+}
+
+fn non_empty_filter(value: String) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn payload_text(request: &ExtensionUiRequest, keys: &[&str]) -> Option<String> {

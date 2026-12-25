@@ -1,6 +1,5 @@
 //! Hive-side pipeline orchestration state machine, see spec §3 UC-6 mode B, §5.2 and plan T19.
 //!
-//! Red skeleton: the public types and semantics are fixed here, implementations follow in T19.
 //! The module must not depend on `hive-pi` (dependency direction: `hive-core` is the bottom
 //! layer), therefore the reviewer `Verdict` used by orchestration lives here.
 
@@ -38,14 +37,75 @@ pub enum OrchestratorError {
     Invalid(String),
 }
 
+/// Parses one numbered task line (`N. Title` or `N) Title`, optional leading whitespace).
+fn parse_task_line(line: &str) -> Option<(u32, String)> {
+    let trimmed = line.trim_start();
+    let (digit_end, _) = trimmed
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii_digit())?;
+    if digit_end == 0 {
+        return None;
+    }
+    let number: u32 = trimmed[..digit_end].parse().ok()?;
+    let rest = &trimmed[digit_end..];
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    if rest.chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+        return None;
+    }
+    Some((number, rest.trim().to_owned()))
+}
+
 /// Primary plan contract: numbered task lines such as `1. Fix parser` or `2) Add tests`.
 ///
 /// Leading non-task lines are ignored. Indented lines following a numbered task line are
 /// collected into that task's trimmed `body` (joined with `\n`); a blank line or the next task
 /// ends the body. Returns [`OrchestratorError::NoTasks`] when at least one numbered task is
 /// required but none is found.
-pub fn parse_plan(_text: &str) -> Result<Plan, OrchestratorError> {
-    todo!("T19: parse numbered plan tasks with optional indented bodies")
+pub fn parse_plan(text: &str) -> Result<Plan, OrchestratorError> {
+    let mut tasks: Vec<PlanTask> = Vec::new();
+    let mut current: Option<usize> = None;
+
+    for line in text.lines() {
+        if let Some((number, title)) = parse_task_line(line) {
+            tasks.push(PlanTask {
+                number,
+                title,
+                body: None,
+            });
+            current = Some(tasks.len() - 1);
+            continue;
+        }
+        if line.trim().is_empty() {
+            current = None;
+            continue;
+        }
+        let is_indented = line.chars().next().is_some_and(|ch| ch.is_whitespace());
+        if is_indented {
+            if let Some(index) = current {
+                if let Some(task) = tasks.get_mut(index) {
+                    let body_line = line.trim();
+                    match &mut task.body {
+                        Some(body) => {
+                            body.push('\n');
+                            body.push_str(body_line);
+                        }
+                        None => task.body = Some(body_line.to_owned()),
+                    }
+                }
+            }
+        } else {
+            current = None;
+        }
+    }
+
+    if tasks.is_empty() {
+        Err(OrchestratorError::NoTasks)
+    } else {
+        Ok(Plan {
+            tasks,
+            raw: text.to_owned(),
+        })
+    }
 }
 
 /// Fallback parser for planner output without a numbered task list.
@@ -54,8 +114,59 @@ pub fn parse_plan(_text: &str) -> Result<Plan, OrchestratorError> {
 /// used as tasks; if there are no headings, bullet items (`- ...`, `* ...`) are used. Numbers
 /// are assigned sequentially from 1. Never panics and returns an empty task list when nothing
 /// matches.
-pub fn parse_plan_fallback(_text: &str) -> Plan {
-    todo!("T19: fallback plan parsing from markdown headings or bullet lists")
+pub fn parse_plan_fallback(text: &str) -> Plan {
+    if let Ok(plan) = parse_plan(text) {
+        return plan;
+    }
+
+    let mut headings: Vec<PlanTask> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('#') {
+            continue;
+        }
+        let title = trimmed.trim_start_matches('#').trim();
+        if title.is_empty() {
+            continue;
+        }
+        let number = headings.len() as u32 + 1;
+        headings.push(PlanTask {
+            number,
+            title: title.to_owned(),
+            body: None,
+        });
+    }
+    if !headings.is_empty() {
+        return Plan {
+            tasks: headings,
+            raw: text.to_owned(),
+        };
+    }
+
+    let mut bullets: Vec<PlanTask> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        else {
+            continue;
+        };
+        let title = rest.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let number = bullets.len() as u32 + 1;
+        bullets.push(PlanTask {
+            number,
+            title: title.to_owned(),
+            body: None,
+        });
+    }
+    Plan {
+        tasks: bullets,
+        raw: text.to_owned(),
+    }
 }
 
 /// Reviewer verdict over the integrated coder round.
@@ -76,7 +187,10 @@ pub struct OrchestratorConfig {
 
 impl Default for OrchestratorConfig {
     fn default() -> Self {
-        todo!("T19: default max_fix_rounds = 2, max_parallel_coders = 3")
+        Self {
+            max_fix_rounds: 2,
+            max_parallel_coders: 3,
+        }
     }
 }
 
@@ -118,42 +232,48 @@ pub struct FixAssignment {
 /// State machine for plan -> N coders -> reviewer -> fix rounds, see spec §3 UC-6 mode B.
 #[derive(Debug)]
 pub struct Orchestrator {
-    // Filled in by T19; the fields are intentionally private to keep the phase transitions
-    // authoritative through the methods below.
-    #[allow(dead_code)]
+    // Private to keep the phase transitions authoritative through the methods below.
     config: OrchestratorConfig,
-    #[allow(dead_code)]
     phase: OrchestratorPhase,
-    #[allow(dead_code)]
     plan: Option<Plan>,
-    #[allow(dead_code)]
     outcomes: Vec<CoderOutcome>,
-    #[allow(dead_code)]
     fix_assignments: Vec<FixAssignment>,
 }
 
 impl Orchestrator {
     /// Creates an orchestrator starting in [`OrchestratorPhase::Planning`].
-    pub fn new(_config: OrchestratorConfig) -> Self {
-        todo!("T19: create orchestrator in Planning phase")
+    pub fn new(config: OrchestratorConfig) -> Self {
+        Self {
+            config,
+            phase: OrchestratorPhase::Planning,
+            plan: None,
+            outcomes: Vec::new(),
+            fix_assignments: Vec::new(),
+        }
     }
 
     /// Current phase.
     pub fn phase(&self) -> &OrchestratorPhase {
-        todo!("T19: return current phase")
+        &self.phase
     }
 
     /// Resets the run to [`OrchestratorPhase::Planning`], clearing plan, outcomes and fix
     /// assignments.
     pub fn start_planning(&mut self) {
-        todo!("T19: reset state to Planning")
+        self.phase = OrchestratorPhase::Planning;
+        self.plan = None;
+        self.outcomes.clear();
+        self.fix_assignments.clear();
     }
 
     /// Stores the parsed plan and transitions from `Planning` to `Coding { round: 0 }`.
     ///
     /// Resets per-round coder outcomes and fix assignments.
-    pub fn set_plan(&mut self, _plan: Plan) {
-        todo!("T19: store plan and enter Coding round 0")
+    pub fn set_plan(&mut self, plan: Plan) {
+        self.plan = Some(plan);
+        self.outcomes.clear();
+        self.fix_assignments.clear();
+        self.phase = OrchestratorPhase::Coding { round: 0 };
     }
 
     /// Records the outcome of one coder task in the current coding round.
@@ -162,8 +282,32 @@ impl Orchestrator {
     /// failed coder (`ok: false`) does not abort the run. Once every task in the plan has an
     /// outcome, transitions from `Coding { round }` to `Reviewing { round }`. Calls outside the
     /// `Coding` phase are ignored.
-    pub fn coder_finished(&mut self, _outcome: CoderOutcome) {
-        todo!("T19: record coder outcome and enter Reviewing when all tasks finished")
+    pub fn coder_finished(&mut self, outcome: CoderOutcome) {
+        let round = match &self.phase {
+            OrchestratorPhase::Coding { round } => *round,
+            _ => return,
+        };
+
+        if let Some(existing) = self
+            .outcomes
+            .iter_mut()
+            .find(|recorded| recorded.task_number == outcome.task_number)
+        {
+            *existing = outcome;
+        } else {
+            self.outcomes.push(outcome);
+        }
+
+        let all_finished = self.plan.as_ref().is_some_and(|plan| {
+            plan.tasks.iter().all(|task| {
+                self.outcomes
+                    .iter()
+                    .any(|recorded| recorded.task_number == task.number)
+            })
+        });
+        if all_finished {
+            self.phase = OrchestratorPhase::Reviewing { round };
+        }
     }
 
     /// Handles the reviewer verdict for the current `Reviewing { round }` phase.
@@ -177,8 +321,48 @@ impl Orchestrator {
     ///   `Failed("max fix rounds exceeded")` and returns
     ///   [`OrchestratorError::MaxFixRoundsExceeded`].
     /// - Any other phase: returns [`OrchestratorError::Invalid`].
-    pub fn on_review(&mut self, _verdict: Verdict) -> Result<(), OrchestratorError> {
-        todo!("T19: apply reviewer verdict and drive fix rounds")
+    pub fn on_review(&mut self, verdict: Verdict) -> Result<(), OrchestratorError> {
+        let round = match &self.phase {
+            OrchestratorPhase::Reviewing { round } => *round,
+            _ => {
+                return Err(OrchestratorError::Invalid(format!(
+                    "review verdict in phase {:?}",
+                    self.phase
+                )));
+            }
+        };
+
+        match verdict {
+            Verdict::Approve => {
+                self.phase = OrchestratorPhase::Done;
+                Ok(())
+            }
+            Verdict::RequestChanges => {
+                if round < self.config.max_fix_rounds {
+                    let mut assignments: Vec<FixAssignment> = self
+                        .outcomes
+                        .iter()
+                        .filter_map(|recorded| {
+                            recorded
+                                .session_id
+                                .as_ref()
+                                .map(|session_id| FixAssignment {
+                                    task_number: recorded.task_number,
+                                    session_id: session_id.clone(),
+                                })
+                        })
+                        .collect();
+                    assignments.sort_by_key(|assignment| assignment.task_number);
+                    self.fix_assignments = assignments;
+                    self.outcomes.clear();
+                    self.phase = OrchestratorPhase::Coding { round: round + 1 };
+                    Ok(())
+                } else {
+                    self.phase = OrchestratorPhase::Failed("max fix rounds exceeded".to_owned());
+                    Err(OrchestratorError::MaxFixRoundsExceeded)
+                }
+            }
+        }
     }
 
     /// Fix assignments recorded for the current/last fix round, ordered by task number.
@@ -186,6 +370,6 @@ impl Orchestrator {
     /// Cleared by [`Orchestrator::start_planning`], [`Orchestrator::set_plan`] and replaced when
     /// a new fix round starts.
     pub fn fix_assignments(&self) -> &[FixAssignment] {
-        todo!("T19: return fix assignments for the current/last fix round")
+        &self.fix_assignments
     }
 }
