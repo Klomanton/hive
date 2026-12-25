@@ -29,7 +29,6 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[test]
-#[ignore = "blocked by T23"]
 fn systemd_unit_is_valid_and_has_no_secrets() {
     let unit = read_repo_file("contrib/systemd/hived.service");
     for section in ["[Unit]", "[Service]", "[Install]"] {
@@ -63,7 +62,6 @@ fn systemd_unit_is_valid_and_has_no_secrets() {
 }
 
 #[test]
-#[ignore = "blocked by T23"]
 fn desktop_entry_is_valid() {
     let desktop = read_repo_file("contrib/hive.desktop");
     assert!(
@@ -103,7 +101,6 @@ fn desktop_entry_is_valid() {
 }
 
 #[test]
-#[ignore = "blocked by T23"]
 fn icon_is_svg() {
     let icon = read_repo_file("contrib/hive.svg");
     let trimmed = icon.trim();
@@ -112,7 +109,6 @@ fn icon_is_svg() {
 }
 
 #[test]
-#[ignore = "blocked by T23"]
 fn pkgbuild_builds_and_packages_all_binaries() {
     let pkgbuild = read_repo_file("contrib/PKGBUILD");
     for needle in [
@@ -161,7 +157,6 @@ fn pkgbuild_builds_and_packages_all_binaries() {
 }
 
 #[test]
-#[ignore = "blocked by T23"]
 fn pkgbuild_passes_makepkg_printsrcinfo_when_available() {
     let contrib = repo_path("contrib");
     assert!(

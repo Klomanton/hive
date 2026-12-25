@@ -1,0 +1,42 @@
+# Maintainer: hive contributors
+pkgname=hive
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Desktop workspace for pi agents: projects, long-lived sessions, history, notifications and trackers'
+arch=('x86_64')
+url='https://github.com/Klomanton/hive'
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'rust')
+source=()
+sha256sums=()
+# Cargo's release profile already controls Rust LTO. makepkg's lto option adds
+# -flto=auto to CFLAGS, which turns the bundled sqlite C archive (libsqlite3.a,
+# rusqlite's `bundled` feature) into GCC LTO objects that rust-lld cannot link.
+options=(!lto)
+
+# Built from the local repository checkout: this PKGBUILD lives in <repo>/contrib/,
+# so the workspace root is one level above $startdir. rusqlite is compiled with the
+# bundled feature, so no system sqlite is needed.
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked -p hive-ui -p hive-daemon -p hive-cli
+}
+
+package() {
+  local repo="$startdir/.."
+
+  install -Dm755 "$repo/target/release/hive" "$pkgdir/usr/bin/hive"
+  install -Dm755 "$repo/target/release/hived" "$pkgdir/usr/bin/hived"
+  install -Dm755 "$repo/target/release/hive-cli" "$pkgdir/usr/bin/hive-cli"
+
+  install -Dm644 "$repo/contrib/systemd/hived.service" \
+    "$pkgdir/usr/lib/systemd/user/hived.service"
+  install -Dm644 "$repo/contrib/hive.desktop" \
+    "$pkgdir/usr/share/applications/hive.desktop"
+  install -Dm644 "$repo/contrib/hive.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/hive.svg"
+  install -Dm644 "$repo/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

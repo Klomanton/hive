@@ -1,17 +1,18 @@
 # hive
 
 Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents: projects from local
-directories, long-lived agent sessions, history, statuses, notifications, and Nexus/Trello tasks with
-confirmed writes.
+directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
+source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: pre-alpha.** M0, M1, M2, M3, M4 and M5 are implemented: the Rust workspace, the SQLite
-store, the pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, pi
-supervisor, event stream with `seq`, graceful shutdown, source modules, orchestration, concurrency
-limit and queue), the `hive-cli` client (`up`, `down`, `status`, `projects`, `sessions`, `send`,
-`focus`, `events`) and the `hive` GUI binary on top of `hived`/`hive-cli` (projects, chat,
-history, subscriptions, source modules, pipeline stepper). The GUI binary is `hive` (its crate is
-`hive-ui`, which holds the view models; the binary is not named `hive-ui`), and the daemon binary
-is `hived`.
+**Status: v1.0 complete and released (version 0.1.0).** M0–M6 (T1–T24 and T72–T74) are implemented: the Rust
+workspace, the SQLite store, the pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon
+(unix socket, pi supervisor, event stream with `seq`, graceful shutdown, source modules,
+orchestration, concurrency limit and queue), the `hive-cli` client (`up`, `down`, `status`,
+`projects`, `sessions`, `send`, `focus`, `events`), the `hive` GUI binary on top of
+`hived`/`hive-cli` (projects, chat, history, subscriptions, source modules, pipeline stepper),
+the shell tab (`hive-term`), the Omarchy bar widget, packaging (`contrib/`), documentation and
+release metadata. The GUI binary is `hive` (its crate is `hive-ui`, which holds the view models;
+the binary is not named `hive-ui`), and the daemon binary is `hived`.
 
 The M2 GUI (Iced 0.14) provides:
 
@@ -51,7 +52,8 @@ The M3 additions provide:
   it before each state transition, and the legacy `state_dir/focus` session-id file is accepted
   as a fallback;
 - an atomic, throttled `status.json` snapshot (daemon info, counts, sessions, subscriptions) for
-  the bar widget;
+  the bar widget, refreshed with a 5 s heartbeat so the widget can distinguish a live daemon from a
+  stale snapshot;
 - a subscriptions page showing active/fallback subscriptions, `checked_at` and per-provider
   readiness badges, with a red active badge on a recent quota error or non-ready active
   provider; provider auth checks run `pi auth check` throttled to 60 s per provider. Opening the
@@ -106,15 +108,131 @@ The M5 additions provide pipelines and concurrency:
   only in v1 (no automatic model switch, spec §10); `state.snapshot` includes `counts` with
   `queued`; `sessions.create` accepts an optional `subscription: "active"|"fallback"`.
 
-M5 (T18–T20) is implemented and all of its skeleton tests were promoted to the green suite; the
-remaining red specification skeletons (`#[ignore = "blocked by Tn"]`) are M6 (T21 shell tab, T22
-bar widget, T23 packaging, T24 release); next is M6.
+The M6 additions provide the terminal tab, bar widget and packaging:
+
+- shell tab: `hive-term` implements a Linux PTY pane on `libc::forkpty` (the shell is a session
+  leader with its own controlling terminal; closing/dropping the pane kills the whole process
+  group), and the GUI `Terminal` page opens shell tabs in a project directory, independent of
+  agent sessions and the daemon. The terminal backend is deliberately a minimal PTY wrapper with
+  plain-text screen output, not a full terminal emulator (see
+  [docs/adr/0010-terminal-backend-forkpty.md](docs/adr/0010-terminal-backend-forkpty.md));
+- Omarchy bar widget in `contrib/omarchy/plugins/klomanton.hive/`: reads `status.json`, shows
+  running/waiting/error counts, hides itself when the daemon is absent or the snapshot is stale,
+  and clicks focus the most relevant session through `hive-cli focus <session_id>`;
+- packaging in `contrib/`: `PKGBUILD` (Arch package installing `hive`, `hived`, `hive-cli`, the
+  systemd user unit, desktop entry and icon), `systemd/hived.service` (user unit, no root, only
+  the unix socket), `hive.desktop` and `hive.svg`;
+- release deliverables: this README, `docs/architecture.md`, `docs/adr/`, `CHANGELOG.md` and the
+  CI workflow covering formatting, clippy, tests and release build.
 
 ## Documents
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
+- [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0013)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
+- [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
+- [CHANGELOG.md](CHANGELOG.md) — release notes
+
+## Installation
+
+Requirements:
+
+- Linux with Wayland (X11 and other platforms are not supported);
+- a stable Rust toolchain via [rust-toolchain.toml](rust-toolchain.toml) (includes `rustfmt` and
+  `clippy` for checks);
+- `pi` available in `PATH` with its agent directory at `~/.pi/agent` (pi ≥ the version documented in
+  the pi RPC docs; the daemon spawns `pi --mode rpc`);
+- optional: [Omarchy](https://omarchy.org/) for the bar widget (`omarchy bar put`) — the GUI works
+  without it.
+
+### Build from source
+
+```bash
+cargo build --release
+```
+
+This produces the three release binaries in `target/release/`: `hive` (the GUI), `hived` (the
+daemon) and `hive-cli` (scripts, bar-widget focus and diagnostics). Because the workspace also
+contains `hive-testkit`, the same build produces the `fake-pi` testkit binary used by the test
+suite (it is not needed at runtime). Install the three release binaries into `/usr/bin` (or another
+directory in `PATH`), install the desktop entry/icon/systemd unit, then enable the daemon:
+
+```bash
+sudo install -Dm755 target/release/hive /usr/bin/hive
+sudo install -Dm755 target/release/hived /usr/bin/hived
+sudo install -Dm755 target/release/hive-cli /usr/bin/hive-cli
+sudo install -Dm644 contrib/hive.desktop /usr/share/applications/hive.desktop
+sudo install -Dm644 contrib/hive.svg /usr/share/icons/hicolor/scalable/apps/hive.svg
+sudo install -Dm644 contrib/systemd/hived.service /usr/lib/systemd/user/hived.service
+systemctl --user enable --now hived
+```
+
+The daemon is a per-user service: it owns the SQLite store in `~/.local/share/hive/`, the pi
+processes and the unix socket in `$XDG_RUNTIME_DIR/hive/hived.sock`; it opens no network listeners
+and needs no root.
+
+### Arch package
+
+`contrib/PKGBUILD` builds the release binaries from the repository checkout and installs the
+binaries, the systemd user unit, the desktop entry and the icon:
+
+```bash
+cd contrib
+makepkg -f
+sudo pacman -U hive-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+(The package version follows `pkgver` in `PKGBUILD`.)
+
+### Bar widget (Omarchy)
+
+Copy the QML plugin into the Omarchy user plugin directory and put it on the bar:
+
+```bash
+cp -r contrib/omarchy/plugins/klomanton.hive ~/.config/omarchy/plugins/ \
+  && omarchy bar put klomanton.hive --section right
+```
+
+### Smoke check
+
+With `hived` running, verify the daemon is reachable and the protocol handshake succeeds:
+
+```bash
+hive-cli status
+hive-cli status --json
+```
+
+`hive-cli status --json` prints the daemon version, protocol version, socket path, session counts
+and project count. Launch `hive` from the app launcher or run `hive` directly.
+
+## Known limitations
+
+v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1.md`):
+
+- **Subscriptions are display-only.** There is no automatic subscription switching in v1; changing
+  the model is manual per session (or by changing the default). Role/subscription routing is
+  routing metadata only, and the daemon never substitutes a model behind the user's back.
+- **Attachments and images are not displayed in chat.** Messages render as text/markdown; image
+  and file attachment content is not shown.
+- **No worktree or git branch support in v1.** Agents work in the project's current working
+  directory; per-task worktrees are planned for v1.1.
+- **Nexus and Trello modules are not shipped in v1.0** (planned for v1.1). Only the demo module
+  (`hive-mod-demo`) ships and is enabled by default.
+- **No in-app diff review, commit or push.** Use the shell tab or your own git tooling.
+- **No full-text search across history and no export.** History search covers the session list;
+  session text remains in pi's session files.
+- **No themes beyond the Omarchy light/dark palette and no i18n beyond English** (Russian is
+  planned for v1.7).
+- **Linux/Wayland only, single user, no remote machines.** No macOS/Windows build; agents run on
+  this machine only (remote projects are usable through `ssh` in the shell tab).
+- **Hive-side orchestration has no dedicated GUI trigger in v1.** The pipeline stepper and
+  verdict banner work for sessions running the planner preset; `run_orchestration` is the daemon
+  seam for orchestration and is exercised through fake-pi tests.
+- **The shell tab terminal backend is a minimal PTY** (`libc::forkpty` with plain-text screen
+  output), not a full terminal emulator; shell applications that need cursor addressing or
+  advanced terminal features may render imperfectly.
 
 ## Build and test
 
@@ -122,30 +240,32 @@ Requires a stable Rust toolchain (`rust-toolchain.toml`), Linux only.
 
 ```bash
 cargo build --workspace
-cargo test --workspace              # green foundation tests; ignored skeletons are skipped
-scripts/test-foundation.sh          # fmt + clippy + green tests, as in CI
-scripts/test-spec.sh                # red specification skeletons, per-task summary; always exits 0
-cargo test --workspace -- --ignored # same skeletons directly (expected to fail while tasks are open)
+cargo test --workspace              # green test suite
+scripts/test-foundation.sh          # fmt + clippy + tests, as in CI
+scripts/test-spec.sh                # per-task ignored-skeleton summary: 0/0 for all tasks
+cargo test --workspace -- --ignored # same check directly (no ignored tests in v1.0)
 ```
 
-Expected test counts change as tasks are implemented and skeletons are promoted to the green suite;
-see [docs/testing.md](docs/testing.md) for the test layers, task → tests map and conventions.
+v1.0 has no ignored test skeletons; see [docs/testing.md](docs/testing.md) for the test layers,
+task → tests map and conventions.
 
 ## Layout
 
 ```
 crates/
-  hive-core/      domain types, config, XDG paths
+  hive-core/      domain types, config, XDG paths, scheduling, orchestrator state machine, subs
   hive-store/     SQLite schema, migrations, repositories, busy retry
-  hive-pi/        pi RPC client: spawn, JSONL transport, commands/events, state mapping
+  hive-pi/        pi RPC client: spawn, JSONL transport, commands/events, state mapping, pipelines
   hive-ipc/       daemon <-> client protocol (JSONL, methods, events, seq)
   hive-daemon/    hived binary: unix socket, pi supervisor, event stream, modules/notify, orchestration/scheduler
-  hive-cli/       hive-cli binary: scripts, bar widget, diagnostics
+  hive-cli/       hive-cli binary: scripts, bar widget focus, diagnostics
   hive-mod-api/   embeddable module contract (Module, Item, ActionSpec, registry)
   hive-mod-demo/  demo module for v1 (fixtures, dry-run, rate limit)
   hive-ui/        GUI binary hive + view models (Iced 0.14)
-  hive-term/      terminal wrapper (iced_term/PTY, T21)
+  hive-term/      shell terminal pane (libc::forkpty PTY, plain-text screen, T21)
   hive-testkit/   fake-pi and shared fixtures
+contrib/          PKGBUILD, systemd user unit, desktop entry/icon, Omarchy bar widget
+docs/             spec, plan, architecture, ADRs, testing, roadmap
 scripts/          test and soak helpers
 ```
 

@@ -1,0 +1,21 @@
+{
+  "tooltip.summary": "Hive · %1 running · %2 waiting · %3 error",
+  "tooltip.session": "%1 — %2 (%3)",
+  "tooltip.none": "No active sessions",
+  "tooltip.more": {
+    "one": "+%1 more",
+    "other": "+%1 more"
+  },
+  "state.created": "created",
+  "state.queued": "queued",
+  "state.starting": "starting",
+  "state.idle": "idle",
+  "state.running": "running",
+  "state.waiting_user": "waiting for you",
+  "state.compacting": "compacting",
+  "state.done": "done",
+  "state.error": "error",
+  "state.stopped": "stopped",
+  "state.interrupted": "interrupted",
+  "state.unknown": "unknown"
+}

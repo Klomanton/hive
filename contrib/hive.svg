@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Hive">
+  <title>Hive</title>
+  <g stroke="#1f2933" stroke-width="3" stroke-linejoin="round">
+    <polygon fill="#2f3b4a" points="51.2,17.7 45.8,27.2 34.8,27.2 29.2,17.7 34.8,8.2 45.8,8.2"/>
+    <polygon fill="#2f3b4a" points="51.2,36.8 45.8,46.3 34.8,46.3 29.2,36.8 34.8,27.2 45.8,27.2"/>
+    <polygon fill="#f6b93b" points="34.8,27.2 29.2,36.8 18.2,36.8 12.8,27.2 18.2,17.7 29.2,17.7"/>
+    <polygon fill="#f6b93b" points="34.8,46.3 29.2,55.8 18.2,55.8 12.8,46.3 18.2,36.8 29.2,36.8"/>
+  </g>
+</svg>

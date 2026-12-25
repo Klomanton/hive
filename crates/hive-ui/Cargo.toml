@@ -14,6 +14,7 @@ hive-core = { workspace = true }
 hive-ipc = { workspace = true }
 hive-mod-api = { workspace = true }
 hive-pi = { workspace = true }
+hive-term = { path = "../hive-term" }
 iced = { version = "0.14", default-features = false, features = ["advanced", "markdown", "thread-pool", "tiny-skia", "wayland"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

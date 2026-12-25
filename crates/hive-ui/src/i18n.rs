@@ -499,3 +499,37 @@ pub const PIPELINE_STEP_FAILED: &str = "failed";
 
 /// Prefix for the generic pipeline step label when neither title nor agent is present.
 pub const PIPELINE_STEP_FALLBACK_PREFIX: &str = "Step";
+
+/// Toolbar button that opens the terminal page.
+pub const TERMINAL_BUTTON: &str = "Terminal";
+
+/// Toolbar/page title for the terminal page.
+pub const TERMINAL_TITLE: &str = "Terminal";
+
+/// Button that returns from the terminal page to the workspace.
+pub const TERMINAL_BACK: &str = "Back to workspace";
+
+/// Button that opens a new terminal tab in the active project.
+pub const TERMINAL_OPEN: &str = "Open terminal";
+
+/// Button that closes a terminal tab.
+pub const TERMINAL_CLOSE: &str = "Close";
+
+/// Placeholder for the terminal command input.
+pub const TERMINAL_INPUT_PLACEHOLDER: &str = "Type a command…";
+
+/// Button that submits the terminal command input.
+pub const TERMINAL_SEND: &str = "Run";
+
+/// Empty state when no terminal tab is open.
+pub const TERMINAL_EMPTY: &str = "No terminal tab is open. Open a terminal in the active project.";
+
+/// One-line status when opening a terminal without an active project.
+pub const TERMINAL_NO_ACTIVE_PROJECT: &str =
+    "No active project — select a project before opening a terminal.";
+
+/// Shown inside a terminal tab when its shell pane could not be started.
+pub const TERMINAL_PANE_UNAVAILABLE: &str = "Terminal pane is not available.";
+
+/// Prefix for an error shown when sending input to the terminal fails.
+pub const TERMINAL_INPUT_FAILED: &str = "Terminal input failed";

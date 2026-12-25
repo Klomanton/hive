@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_core::SessionState;
 use hive_daemon::notify::StatusFile;
@@ -437,6 +437,57 @@ fn crashed_session_appears_in_status_json_with_error_state() {
         .expect("crashed session in status.json");
     assert_eq!(session.state, SessionState::Error);
     assert!(session.since > 0, "since = {}", session.since);
+
+    stop_daemon(conn, handle);
+}
+
+/// T22 review finding: hived heartbeats status.json so the bar widget's 10 s staleness check
+/// keeps a live daemon visible during a waiting session with no further state changes.
+#[test]
+fn status_json_heartbeat_advances_updated_at_without_state_change() {
+    let env = SandboxEnv::new();
+    let status_file = env.state_dir().join("status.json");
+    write_config(&env, &status_file, None);
+    let (socket_path, handle) = start_daemon(&env, "basic_run");
+
+    let mut conn = TestConn::connect(&socket_path);
+    conn.hello();
+    // Initial write without any session transition; there are no further state changes below.
+    conn.call_ok("notify.test", json!({}));
+    let initial = wait_for_status(&status_file, Duration::from_secs(3), |status| {
+        status.updated_at > 0
+    });
+    let initial_updated_at = initial.updated_at;
+    let started_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after unix epoch")
+        .as_secs();
+    assert!(initial_updated_at > 0 && initial.daemon.pid == std::process::id());
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let heartbeat = loop {
+        if let Some(status) = read_status(&status_file) {
+            if status.updated_at > initial_updated_at {
+                break status;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status.json at {} stayed at updated_at={initial_updated_at} (now {started_secs})",
+            status_file.display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(heartbeat.updated_at > initial_updated_at);
+    assert_eq!(heartbeat.daemon, initial.daemon);
+    assert_eq!(heartbeat.counts, initial.counts);
+    assert_eq!(heartbeat.sessions, initial.sessions);
+    assert_eq!(heartbeat.subs, initial.subs);
+
+    let raw = fs::read_to_string(&status_file).expect("read status.json after heartbeat");
+    let parsed: StatusFile =
+        serde_json::from_str(&raw).expect("status.json still parses with the spec schema");
+    assert_eq!(parsed.updated_at, heartbeat.updated_at);
 
     stop_daemon(conn, handle);
 }

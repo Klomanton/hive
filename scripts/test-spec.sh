@@ -53,7 +53,15 @@ fi
 
 if ! grep -Eq '^test [^ ]+ \.\.\. (ok|FAILED)$' "$out"; then
     echo
-    echo "result: cargo test did not run any ignored tests (exit $cargo_status)"
+    if [ "$cargo_status" -eq 0 ]; then
+        for t in $tasks; do
+            printf "  %-4s passed=0 failed=0\n" "$t"
+        done
+        printf "  %-4s passed=0 failed=0\n" "ALL"
+        echo "result: no ignored skeletons remain (all tasks 0/0)"
+        exit 0
+    fi
+    echo "result: cargo test -- --ignored failed before running tests (exit $cargo_status)"
     echo "---- cargo output (last 60 lines) ----"
     tail -n 60 "$out"
     exit 0

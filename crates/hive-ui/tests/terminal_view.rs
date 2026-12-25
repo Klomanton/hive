@@ -4,7 +4,6 @@ use hive_ui::terminal::TerminalTabs;
 
 /// T21: opening, activating and closing tabs updates the active selection. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn open_close_and_activate_update_state() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut tabs = TerminalTabs::new();
@@ -28,7 +27,6 @@ fn open_close_and_activate_update_state() {
 
 /// T21: closing one tab keeps the other tab alive. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn closing_one_tab_keeps_the_other() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut tabs = TerminalTabs::new();
@@ -44,7 +42,6 @@ fn closing_one_tab_keeps_the_other() {
 
 /// T21 / UC-9: tabs remember their project directory and title. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn tabs_remember_project_path_and_title() {
     let first_project = tempfile::tempdir().expect("tempdir");
     let second_project = tempfile::tempdir().expect("tempdir");
@@ -71,7 +68,6 @@ fn tabs_remember_project_path_and_title() {
 /// T21 / spec §12: closing the last tab leaves a non-empty single-line empty-state text.
 /// Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn closing_last_tab_leaves_empty_state_text() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut tabs = TerminalTabs::new();

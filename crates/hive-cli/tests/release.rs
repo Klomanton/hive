@@ -10,7 +10,6 @@ fn read_repo_file(relative: &str) -> String {
 }
 
 #[test]
-#[ignore = "blocked by T24"]
 fn readme_documents_install_and_limitations() {
     let readme = read_repo_file("README.md");
     let lower = readme.to_lowercase();
@@ -39,7 +38,6 @@ fn readme_documents_install_and_limitations() {
 }
 
 #[test]
-#[ignore = "blocked by T24"]
 fn architecture_doc_is_present() {
     let path = repo_path("docs/architecture.md");
     let metadata = std::fs::metadata(&path)
@@ -51,7 +49,6 @@ fn architecture_doc_is_present() {
 }
 
 #[test]
-#[ignore = "blocked by T24"]
 fn adr_directory_has_at_least_one_record() {
     let dir = repo_path("docs/adr");
     let entries = std::fs::read_dir(&dir)
@@ -76,7 +73,6 @@ fn adr_directory_has_at_least_one_record() {
 }
 
 #[test]
-#[ignore = "blocked by T24"]
 fn changelog_mentions_release_version_and_date() {
     let changelog = read_repo_file("CHANGELOG.md");
     assert!(
@@ -90,7 +86,6 @@ fn changelog_mentions_release_version_and_date() {
 }
 
 #[test]
-#[ignore = "blocked by T24"]
 fn ci_workflow_runs_fmt_clippy_tests_and_build() {
     let ci = read_repo_file(".github/workflows/ci.yml");
     for needle in ["cargo fmt", "clippy", "cargo test", "cargo build"] {

@@ -4,9 +4,12 @@
 уведомления, статусы подписок, пайплайны planner → coder → reviewer, вкладка shell,
 чтение/запись в Nexus и Trello с подтверждением.
 
-- Стек: Rust, Iced 0.14 (+ `iced_term` 0.8, `alacritty_terminal`, `portable-pty`), Linux/Wayland only.
+- Стек: Rust, Iced 0.14; терминал shell-вкладки — собственный PTY на `libc::forkpty` в `hive-term`
+  (отклонение от первоначального `iced_term` 0.8, см. `docs/adr/0010-terminal-backend-forkpty.md`),
+  Linux/Wayland only.
 - Лицензия: MIT. Проект публичный.
 - Репозиторий: `~/work/hive`.
+- Статус: v1.0 (M0–M6, задачи T1–T24 и T72–T74) реализован.
 
 ## Решения (ADR кратко)
 
@@ -15,8 +18,8 @@
    рендерятся нативно (Iced `markdown`), а статус «ждёт меня» берётся из `extension_ui_request`.
 2. **Демон владеет процессами.** `hived` держит pi-процессы, SQLite и сокет; GUI (`hive`) — клиент.
    Закрытие окна не убивает агентов; после логина демон поднимается сам (systemd user unit).
-3. **Терминал — только для shell.** Вкладка shell на проект через `iced_term` (PTY + alacritty_terminal).
-   Агенты терминал не используют.
+3. **Терминал — только для shell.** Вкладка shell на проект — PTY на `libc::forkpty` в `hive-term`
+   (ADR 0010 заменил первоначальный `iced_term` + `alacritty_terminal`). Агенты терминал не используют.
 4. **История: pi — истина по тексту, hive — по метаданным.** Текст сессии остаётся в
    `~/.pi/agent/sessions/*.jsonl`; в `hive.db` индекс: проект, название, модель, пресет, статус,
    ссылка на файл сессии, ссылка на задачу трекера. Возобновление — `pi --session <path|id>`.
@@ -47,7 +50,7 @@ crates/
   hive-daemon/             # бинарь hived
   hive-ui/                 # бинарь hive (GUI, Iced)
   hive-cli/                # бинарь hive-cli (скрипты, бар, диагностика)
-  hive-term/               # обёртка iced_term (PTY), изоляция нестабильного API
+  hive-term/               # PTY-панель shell на libc::forkpty (ADR 0010)
 contrib/
   systemd/hived.service    # user unit
   omarchy/plugins/<user>.hive/  # QML-виджет бара
@@ -230,7 +233,8 @@ fallback-парсинг; повтор шага вручную.
 ### M6. Терминал, бар, упаковка
 
 **T21. Вкладка shell**
-Цель: `hive-term` обёртка над `iced_term`, shell в каталоге проекта, ресайз, закрытие.
+Цель: `hive-term` — PTY на `libc::forkpty` (ADR 0010, вместо `iced_term`), shell в каталоге проекта,
+ресайз, закрытие.
 Файлы: `crates/hive-term/src/lib.rs`, `crates/hive-ui/src/views/terminal.rs`.
 Приёмка: `echo $PWD` в панели печатает путь проекта; закрытие вкладки не течёт (тест на Drop).
 
@@ -260,9 +264,9 @@ macOS/Windows; темы и кастомизация сверх Omarchy; встр
 
 | Риск | Что делаем |
 |---|---|
-| `iced_term` 0.8 — нестабильный API | изолирован в `hive-term`; панель можно отключить фичой без потери остального |
+| `iced_term` 0.8 — нестабильный API | отказ от зависимости: PTY на `libc::forkpty` в `hive-term` (ADR 0010), простая plain-text панель; бэкенд изолирован и при необходимости заменяем |
 | pi RPC меняется между версиями | fake-pi контрактные тесты + smoke против реального pi перед релизом; пин версии в README |
-| Демон и логин/локскрин | systemd user unit + автоматический fallback: UI поднимает `hived`, если сокета нет |
+| Демон и логин/локскрин | systemd user unit; если сокета нет, GUI открывается локально со строкой статуса (демон поднимают systemd или `hive-cli up`) |
 | Действие модуля неверным статусом | только подтверждение, dry-run, аудит `module_actions`, отмена |
 | Память/скорость при 10+ сессиях | лимит конкурентности, ленивый рендер истории, профилирование на M5 |
 

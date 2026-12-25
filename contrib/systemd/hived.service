@@ -1,0 +1,16 @@
+[Unit]
+Description=Hive daemon (agent sessions, SQLite state, unix socket)
+Documentation=https://github.com/Klomanton/hive
+# User unit: started with the user manager, no root, no network listeners.
+# The daemon keeps its data in ~/.local/share/hive and listens only on
+# $XDG_RUNTIME_DIR/hive/hived.sock (spec §4 A-2/A-3, §8.1).
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hived
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

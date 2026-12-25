@@ -47,6 +47,9 @@ use crate::{
 const PI_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Grace period between SIGTERM and SIGKILL for pi process groups on shutdown.
 const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Rewrites `status.json` at least this often even when nothing changes, so the bar widget's
+/// 10 s staleness check keeps a live daemon visible (spec §11).
+const STATUS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Serves the daemon until `daemon.shutdown` or SIGTERM/SIGINT.
 pub async fn serve(options: DaemonOptions) -> Result<(), DaemonError> {
@@ -149,10 +152,14 @@ async fn shutdown_sessions(daemon: &Arc<Daemon>) {
 
 async fn status_loop(daemon: Arc<Daemon>) {
     let mut interval = tokio::time::interval(Duration::from_millis(250));
+    let mut last_heartbeat = tokio::time::Instant::now();
     loop {
         interval.tick().await;
         drain_due_actions(&daemon);
-        if daemon.status_dirty.load(Ordering::Acquire) {
+        if last_heartbeat.elapsed() >= STATUS_HEARTBEAT_INTERVAL {
+            last_heartbeat = tokio::time::Instant::now();
+            daemon.schedule_status_flush();
+        } else if daemon.status_dirty.load(Ordering::Acquire) {
             daemon.request_status_flush();
         }
     }

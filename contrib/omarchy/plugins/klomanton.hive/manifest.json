@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "klomanton.hive",
+  "name": "Hive",
+  "version": "0.1.0",
+  "author": "klomanton",
+  "description": "Shows Hive agent sessions in the bar and focuses the most relevant one on click.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Hive",
+    "description": "Shows running and waiting Hive sessions; clicks focus a session",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

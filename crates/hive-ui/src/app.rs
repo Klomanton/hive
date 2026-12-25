@@ -34,6 +34,7 @@ use crate::projects::ProjectList;
 use crate::prompt_dialog::{DialogQueue, DialogState, PromptDialog, PromptDialogKind};
 use crate::sessions::{ProjectSessions, SessionTabs};
 use crate::subs::SubsView;
+use crate::terminal::{TerminalTabId, TerminalTabs};
 use crate::theme::{omarchy_colors_path, Appearance, ThemeState};
 use crate::views;
 
@@ -57,6 +58,7 @@ pub enum AppPage {
     History,
     Subs,
     Modules,
+    Terminal,
 }
 
 /// Messages handled by the GUI.
@@ -103,6 +105,13 @@ pub enum Message {
     OpenModules,
     CloseModules,
     RefreshModules,
+    OpenTerminal,
+    CloseTerminal,
+    TerminalOpenTab,
+    TerminalActivateTab(TerminalTabId),
+    TerminalCloseTab(TerminalTabId),
+    TerminalInputChanged(String),
+    TerminalSubmit,
     SelectModuleTab(String),
     ModuleQueryChanged(String),
     ModuleStateFilterChanged(String),
@@ -261,6 +270,8 @@ pub struct App {
     action_dialog_context: Option<ActionDialogContext>,
     action_dialog_request_id: u64,
     action_dialog_pending: bool,
+    terminal_tabs: TerminalTabs,
+    terminal_input: String,
     extension_statuses: BTreeMap<String, String>,
     known_sessions: BTreeMap<String, SessionSummary>,
     dialogs: BTreeMap<String, DialogQueue>,
@@ -380,6 +391,8 @@ impl App {
             action_dialog_context: None,
             action_dialog_request_id: 0,
             action_dialog_pending: false,
+            terminal_tabs: TerminalTabs::new(),
+            terminal_input: String::new(),
             extension_statuses: BTreeMap::new(),
             known_sessions: BTreeMap::new(),
             dialogs: BTreeMap::new(),
@@ -534,6 +547,16 @@ impl App {
     /// Open session tabs and the active selection.
     pub fn session_tabs(&self) -> &SessionTabs {
         &self.session_tabs
+    }
+
+    /// Open terminal tabs and the active selection.
+    pub fn terminal_tabs(&self) -> &TerminalTabs {
+        &self.terminal_tabs
+    }
+
+    /// Current input of the terminal command field.
+    pub fn terminal_input(&self) -> &str {
+        &self.terminal_input
     }
 
     /// Head prompt dialog displayed as an overlay, if any is pending.
@@ -694,6 +717,30 @@ impl App {
             Message::RefreshModules => {
                 self.refresh_modules();
             }
+            Message::OpenTerminal => {
+                self.open_terminal();
+            }
+            Message::CloseTerminal => {
+                self.close_terminal();
+            }
+            Message::TerminalOpenTab => {
+                self.open_terminal_tab();
+            }
+            Message::TerminalActivateTab(id) => {
+                self.terminal_tabs.activate(id);
+            }
+            Message::TerminalCloseTab(id) => {
+                self.terminal_tabs.close(id);
+                if self.terminal_tabs.tab_count() == 0 {
+                    self.terminal_input.clear();
+                }
+            }
+            Message::TerminalInputChanged(value) => {
+                self.terminal_input = value;
+            }
+            Message::TerminalSubmit => {
+                self.submit_terminal_input();
+            }
             Message::SelectModuleTab(id) => {
                 self.select_module_tab(&id);
             }
@@ -850,6 +897,9 @@ impl App {
                     button(text(i18n::MODULES_BUTTON))
                         .on_press(Message::OpenModules)
                         .style(button::secondary),
+                    button(text(i18n::TERMINAL_BUTTON))
+                        .on_press(Message::OpenTerminal)
+                        .style(button::secondary),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -873,6 +923,15 @@ impl App {
                     .style(button::secondary),
                 button(text(i18n::MODULES_REFRESH))
                     .on_press(Message::RefreshModules)
+                    .style(button::secondary),
+            ]
+            .spacing(8),
+            AppPage::Terminal => row![
+                button(text(i18n::TERMINAL_BACK))
+                    .on_press(Message::CloseTerminal)
+                    .style(button::secondary),
+                button(text(i18n::TERMINAL_OPEN))
+                    .on_press(Message::TerminalOpenTab)
                     .style(button::secondary),
             ]
             .spacing(8),
@@ -911,6 +970,13 @@ impl App {
                 self.error_details.as_deref(),
                 self.details_open,
                 self.module_detail.as_ref(),
+            ),
+            AppPage::Terminal => views::terminal::view_with_status(
+                &self.terminal_tabs,
+                &self.terminal_input,
+                self.status.as_deref(),
+                self.error_details.as_deref(),
+                self.details_open,
             ),
         };
 
@@ -1098,7 +1164,7 @@ impl App {
                 }
                 if matches!(
                     self.page,
-                    AppPage::History | AppPage::Subs | AppPage::Modules
+                    AppPage::History | AppPage::Subs | AppPage::Modules | AppPage::Terminal
                 ) {
                     self.page = AppPage::Workspace;
                 }
@@ -1397,6 +1463,47 @@ impl App {
 
     fn close_modules(&mut self) {
         self.page = AppPage::Workspace;
+    }
+
+    fn open_terminal(&mut self) {
+        self.page = AppPage::Terminal;
+    }
+
+    fn close_terminal(&mut self) {
+        self.page = AppPage::Workspace;
+    }
+
+    fn open_terminal_tab(&mut self) {
+        let Some(project_path) = self.selected_project.clone() else {
+            self.set_plain_status(i18n::TERMINAL_NO_ACTIVE_PROJECT.to_owned());
+            return;
+        };
+        let title = project_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| i18n::TERMINAL_TITLE.to_owned());
+        self.terminal_tabs.open(&project_path, &title);
+        self.terminal_input.clear();
+    }
+
+    fn submit_terminal_input(&mut self) {
+        let line = self.terminal_input.trim().to_owned();
+        if line.is_empty() {
+            return;
+        }
+        match self.terminal_tabs.send_line_to_active(&line) {
+            Ok(()) => {
+                self.terminal_input.clear();
+            }
+            Err(err) => {
+                self.set_plain_status(format!(
+                    "{}: {}",
+                    i18n::TERMINAL_INPUT_FAILED,
+                    one_line(&err.to_string())
+                ));
+            }
+        }
     }
 
     fn refresh_modules(&mut self) {

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hive
+Comment=Desktop workspace for pi agents
+Exec=hive
+Icon=hive
+Terminal=false
+Categories=Development;Utility;
+Keywords=pi;agent;ai;workspace;
+StartupNotify=true

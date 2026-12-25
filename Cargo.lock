@@ -823,6 +823,7 @@ dependencies = [
 name = "hive-term"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -847,6 +848,7 @@ dependencies = [
  "hive-mod-api",
  "hive-mod-demo",
  "hive-pi",
+ "hive-term",
  "hive-testkit",
  "iced",
  "serde",

@@ -47,7 +47,6 @@ fn child_pids(ppid: u32) -> Vec<u32> {
 
 /// T21 acceptance: `echo $PWD` in the pane prints the project directory. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn echo_pwd_prints_project_path() {
     let project = tempfile::tempdir().expect("tempdir");
     let project_path = project.path().to_str().expect("utf-8 temp path");
@@ -65,7 +64,6 @@ fn echo_pwd_prints_project_path() {
 
 /// T21 / UC-9: output markers arrive in command order. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn output_markers_arrive_in_order() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut pane = spawn_in(project.path());
@@ -95,7 +93,6 @@ fn output_markers_arrive_in_order() {
 
 /// T21: resizing before and after output succeeds. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn resize_before_and_after_output_succeeds() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut pane = spawn_in(project.path());
@@ -112,7 +109,6 @@ fn resize_before_and_after_output_succeeds() {
 
 /// T21 / UC-9: closing a tab kills the shell and its children. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn close_kills_shell_and_its_children() {
     let project = tempfile::tempdir().expect("tempdir");
     let mut pane = spawn_in(project.path());
@@ -149,7 +145,6 @@ fn close_kills_shell_and_its_children() {
 
 /// T21: dropping a pane kills the shell within a bounded time. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn drop_kills_shell_process() {
     let project = tempfile::tempdir().expect("tempdir");
     let pane = spawn_in(project.path());
@@ -165,7 +160,6 @@ fn drop_kills_shell_process() {
 
 /// T21 / UC-9: two panes are independent and closing one leaves the other alive. Red skeleton.
 #[test]
-#[ignore = "blocked by T21"]
 fn two_panes_are_independent() {
     let first_project = tempfile::tempdir().expect("tempdir");
     let second_project = tempfile::tempdir().expect("tempdir");
