@@ -18,8 +18,8 @@ hive-core = { workspace = true }
 hive-ipc = { workspace = true }
 hive-mod-api = { workspace = true }
 hive-mod-demo = { workspace = true }
-hive-pi = { workspace = true }
 hive-store = { workspace = true }
+hive-term = { path = "../hive-term" }
 libc = { workspace = true }
 notify-rust = "4"
 serde = { workspace = true }

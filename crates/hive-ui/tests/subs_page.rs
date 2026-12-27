@@ -485,7 +485,7 @@ fn app_subs_status_error_falls_back_to_local_data() {
         "status must be one line: {status:?}"
     );
     assert!(
-        status.contains(hive_ui::i18n::REQUEST_FAILED),
+        status.contains(hive_ui::i18n::request_failed()),
         "unexpected status: {status:?}"
     );
     let view = app.subs_view();

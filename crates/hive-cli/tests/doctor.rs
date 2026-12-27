@@ -338,20 +338,15 @@ fn daemon_running_reports_socket_and_version_ok() {
         eprintln!("skipping: hived binary is not built next to hive-cli");
         return;
     };
-    let Ok(fake_pi) = hive_testkit::binary_path() else {
-        eprintln!("skipping: fake-pi binary is not built");
+    let Ok(fake_console) = hive_testkit::console_binary_path() else {
+        eprintln!("skipping: fake-console binary is not built");
         return;
     };
-    let scenario = hive_testkit::scenario_path("basic_run");
     let sandbox = Sandbox::new();
     fs::create_dir_all(&sandbox.config).expect("create config dir");
     fs::write(
         sandbox.config.join("config.toml"),
-        format!(
-            "[pi]\nbinary = \"{}\"\nextra_args = [\"--scenario\", \"{}\"]\n",
-            fake_pi.display(),
-            scenario.display()
-        ),
+        format!("[pi]\nbinary = \"{}\"\n", fake_console.display()),
     )
     .expect("write config");
 

@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+pub mod console;
+pub use console::{RawExit, RawPty, RawReader};
+
 /// Errors produced by [`TerminalPane`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TerminalError {
@@ -479,7 +482,7 @@ impl Drop for TerminalPane {
 /// The shell is a session leader, but an interactive shell with job control
 /// puts background jobs into their own process groups inside the same session,
 /// so signalling only `-pid` would leave them behind.
-fn signal_session(sid: u32, sig: libc::c_int, reaped: bool) {
+pub(crate) fn signal_session(sid: u32, sig: libc::c_int, reaped: bool) {
     // Once the leader has been reaped its pid may be reused by an unrelated
     // process, so neither the `-sid` group kill nor a direct kill of `sid` is
     // safe; surviving members are still found by the session-id scan.
@@ -505,7 +508,7 @@ fn signal_session(sid: u32, sig: libc::c_int, reaped: bool) {
 
 /// Lists the process ids that belong to session `sid`, including `sid` itself
 /// while it still exists as that session's leader.
-fn session_pids(sid: u32) -> Vec<u32> {
+pub(crate) fn session_pids(sid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return pids;
@@ -574,7 +577,7 @@ fn resolve_shell(requested: &str) -> PathBuf {
 }
 
 /// Reports whether `path` is an executable regular file.
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
         Ok(meta) => meta.is_file() && meta.permissions().mode() & 0o111 != 0,
         Err(_) => false,

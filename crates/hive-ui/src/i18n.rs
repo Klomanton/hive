@@ -1,535 +1,474 @@
-//! English UI strings for v1 (spec §12).
+//! Localized UI strings (spec §12).
 //!
-//! Russian is added in v1.7 together with a language switch; every user-facing string lives here
-//! as a constant so that later translation only touches this module.
-
-/// Application name shown in the window title.
-pub const APP_TITLE: &str = "hive";
-
-/// Left panel header.
-pub const PROJECTS_TITLE: &str = "Projects";
-
-/// Button that starts adding a project.
-pub const ADD_PROJECT: &str = "Add project";
-
-/// Button that confirms adding a project.
-pub const SAVE: &str = "Save";
-
-/// Button that cancels adding a project or closes the active dialog.
-pub const CANCEL: &str = "Cancel";
-
-/// Button that removes a project from the list.
-pub const REMOVE_PROJECT: &str = "Remove";
-
-/// Placeholder for the project path input.
-pub const PROJECT_PATH_PLACEHOLDER: &str = "~/work/project";
-
-/// Suffix shown next to a project whose directory is missing.
-pub const PROJECT_MISSING: &str = "missing";
-
-/// Shortcut hint in the project palette/header.
-pub const PROJECT_PALETTE: &str = "Project palette (Ctrl+P)";
-
-/// Button that creates a new session for the selected project.
-pub const NEW_SESSION: &str = "New session (Ctrl+N)";
-
-/// Button that closes the active session tab.
-pub const CLOSE_TAB: &str = "Close tab (Ctrl+W)";
-
-/// Button that sends the prompt in the composer.
-pub const SEND_PROMPT: &str = "Send (Ctrl+Enter)";
-
-/// Button that stops the running agent.
-pub const STOP: &str = "Stop (Ctrl+.)";
-
-/// Button toggling between light and dark themes.
-pub const TOGGLE_THEME: &str = "Toggle theme";
-
-/// Center pane placeholder until a session is opened.
-pub const SESSION_PLACEHOLDER: &str = "No session selected";
-
-/// Empty state: no projects discovered in configured roots.
-pub const EMPTY_NO_PROJECTS: &str = "No projects yet. Add a project folder to get started.";
-
-/// Empty state: a project has no sessions.
-pub const EMPTY_NO_SESSIONS: &str = "Select a project and start a new session.";
-
-/// Empty state: pi binary was not found.
-pub const EMPTY_NO_PI: &str = "pi was not found. Install pi or check the binary path in settings.";
-
-/// Empty state: no tracker modules are enabled.
-pub const EMPTY_NO_MODULES: &str = "No tracker modules are enabled.";
-
-/// Placeholder in the chat composer input.
-pub const COMPOSER_PLACEHOLDER: &str = "Type a prompt…";
-
-/// Button that sends the prompt as a steering message.
-pub const STEER_PROMPT: &str = "Steer";
-
-/// Button label while an abort has been requested.
-pub const STOPPING: &str = "Stopping…";
-
-/// Indicator shown while context compaction is running.
-pub const COMPACTING: &str = "Compacting context…";
-
-/// Empty chat timeline hint.
-pub const CHAT_EMPTY: &str = "Start the conversation with a prompt.";
-
-/// Label for the model selector.
-pub const MODEL_LABEL: &str = "Model";
-
-/// Placeholder for the model selector.
-pub const MODEL_PLACEHOLDER: &str = "Select model";
-
-/// Label for the thinking level selector.
-pub const THINKING_LABEL: &str = "Thinking";
-
-/// Placeholder for the thinking level selector.
-pub const THINKING_PLACEHOLDER: &str = "Select thinking level";
-
-/// Role label for user messages.
-pub const ROLE_USER: &str = "You";
-
-/// Role label for assistant messages.
-pub const ROLE_ASSISTANT: &str = "Assistant";
-
-/// Tool card state while the call is running.
-pub const TOOL_RUNNING: &str = "running";
-
-/// Tool card state after an error result.
-pub const TOOL_ERROR: &str = "error";
-
-/// Tool card state after a successful result.
-pub const TOOL_DONE: &str = "done";
-
-/// Queue summary prefix for steering messages.
-pub const QUEUE_STEER: &str = "steer";
-
-/// Queue summary prefix for follow-up messages.
-pub const QUEUE_FOLLOW_UP: &str = "follow-up";
-
-/// Default title prefix for newly opened session tabs.
-pub const SESSION_DEFAULT_TITLE: &str = "Session";
-
-/// Short close control on a session tab.
-pub const CLOSE_TAB_BUTTON: &str = "×";
-
-/// Confirmation prompt before closing a running session.
-pub const CLOSE_CONFIRMATION: &str = "This session is running. Close it anyway?";
-
-/// Button that confirms closing a running session.
-pub const CLOSE_CONFIRM: &str = "Close anyway";
-
-/// Status badge label: session created, not started.
-pub const STATUS_CREATED: &str = "Created";
-
-/// Status badge label: waiting for the concurrency limit.
-pub const STATUS_QUEUED: &str = "Queued";
-
-/// Status badge label: process started, RPC not answered yet.
-pub const STATUS_STARTING: &str = "Starting";
-
-/// Status badge label: process alive, no run in progress.
-pub const STATUS_IDLE: &str = "Idle";
-
-/// Status badge label: a run is in progress.
-pub const STATUS_RUNNING: &str = "Running";
-
-/// Status badge label: waiting for the user's answer.
-pub const STATUS_WAITING_USER: &str = "Waiting";
-
-/// Status badge label: context compaction in progress.
-pub const STATUS_COMPACTING: &str = "Compacting";
-
-/// Status badge label: run finished successfully.
-pub const STATUS_DONE: &str = "Done";
-
-/// Status badge label: provider error or failed run.
-pub const STATUS_ERROR: &str = "Error";
-
-/// Status badge label: stopped by the user.
-pub const STATUS_STOPPED: &str = "Stopped";
-
-/// Status badge label: process gone after daemon restart.
-pub const STATUS_INTERRUPTED: &str = "Interrupted";
-
-/// Counts summary label: running sessions.
-pub const COUNTS_RUNNING: &str = "running";
-
-/// Counts summary label: sessions waiting for the user.
-pub const COUNTS_WAITING: &str = "waiting";
-
-/// Counts summary label: sessions in error.
-pub const COUNTS_ERROR: &str = "error";
-
-/// Counts summary label: queued sessions.
-pub const COUNTS_QUEUED: &str = "queued";
-
-/// Status line shown while `hived` is not reachable and the GUI runs locally.
-pub const DAEMON_UNAVAILABLE: &str = "Daemon is not running — working locally";
-
-/// Prefix for a daemon request error shown in the status line.
-pub const REQUEST_FAILED: &str = "Daemon request failed";
-
-/// Toolbar/page title for the session history page.
-pub const HISTORY_TITLE: &str = "History";
-
-/// Toolbar button that opens the history page.
-pub const HISTORY_BUTTON: &str = "History";
-
-/// Button that returns from history to the workspace.
-pub const HISTORY_BACK: &str = "Back to workspace";
-
-/// Placeholder for the history search input.
-pub const HISTORY_SEARCH_PLACEHOLDER: &str = "Search sessions";
-
-/// Placeholder of the history project filter.
-pub const HISTORY_ALL_PROJECTS: &str = "All projects";
-
-/// Placeholder of the history state filter.
-pub const HISTORY_ALL_STATES: &str = "All states";
-
-/// Button that clears history search and filters.
-pub const HISTORY_CLEAR_FILTERS: &str = "Clear filters";
-
-/// Button that resumes/opens one history entry.
-pub const HISTORY_OPEN_ENTRY: &str = "Open";
-
-/// Label for the preset field of a history entry.
-pub const HISTORY_PRESET_LABEL: &str = "Preset";
-
-/// Empty state: no sessions match the history filters.
-pub const HISTORY_EMPTY: &str = "No sessions match your filters.";
-
-/// Status line when a history entry has no pi session file to restore.
-pub const HISTORY_NO_SESSION_FILE: &str = "Session has no history file to resume";
-
-/// Marker shown when the pi session file was deleted and history cannot be restored.
-pub const HISTORY_UNAVAILABLE: &str = "History unavailable — chat continues in a new file";
-
-/// Prefix for a session resume/parse error shown in the status line.
-pub const RESUME_FAILED: &str = "Cannot resume session";
-
-/// Toggle/line label shown next to an error status for the detailed error text.
-pub const DETAILS: &str = "Details";
-
-/// Status line when a prompt is submitted with a daemon connected but no active session.
-pub const NO_ACTIVE_SESSION: &str = "No active session — create a new session first.";
-
-/// Default title of an extension UI prompt dialog without a title.
-pub const PROMPT_DIALOG_TITLE: &str = "Agent request";
-
-/// Label of the prompt dialog queue position/count.
-pub const DIALOG_QUEUE_LABEL: &str = "Dialog";
-
-/// Notice shown on an expired prompt dialog.
-pub const DIALOG_EXPIRED: &str = "This request has expired.";
-
-/// Status line prefix when a dialog answer is rejected because it expired or is unknown.
-pub const DIALOG_EXPIRED_STATUS: &str = "Request expired";
-
-/// Button that submits the prompt dialog answer.
-pub const DIALOG_SUBMIT: &str = "Submit";
-
-/// Button that dismisses an expired prompt dialog.
-pub const DIALOG_DISMISS: &str = "Dismiss";
-
-/// Confirm dialog choice: yes.
-pub const DIALOG_CONFIRM_YES: &str = "Yes";
-
-/// Confirm dialog choice: no.
-pub const DIALOG_CONFIRM_NO: &str = "No";
-
-/// Label shown when the confirm dialog is set to yes.
-pub const DIALOG_CONFIRMED_YES: &str = "Confirmed: yes";
-
-/// Label shown when the confirm dialog is set to no.
-pub const DIALOG_CONFIRMED_NO: &str = "Confirmed: no";
-
-/// Placeholder of the single-line input dialog field.
-pub const DIALOG_INPUT_PLACEHOLDER: &str = "Enter a value";
-
-/// Placeholder of the editor dialog field.
-pub const DIALOG_EDITOR_PLACEHOLDER: &str = "Enter text";
-
-/// Notice shown when a select dialog has no options.
-pub const DIALOG_NO_OPTIONS: &str = "No options available";
-
-/// Toolbar button that opens the subscriptions page.
-pub const SUBS_BUTTON: &str = "Subscriptions";
-
-/// Toolbar/page title for the subscriptions page.
-pub const SUBS_TITLE: &str = "Subscriptions";
-
-/// Button that returns from subscriptions to the workspace.
-pub const SUBS_BACK: &str = "Back to workspace";
-
-/// Toolbar button that forces fresh provider auth checks in the background.
-pub const SUBS_REFRESH: &str = "Refresh";
-
-/// Small indicator shown while a background subscriptions request is in flight.
-pub const SUBS_REFRESHING: &str = "Refreshing…";
-
-/// Label of the active subscription row.
-pub const SUBS_ACTIVE: &str = "Active";
-
-/// Label of the fallback subscription row.
-pub const SUBS_FALLBACK: &str = "Fallback";
-
-/// Label of the last-check timestamp row.
-pub const SUBS_CHECKED_AT: &str = "Last checked";
-
-/// Placeholder shown when a subscription value, readiness or timestamp is unknown.
-pub const SUBS_UNKNOWN: &str = "unknown";
-
-/// Heading of the provider readiness list.
-pub const SUBS_READINESS: &str = "Provider readiness";
-
-/// Shown when no provider readiness entries are available.
-pub const SUBS_NO_PROVIDERS: &str = "No provider readiness information";
-
-/// Red badge text shown when the active subscription needs attention (UC-10).
-pub const SUBS_ACTIVE_WARNING: &str = "Active subscription needs attention";
-
-/// Toolbar button that opens the source-module page.
-pub const MODULES_BUTTON: &str = "Sources";
-
-/// Toolbar/page title for the source-module page.
-pub const MODULES_TITLE: &str = "Sources";
-
-/// Button that returns from the source-module page to the workspace.
-pub const MODULES_BACK: &str = "Back to workspace";
-
-/// Toolbar button that refreshes the module list and item cache.
-pub const MODULES_REFRESH: &str = "Refresh";
-
-/// Placeholder for the module item query filter (title or id).
-pub const MODULES_QUERY_PLACEHOLDER: &str = "Filter by title or id";
-
-/// Placeholder for the module item state filter.
-pub const MODULES_STATE_PLACEHOLDER: &str = "Filter by state";
-
-/// Placeholder for the module item label filter.
-pub const MODULES_LABEL_PLACEHOLDER: &str = "Filter by label";
-
-/// Button that clears all module tab filters.
-pub const MODULES_CLEAR_FILTERS: &str = "Clear filters";
-
-/// Per-item button that opens the item detail panel.
-pub const MODULES_DETAILS_BUTTON: &str = "Details";
-
-/// Per-item button that starts an agent session with the item context.
-pub const MODULES_RUN_AGENT: &str = "Run agent";
-
-/// Per-item button that opens the source system link.
-pub const MODULES_OPEN_LINK: &str = "Open link";
-
-/// Marker shown on an item belonging to a truncated group.
-pub const MODULES_TRUNCATED: &str = "truncated";
-
-/// Banner shown when the current module fetch was truncated.
-pub const MODULES_TRUNCATED_BANNER: &str = "Some groups were truncated by the source limit.";
-
-/// Empty state when the daemon reports no registered modules.
-pub const MODULES_EMPTY: &str = "No tracker modules are enabled.";
-
-/// Heading of the selected item detail panel.
-pub const MODULES_DETAIL_TITLE: &str = "Item details";
-
-/// One-line status when the run-agent action is used without an active project.
-pub const MODULES_NO_ACTIVE_PROJECT: &str =
-    "No active project — select a project before running an agent.";
-
-/// One-line status after selecting an action button (execution is handled by T74).
-pub const MODULES_ACTION_SELECTED: &str = "Selected module action";
-
-/// One-line status when the run-agent action is pressed for an item no longer loaded.
-pub const MODULES_ITEM_NOT_LOADED: &str = "Module item is not loaded anymore.";
-
-/// Suffix appended to a module tab label whose last fetch failed.
-pub const MODULES_TAB_ERROR_SUFFIX: &str = " !";
-
-/// Suffix appended to a module tab label for a module disabled in configuration.
-pub const MODULES_TAB_DISABLED_SUFFIX: &str = " (disabled)";
-
-/// Suffix appended to a module tab label while its items are loading.
-pub const MODULES_TAB_LOADING_SUFFIX: &str = " …";
-
-/// Explanatory text shown inside a module tab while its items are loading.
-pub const MODULES_LOADING: &str = "Loading items…";
-
-/// Explanatory text shown inside a module tab for a disabled module.
-pub const MODULES_DISABLED: &str = "Module is disabled.";
-
-/// Prefix of the explanatory text shown inside a module tab whose fetch failed.
-pub const MODULES_FAILED_PREFIX: &str = "Module failed";
-
-/// Explanatory text shown inside a ready module tab that has no items at all.
-pub const MODULES_NO_ITEMS: &str = "No items available in this module.";
-
-/// Explanatory text shown inside a module tab when filters hide every item.
-pub const MODULES_NO_MATCH: &str = "No items match the current filters.";
-
-/// Prefix of the error shown on a module tab when the fetch thread cannot be spawned.
-pub const MODULES_REQUEST_SPAWN_FAILED: &str = "Cannot start module request";
-
-/// Prefix of the error shown on a module tab when the `modules.items` payload is malformed.
-pub const MODULES_INVALID_ITEMS_RESPONSE: &str = "Invalid modules.items response";
-
-/// Fallback error reason shown on a module tab for stale cached data without a daemon reason.
-pub const MODULES_STALE_FALLBACK: &str = "stale cached data";
-
-/// Title of an action confirmation dialog without an action label.
-pub const ACTION_DIALOG_TITLE: &str = "Confirm action";
-
-/// Heading above the action form fields.
-pub const ACTION_DIALOG_FIELDS: &str = "Fields";
-
-/// Marker appended to a required action field label.
-pub const ACTION_DIALOG_REQUIRED: &str = "required";
-
-/// Shown when an action declares no input fields.
-pub const ACTION_DIALOG_NO_FIELDS: &str = "This action has no fields.";
-
-/// Placeholder of an action text field.
-pub const ACTION_DIALOG_TEXT_PLACEHOLDER: &str = "Enter text";
-
-/// Placeholder of an action duration field.
-pub const ACTION_DIALOG_DURATION_PLACEHOLDER: &str = "Duration, e.g. 45m or 1h30m";
-
-/// Shown for a select field in read-only states when no option is selected.
-pub const ACTION_DIALOG_NO_SELECTION: &str = "No option selected";
-
-/// Shown for an empty field in read-only dialog states.
-pub const ACTION_DIALOG_NO_VALUE: &str = "Not set";
-
-/// Heading of the payload preview shown after a dry-run.
-pub const ACTION_DIALOG_PAYLOAD_PREVIEW: &str = "Payload preview";
-
-/// Error shown when the action payload preview cannot be built.
-pub const ACTION_DIALOG_INVALID_PAYLOAD: &str = "Invalid payload";
-
-/// Button that requests a dry-run preview of the action.
-pub const ACTION_DIALOG_PREVIEW: &str = "Preview";
-
-/// Button that confirms a previewed action.
-pub const ACTION_DIALOG_CONFIRM: &str = "Confirm";
-
-/// Button that cancels an action dialog without performing the action.
-pub const ACTION_DIALOG_CANCEL: &str = "Cancel";
-
-/// Button that closes a terminal action dialog.
-pub const ACTION_DIALOG_CLOSE: &str = "Close";
-
-/// Shown while the confirmed action is being submitted to the daemon.
-pub const ACTION_DIALOG_SUBMITTING: &str = "Submitting…";
-
-/// State label for a completed action.
-pub const ACTION_DIALOG_DONE: &str = "Done";
-
-/// State label for a failed action.
-pub const ACTION_DIALOG_FAILED: &str = "Failed";
-
-/// State label for a cancelled action.
-pub const ACTION_DIALOG_CANCELLED: &str = "Cancelled";
-
-/// Error when an action field id is unknown.
-pub const ACTION_DIALOG_UNKNOWN_FIELD: &str = "Unknown field";
-
-/// Error when text is entered into a non-text action field.
-pub const ACTION_DIALOG_NOT_TEXT_FIELD: &str = "Field does not accept text";
-
-/// Error when selecting an option on a non-select action field.
-pub const ACTION_DIALOG_NOT_SELECT_FIELD: &str = "Field is not a select field";
-
-/// Error when a select option index is outside the declared options.
-pub const ACTION_DIALOG_OPTION_OUT_OF_RANGE: &str = "Option index is out of range";
-
-/// Error when a required action field is empty or a selected option disappeared.
-pub const ACTION_DIALOG_FIELD_REQUIRED: &str = "Field is required";
-
-/// Error when a duration value does not use the supported minutes/hours syntax.
-pub const ACTION_DIALOG_INVALID_DURATION: &str =
-    "Invalid duration (use minutes like 45 or 90m, or hours like 1h30m)";
-
-/// Error when a selected option index is not present in the field options.
-pub const ACTION_DIALOG_INVALID_SELECTION: &str = "Selected option is not available";
-
-/// Message returned when the host queued a rate-limited action.
-pub const ACTION_DIALOG_QUEUED: &str = "Action queued";
-
-/// Error reason when the host skipped a cancelled/queued action.
-pub const ACTION_DIALOG_SKIPPED: &str = "Action was skipped";
-
-/// Fallback failure reason when the host reports a failed action without details.
-pub const ACTION_DIALOG_ACTION_FAILED: &str = "Action failed";
-
-/// Error when the daemon returns a malformed action result payload.
-pub const ACTION_DIALOG_INVALID_RESULT: &str = "Invalid module action result";
-
-/// Error when the daemon reports success without a result object.
-pub const ACTION_DIALOG_MISSING_RESULT: &str = "Module action returned no result";
-
-/// Status when the selected action spec is no longer available on the item.
-pub const ACTION_DIALOG_ACTION_NOT_FOUND: &str = "Selected action is not available";
-
-/// Title of the pipeline-inside-pi stepper panel.
-pub const PIPELINE_TITLE: &str = "Pipeline";
-
-/// Heading of the reviewer verdict banner.
-pub const PIPELINE_VERDICT_TITLE: &str = "Verdict";
-
-/// Verdict banner label for `VERDICT: APPROVE`.
-pub const PIPELINE_VERDICT_APPROVE: &str = "APPROVE";
-
-/// Verdict banner label for `VERDICT: REQUEST_CHANGES`.
-pub const PIPELINE_VERDICT_REQUEST_CHANGES: &str = "REQUEST_CHANGES";
-
-/// Pipeline step status label before the step starts.
-pub const PIPELINE_STEP_PENDING: &str = "pending";
-
-/// Pipeline step status label while the subagent call is running.
-pub const PIPELINE_STEP_RUNNING: &str = "running";
-
-/// Pipeline step status label after a successful subagent call.
-pub const PIPELINE_STEP_DONE: &str = "done";
-
-/// Pipeline step status label after a failed subagent call.
-pub const PIPELINE_STEP_FAILED: &str = "failed";
-
-/// Prefix for the generic pipeline step label when neither title nor agent is present.
-pub const PIPELINE_STEP_FALLBACK_PREFIX: &str = "Step";
-
-/// Toolbar button that opens the terminal page.
-pub const TERMINAL_BUTTON: &str = "Terminal";
-
-/// Toolbar/page title for the terminal page.
-pub const TERMINAL_TITLE: &str = "Terminal";
-
-/// Button that returns from the terminal page to the workspace.
-pub const TERMINAL_BACK: &str = "Back to workspace";
-
-/// Button that opens a new terminal tab in the active project.
-pub const TERMINAL_OPEN: &str = "Open terminal";
-
-/// Button that closes a terminal tab.
-pub const TERMINAL_CLOSE: &str = "Close";
-
-/// Placeholder for the terminal command input.
-pub const TERMINAL_INPUT_PLACEHOLDER: &str = "Type a command…";
-
-/// Button that submits the terminal command input.
-pub const TERMINAL_SEND: &str = "Run";
-
-/// Empty state when no terminal tab is open.
-pub const TERMINAL_EMPTY: &str = "No terminal tab is open. Open a terminal in the active project.";
-
-/// One-line status when opening a terminal without an active project.
-pub const TERMINAL_NO_ACTIVE_PROJECT: &str =
-    "No active project — select a project before opening a terminal.";
-
-/// Shown inside a terminal tab when its shell pane could not be started.
-pub const TERMINAL_PANE_UNAVAILABLE: &str = "Terminal pane is not available.";
-
-/// Prefix for an error shown when sending input to the terminal fails.
-pub const TERMINAL_INPUT_FAILED: &str = "Terminal input failed";
+//! Every user-facing string lives here as a function returning the string for the current global
+//! interface language. The language defaults to English and can be switched at runtime with
+//! [`set_language`]; Russian translations live next to the English originals in the same table.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use hive_core::Language;
+
+const LANGUAGE_EN: u8 = 0;
+const LANGUAGE_RU: u8 = 1;
+
+static LANGUAGE: AtomicU8 = AtomicU8::new(LANGUAGE_EN);
+
+/// Returns the current interface language (English by default).
+pub fn language() -> Language {
+    match LANGUAGE.load(Ordering::Acquire) {
+        LANGUAGE_RU => Language::Ru,
+        _ => Language::En,
+    }
+}
+
+/// Sets the global interface language used by all UI string functions.
+pub fn set_language(language: Language) {
+    let code = match language {
+        Language::En => LANGUAGE_EN,
+        Language::Ru => LANGUAGE_RU,
+    };
+    LANGUAGE.store(code, Ordering::Release);
+}
+
+fn select(english: &'static str, russian: &'static str) -> &'static str {
+    match language() {
+        Language::En => english,
+        Language::Ru => russian,
+    }
+}
+
+macro_rules! messages {
+    ($(
+        $(#[$meta:meta])*
+        $name:ident => ($english:literal, $russian:literal);
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $name() -> &'static str {
+                select($english, $russian)
+            }
+        )*
+
+        /// All UI messages as `(function name, English, Russian)`, generated from the same table.
+        pub const ALL_MESSAGES: &[(&str, &str, &str)] = &[
+            $((stringify!($name), $english, $russian)),*
+        ];
+    };
+}
+
+messages! {
+    /// Application name shown in the window title.
+    app_title => ("hive", "hive");
+    /// Left panel header.
+    projects_title => ("Projects", "Проекты");
+    /// Topbar/toolbar tab that opens the workspace sessions view.
+    sessions_button => ("Sessions", "Сессии");
+    /// Status bar hint label for the command palette shortcut (Ctrl+K).
+    commands_hint => ("Commands", "Команды");
+    /// Status bar label when the GUI is connected to `hived`.
+    daemon_running => ("hived running", "hived запущен");
+    /// Status bar label when the GUI runs locally without `hived`.
+    daemon_local => ("local mode", "локальный режим");
+    /// Placeholder of the project/session search field in the sidebar.
+    search_projects_placeholder => ("Search project…", "Поиск проекта…");
+    /// Short label of the new-session action in the sidebar.
+    new_session_label => ("New session", "Новая сессия");
+    /// Empty-state card shown when the sidebar filter matches nothing.
+    sidebar_no_matches => ("No matching projects or sessions.", "Нет подходящих проектов или сессий.");
+    /// Button that starts adding a project.
+    add_project => ("Add project", "Добавить проект");
+    /// Button that confirms adding a project.
+    save => ("Save", "Сохранить");
+    /// Button that cancels adding a project or closes the active dialog.
+    cancel => ("Cancel", "Отмена");
+    /// Suffix shown next to a project whose directory is missing.
+    project_missing => ("missing", "нет каталога");
+    /// Shortcut hint in the project palette/header.
+    project_palette => ("Project palette (Ctrl+P)", "Палитра проектов (Ctrl+P)");
+    /// Button that creates a new session for the selected project.
+    new_session => ("New session (Ctrl+N)", "Новая сессия (Ctrl+N)");
+    /// Button that closes the active session tab.
+    close_tab => ("Close tab (Ctrl+W)", "Закрыть вкладку (Ctrl+W)");
+    /// Button toggling between light and dark themes.
+    toggle_theme => ("Toggle theme", "Переключить тему");
+    /// Center pane placeholder until a session is opened.
+    session_placeholder => ("No session selected", "Сессия не выбрана");
+    /// Empty state: no projects discovered in configured roots.
+    empty_no_projects => ("No projects yet. Add a project folder to get started.", "Проектов пока нет. Добавьте папку проекта, чтобы начать.");
+    /// Empty state: a project has no sessions.
+    empty_no_sessions => ("Select a project and start a new session.", "Выберите проект и создайте новую сессию.");
+    /// Empty state: pi binary was not found.
+    empty_no_pi => ("pi was not found. Install pi or check the binary path in settings.", "pi не найден. Установите pi или проверьте путь к бинарнику в настройках.");
+    /// Empty state: no tracker modules are enabled.
+    empty_no_modules => ("No tracker modules are enabled.", "Модули трекеров не включены.");
+    /// Hint shown in the workspace when a session console is not attached.
+    console_disconnected => ("Console is not attached to the daemon.", "Консоль не подключена к демону.");
+    /// Label for the model selector.
+    model_label => ("Model", "Модель");
+    /// Default title prefix for newly opened session tabs.
+    session_default_title => ("Session", "Сессия");
+    /// Short close control on a session tab.
+    close_tab_button => ("×", "×");
+    /// Confirmation prompt before closing a running session.
+    close_confirmation => ("This session is running. Close it anyway?", "Сессия ещё выполняется. Всё равно закрыть?");
+    /// Button that confirms closing a running session.
+    close_confirm => ("Close anyway", "Всё равно закрыть");
+    /// Status badge label: session created, not started.
+    status_created => ("Created", "Создана");
+    /// Status badge label: waiting for the concurrency limit.
+    status_queued => ("Queued", "В очереди");
+    /// Status badge label: process started, first running state not confirmed yet.
+    status_starting => ("Starting", "Запуск");
+    /// Status badge label: process alive, no run in progress.
+    status_idle => ("Idle", "Ожидание");
+    /// Status badge label: a run is in progress.
+    status_running => ("Running", "Выполняется");
+    /// Status badge label: waiting for the user's answer.
+    status_waiting_user => ("Waiting", "Ждёт ответа");
+    /// Status badge label: context compaction in progress.
+    status_compacting => ("Compacting", "Сжатие контекста");
+    /// Status badge label: run finished successfully.
+    status_done => ("Done", "Готово");
+    /// Status badge label: provider error or failed run.
+    status_error => ("Error", "Ошибка");
+    /// Status badge label: stopped by the user.
+    status_stopped => ("Stopped", "Остановлена");
+    /// Status badge label: process gone after daemon restart.
+    status_interrupted => ("Interrupted", "Прервана");
+    /// Counts summary label: running sessions.
+    counts_running => ("running", "выполняется");
+    /// Counts summary label: sessions waiting for the user.
+    counts_waiting => ("waiting", "ожидают");
+    /// Counts summary label: sessions in error.
+    counts_error => ("error", "ошибок");
+    /// Counts summary label: queued sessions.
+    counts_queued => ("queued", "в очереди");
+    /// Status line shown while `hived` is not reachable and the GUI runs locally.
+    daemon_unavailable => ("Daemon is not running — working locally", "Демон не запущен — работаем локально");
+    /// Prefix for a daemon request error shown in the status line.
+    request_failed => ("Daemon request failed", "Запрос к демону не удался");
+    /// Toolbar/page title for the session history page.
+    history_title => ("History", "История");
+    /// Toolbar button that opens the history page.
+    history_button => ("History", "История");
+    /// Button that returns from history to the workspace.
+    history_back => ("Back to workspace", "Назад к рабочему пространству");
+    /// Placeholder for the history search input.
+    history_search_placeholder => ("Search sessions", "Поиск сессий");
+    /// Placeholder of the history project filter.
+    history_all_projects => ("All projects", "Все проекты");
+    /// Placeholder of the history state filter.
+    history_all_states => ("All states", "Все состояния");
+    /// Button that clears history search and filters.
+    history_clear_filters => ("Clear filters", "Сбросить фильтры");
+    /// Button that resumes/opens one history entry.
+    history_open_entry => ("Open", "Открыть");
+    /// Label for the preset field of a history entry.
+    history_preset_label => ("Preset", "Пресет");
+    /// Empty state: no sessions match the history filters.
+    history_empty => ("No sessions match your filters.", "Нет сессий, подходящих под фильтры.");
+    /// Title of the history empty-state card.
+    empty_history_title => ("No sessions found", "Сессий не найдено");
+    /// Toggle/line label shown next to an error status for the detailed error text.
+    details => ("Details", "Подробности");
+    /// Toolbar button that opens the subscriptions page.
+    subs_button => ("Subscriptions", "Подписки");
+    /// Toolbar/page title for the subscriptions page.
+    subs_title => ("Subscriptions", "Подписки");
+    /// Button that returns from subscriptions to the workspace.
+    subs_back => ("Back to workspace", "Назад к рабочему пространству");
+    /// Toolbar button that forces fresh provider auth checks in the background.
+    subs_refresh => ("Refresh", "Обновить");
+    /// Small indicator shown while a background subscriptions request is in flight.
+    subs_refreshing => ("Refreshing…", "Обновление…");
+    /// Label of the active subscription row.
+    subs_active => ("Active", "Активная");
+    /// Label of the fallback subscription row.
+    subs_fallback => ("Fallback", "Резервная");
+    /// Label of the last-check timestamp row.
+    subs_checked_at => ("Last checked", "Последняя проверка");
+    /// Placeholder shown when a subscription value, readiness or timestamp is unknown.
+    subs_unknown => ("unknown", "неизвестно");
+    /// Heading of the provider readiness list.
+    subs_readiness => ("Provider readiness", "Готовность провайдеров");
+    /// Shown when no provider readiness entries are available.
+    subs_no_providers => ("No provider readiness information", "Нет данных о готовности провайдеров");
+    /// Red badge text shown when the active subscription needs attention (UC-10).
+    subs_active_warning => ("Active subscription needs attention", "Активная подписка требует внимания");
+    /// Toolbar button that opens the source-module page.
+    modules_button => ("Sources", "Источники");
+    /// Toolbar/page title for the source-module page.
+    modules_title => ("Sources", "Источники");
+    /// Button that returns from the source-module page to the workspace.
+    modules_back => ("Back to workspace", "Назад к рабочему пространству");
+    /// Toolbar button that refreshes the module list and item cache.
+    modules_refresh => ("Refresh", "Обновить");
+    /// Placeholder for the module item query filter (title or id).
+    modules_query_placeholder => ("Filter by title or id", "Фильтр по названию или id");
+    /// Placeholder for the module item state filter.
+    modules_state_placeholder => ("Filter by state", "Фильтр по состоянию");
+    /// Placeholder for the module item label filter.
+    modules_label_placeholder => ("Filter by label", "Фильтр по метке");
+    /// Button that clears all module tab filters.
+    modules_clear_filters => ("Clear filters", "Сбросить фильтры");
+    /// Per-item button that opens the item detail panel.
+    modules_details_button => ("Details", "Подробности");
+    /// Per-item button that starts an agent session with the item context.
+    modules_run_agent => ("Run agent", "Запустить агента");
+    /// Per-item button that opens the source system link.
+    modules_open_link => ("Open link", "Открыть ссылку");
+    /// Marker shown on an item belonging to a truncated group.
+    modules_truncated => ("truncated", "обрезано");
+    /// Banner shown when the current module fetch was truncated.
+    modules_truncated_banner => ("Some groups were truncated by the source limit.", "Некоторые группы обрезаны из-за лимита источника.");
+    /// Empty state when the daemon reports no registered modules.
+    modules_empty => ("No tracker modules are enabled.", "Модули трекеров не включены.");
+    /// Title of the source-modules empty-state card.
+    empty_modules_title => ("No sources connected", "Источники не подключены");
+    /// Heading of the selected item detail panel.
+    modules_detail_title => ("Item details", "Подробности элемента");
+    /// One-line status when the run-agent action is used without an active project.
+    modules_no_active_project => ("No active project — select a project before running an agent.", "Нет активного проекта — выберите проект перед запуском агента.");
+    /// One-line status after selecting an action button (execution is handled by T74).
+    modules_action_selected => ("Selected module action", "Выбрано действие модуля");
+    /// One-line status when the run-agent action is pressed for an item no longer loaded.
+    modules_item_not_loaded => ("Module item is not loaded anymore.", "Элемент модуля больше не загружен.");
+    /// Suffix appended to a module tab label whose last fetch failed.
+    modules_tab_error_suffix => (" !", " !");
+    /// Suffix appended to a module tab label for a module disabled in configuration.
+    modules_tab_disabled_suffix => (" (disabled)", " (отключён)");
+    /// Suffix appended to a module tab label while its items are loading.
+    modules_tab_loading_suffix => (" …", " …");
+    /// Explanatory text shown inside a module tab while its items are loading.
+    modules_loading => ("Loading items…", "Загрузка элементов…");
+    /// Explanatory text shown inside a module tab for a disabled module.
+    modules_disabled => ("Module is disabled.", "Модуль отключён.");
+    /// Prefix of the explanatory text shown inside a module tab whose fetch failed.
+    modules_failed_prefix => ("Module failed", "Сбой модуля");
+    /// Explanatory text shown inside a ready module tab that has no items at all.
+    modules_no_items => ("No items available in this module.", "В этом модуле нет элементов.");
+    /// Explanatory text shown inside a module tab when filters hide every item.
+    modules_no_match => ("No items match the current filters.", "Нет элементов, подходящих под текущие фильтры.");
+    /// Prefix of the error shown on a module tab when the fetch thread cannot be spawned.
+    modules_request_spawn_failed => ("Cannot start module request", "Не удалось запустить запрос модуля");
+    /// Prefix of the error shown on a module tab when the `modules.items` payload is malformed.
+    modules_invalid_items_response => ("Invalid modules.items response", "Некорректный ответ modules.items");
+    /// Fallback error reason shown on a module tab for stale cached data without a daemon reason.
+    modules_stale_fallback => ("stale cached data", "устаревшие данные из кэша");
+    /// Title of an action confirmation dialog without an action label.
+    action_dialog_title => ("Confirm action", "Подтверждение действия");
+    /// Heading above the action form fields.
+    action_dialog_fields => ("Fields", "Поля");
+    /// Marker appended to a required action field label.
+    action_dialog_required => ("required", "обязательно");
+    /// Shown when an action declares no input fields.
+    action_dialog_no_fields => ("This action has no fields.", "У этого действия нет полей.");
+    /// Placeholder of an action text field.
+    action_dialog_text_placeholder => ("Enter text", "Введите текст");
+    /// Placeholder of an action duration field.
+    action_dialog_duration_placeholder => ("Duration, e.g. 45m or 1h30m", "Длительность, например 45m или 1h30m");
+    /// Shown for a select field in read-only states when no option is selected.
+    action_dialog_no_selection => ("No option selected", "Вариант не выбран");
+    /// Shown for an empty field in read-only dialog states.
+    action_dialog_no_value => ("Not set", "Не задано");
+    /// Heading of the payload preview shown after a dry-run.
+    action_dialog_payload_preview => ("Payload preview", "Предпросмотр запроса");
+    /// Error shown when the action payload preview cannot be built.
+    action_dialog_invalid_payload => ("Invalid payload", "Некорректные данные запроса");
+    /// Button that requests a dry-run preview of the action.
+    action_dialog_preview => ("Preview", "Предпросмотр");
+    /// Button that confirms a previewed action.
+    action_dialog_confirm => ("Confirm", "Подтвердить");
+    /// Button that cancels an action dialog without performing the action.
+    action_dialog_cancel => ("Cancel", "Отмена");
+    /// Button that closes a terminal action dialog.
+    action_dialog_close => ("Close", "Закрыть");
+    /// Shown while the confirmed action is being submitted to the daemon.
+    action_dialog_submitting => ("Submitting…", "Отправка…");
+    /// State label for a completed action.
+    action_dialog_done => ("Done", "Готово");
+    /// State label for a failed action.
+    action_dialog_failed => ("Failed", "Ошибка");
+    /// State label for a cancelled action.
+    action_dialog_cancelled => ("Cancelled", "Отменено");
+    /// Error when an action field id is unknown.
+    action_dialog_unknown_field => ("Unknown field", "Неизвестное поле");
+    /// Error when text is entered into a non-text action field.
+    action_dialog_not_text_field => ("Field does not accept text", "Поле не принимает текст");
+    /// Error when selecting an option on a non-select action field.
+    action_dialog_not_select_field => ("Field is not a select field", "Поле не является списком выбора");
+    /// Error when a select option index is outside the declared options.
+    action_dialog_option_out_of_range => ("Option index is out of range", "Индекс варианта вне допустимого диапазона");
+    /// Error when a required action field is empty or a selected option disappeared.
+    action_dialog_field_required => ("Field is required", "Поле обязательно");
+    /// Error when a duration value does not use the supported minutes/hours syntax.
+    action_dialog_invalid_duration => ("Invalid duration (use minutes like 45 or 90m, or hours like 1h30m)", "Неверная длительность (укажите минуты, например 45 или 90m, или часы, например 1h30m)");
+    /// Error when a selected option index is not present in the field options.
+    action_dialog_invalid_selection => ("Selected option is not available", "Выбранный вариант недоступен");
+    /// Message returned when the host queued a rate-limited action.
+    action_dialog_queued => ("Action queued", "Действие поставлено в очередь");
+    /// Error reason when the host skipped a cancelled/queued action.
+    action_dialog_skipped => ("Action was skipped", "Действие пропущено");
+    /// Fallback failure reason when the host reports a failed action without details.
+    action_dialog_action_failed => ("Action failed", "Действие не выполнено");
+    /// Error when the daemon returns a malformed action result payload.
+    action_dialog_invalid_result => ("Invalid module action result", "Некорректный результат действия модуля");
+    /// Error when the daemon reports success without a result object.
+    action_dialog_missing_result => ("Module action returned no result", "Действие модуля не вернуло результат");
+    /// Status when the selected action spec is no longer available on the item.
+    action_dialog_action_not_found => ("Selected action is not available", "Выбранное действие недоступно");
+    /// Toolbar button that opens the terminal page.
+    terminal_button => ("Terminal", "Терминал");
+    /// Toolbar/page title for the terminal page.
+    terminal_title => ("Terminal", "Терминал");
+    /// Button that returns from the terminal page to the workspace.
+    terminal_back => ("Back to workspace", "Назад к рабочему пространству");
+    /// Button that opens a new terminal tab in the active project.
+    terminal_open => ("Open terminal", "Открыть терминал");
+    /// Button that closes a terminal tab.
+    terminal_close => ("Close", "Закрыть");
+    /// Placeholder for the terminal command input.
+    terminal_input_placeholder => ("Type a command…", "Введите команду…");
+    /// Button that submits the terminal command input.
+    terminal_send => ("Run", "Выполнить");
+    /// Empty state when no terminal tab is open.
+    terminal_empty => ("No terminal tab is open. Open a terminal in the active project.", "Нет открытых вкладок терминала. Откройте терминал в активном проекте.");
+    /// Title of the terminal empty-state card.
+    empty_terminal_title => ("No terminal open", "Терминал не открыт");
+    /// One-line status when opening a terminal without an active project.
+    terminal_no_active_project => ("No active project — select a project before opening a terminal.", "Нет активного проекта — выберите проект перед открытием терминала.");
+    /// Shown inside a terminal tab when its shell pane could not be started.
+    terminal_pane_unavailable => ("Terminal pane is not available.", "Терминал недоступен.");
+    /// Prefix for an error shown when sending input to the terminal fails.
+    terminal_input_failed => ("Terminal input failed", "Не удалось отправить ввод в терминал");
+    /// Button that navigates to the parent folder in the folder picker.
+    folder_up => ("Up", "Вверх");
+    /// Empty state when the current folder has no subfolders.
+    folder_empty => ("No subfolders", "Нет подпапок");
+    /// Button that adds the current folder as a project.
+    folder_add_current => ("Add this folder", "Добавить эту папку");
+    /// Placeholder for the folder picker path field.
+    folder_path_placeholder => ("Folder path", "Путь к папке");
+    /// Suffix shown next to a subfolder that is a git repository.
+    folder_git_badge => ("git", "git");
+    /// Error shown when the chosen path is not a directory.
+    folder_not_directory => ("Not a folder", "Не папка");
+    /// Error shown when a folder cannot be read.
+    folder_read_failed => ("Cannot read folder", "Не удалось прочитать папку");
+    /// Toolbar button that opens the settings window.
+    settings_button => ("Settings", "Настройки");
+    /// Title of the settings window.
+    settings_title => ("Settings", "Настройки");
+    /// Label of the interface language selector.
+    settings_language_label => ("Interface language", "Язык интерфейса");
+    /// Label of the theme preset selector.
+    settings_theme_label => ("Theme", "Тема");
+    /// Theme preset option: calm graphite Orca theme.
+    theme_calm => ("Calm", "Спокойная");
+    /// Theme preset option: neon Orca theme.
+    theme_orca_neon => ("Orca Neon", "Orca Neon");
+    /// Label of the default model field.
+    settings_model_label => ("Default model", "Модель по умолчанию");
+    /// Placeholder of the default model field.
+    settings_model_placeholder => ("provider/model", "провайдер/модель");
+    /// Label of the default preset field.
+    settings_preset_label => ("Default preset", "Пресет по умолчанию");
+    /// Placeholder of the default preset field.
+    settings_preset_placeholder => ("planner (optional)", "planner (необязательно)");
+    /// Preset dropdown option meaning "no preset".
+    settings_preset_none => ("No preset", "Без пресета");
+    /// Validation error shown when the default model field is empty.
+    settings_model_required => ("Default model must not be empty", "Модель по умолчанию не может быть пустой");
+    /// Hint shown below the default model and preset fields.
+    settings_new_sessions_hint => ("Used for new sessions", "Используется для новых сессий");
+    /// Error shown when saving settings fails.
+    settings_write_failed => ("Cannot save settings", "Не удалось сохранить настройки");
+    /// Option label for English in the language selector.
+    language_english => ("English", "English");
+    /// Option label for Russian in the language selector.
+    language_russian => ("Русский", "Русский");
+    /// Placeholder of the search input in a searchable select overlay.
+    select_search_placeholder => ("Search…", "Поиск…");
+    /// Shown in a searchable select overlay when no option matches the query.
+    select_no_matches => ("No matches", "Ничего не найдено");
+    /// Title of the searchable history project filter overlay.
+    history_project_filter_title => ("Filter by project", "Фильтр по проекту");
+    /// Title of the searchable history state filter overlay.
+    history_state_filter_title => ("Filter by state", "Фильтр по состоянию");
+    /// Title of the Ctrl+K command palette.
+    command_palette_title => ("Command palette", "Палитра команд");
+    /// Placeholder of the Ctrl+K command palette search input.
+    command_palette_placeholder => ("Search commands, projects, sessions…", "Поиск команд, проектов, сессий…");
+    /// Empty state shown when no command, project or session matches the palette query.
+    command_palette_no_matches => ("No matches", "Ничего не найдено");
+    /// Command palette action: start a new session.
+    command_new_session => ("New session", "Новая сессия");
+    /// Command palette action: open the history page.
+    command_open_history => ("Open history", "Открыть историю");
+    /// Command palette action: open the subscriptions page.
+    command_open_subs => ("Subscriptions", "Подписки");
+    /// Command palette action: open the sources/modules page.
+    command_open_modules => ("Sources", "Источники");
+    /// Command palette action: open the terminal page.
+    command_open_terminal => ("Terminal", "Терминал");
+    /// Command palette action: open the settings overlay.
+    command_open_settings => ("Settings", "Настройки");
+    /// Command palette action: toggle the light/dark theme.
+    command_toggle_theme => ("Toggle theme", "Переключить тему");
+    /// Command palette action: open the keyboard shortcuts help overlay.
+    command_show_shortcuts => ("Keyboard shortcuts", "Горячие клавиши");
+    /// Command palette action: open the project palette.
+    command_open_project_palette => ("Project palette", "Палитра проектов");
+    /// Title of the keyboard shortcuts help overlay.
+    shortcuts_title => ("Keyboard shortcuts", "Горячие клавиши");
+    /// Shortcuts help row: create a new session.
+    shortcuts_new_session => ("Start a new session", "Создать новую сессию");
+    /// Shortcuts help row: open the project palette.
+    shortcuts_project_palette => ("Open the project palette", "Открыть палитру проектов");
+    /// Shortcuts help row: open the command palette.
+    shortcuts_command_palette => ("Open the command palette", "Открыть палитру команд");
+    /// Shortcuts help row: switch to the next tab.
+    shortcuts_next_tab => ("Switch to the next tab", "Перейти к следующей вкладке");
+    /// Shortcuts help row: close the active tab.
+    shortcuts_close_tab => ("Close the active tab", "Закрыть активную вкладку");
+    /// Shortcuts help row: show keyboard shortcuts.
+    shortcuts_shortcuts => ("Show keyboard shortcuts", "Показать горячие клавиши");
+    /// Shortcuts help row: close the active dialog/overlay.
+    shortcuts_close_dialog => ("Close the active dialog", "Закрыть активное окно");
+    /// Footer hint of the keyboard shortcuts help overlay.
+    shortcuts_footer => ("Press Esc to close", "Нажмите Esc, чтобы закрыть");
+    /// Inline word used in the session header meta line before the preset name.
+    session_header_meta_preset => ("preset", "пресет");
+    /// Heading of the session context panel.
+    context_session_title => ("Session context", "Контекст сессии");
+    /// Context panel row label: session status badge.
+    context_status_label => ("Status", "Статус");
+    /// Context panel row label: default model.
+    context_model_label => ("Model", "Модель");
+    /// Context panel row label: default preset.
+    context_preset_label => ("Preset", "Пресет");
+    /// Context panel row label: session identifier.
+    context_session_id_label => ("Session ID", "ID сессии");
+    /// Context panel row label: project directory.
+    context_directory_label => ("Directory", "Каталог");
+    /// Context panel row label: console attachment state.
+    context_console_label => ("Console", "Консоль");
+    /// Context panel console value: console is attached and alive.
+    context_console_connected => ("Connected", "Подключена");
+    /// Context panel console value: console is missing, detached or exited.
+    context_console_disconnected => ("Disconnected", "Не подключена");
+    /// Context panel row label: active subscription.
+    context_subscription_label => ("Subscription", "Подписка");
+    /// Heading of the context panel actions section.
+    context_actions_title => ("Actions", "Действия");
+    /// Context panel action: start a new session.
+    context_action_new_session => ("New session", "Новая сессия");
+    /// Context panel action: open the terminal page.
+    context_action_terminal => ("Open terminal", "Открыть терминал");
+    /// Context panel action: open the history page.
+    context_action_history => ("History", "История");
+    /// Context panel action: close the active session.
+    context_action_close_session => ("Close session", "Закрыть сессию");
+    /// Placeholder shown when a model, preset or other optional value is empty.
+    context_not_set => ("Not set", "Не задано");
+}

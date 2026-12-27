@@ -4,15 +4,27 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.1.0).** M0–M6 (T1–T24 and T72–T74) are implemented: the Rust
-workspace, the SQLite store, the pi RPC client, the IPC protocol (`hive-ipc`), the `hived` daemon
-(unix socket, pi supervisor, event stream with `seq`, graceful shutdown, source modules,
-orchestration, concurrency limit and queue), the `hive-cli` client (`up`, `down`, `status`,
-`projects`, `sessions`, `send`, `focus`, `events`), the `hive` GUI binary on top of
-`hived`/`hive-cli` (projects, chat, history, subscriptions, source modules, pipeline stepper),
-the shell tab (`hive-term`), the Omarchy bar widget, packaging (`contrib/`), documentation and
-release metadata. The GUI binary is `hive` (its crate is `hive-ui`, which holds the view models;
-the binary is not named `hive-ui`), and the daemon binary is `hived`.
+**Status: v1.0 complete and released (version 0.2.0), console-only sessions.** M0–M6 (T1–T24 and
+T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
+(`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
+supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and
+queue), the `hive-cli` client (`up`, `down`, `status`, `projects`, `sessions`, `send`, `focus`,
+`events`), the `hive` GUI binary on top of `hived`/`hive-cli` (projects, console session tabs,
+history, subscriptions, source modules), the shell tab (`hive-term`), the Omarchy bar widget,
+packaging (`contrib/`), documentation and release metadata. The GUI binary is `hive` (its crate
+is `hive-ui`, which holds the view models; the binary is not named `hive-ui`), and the daemon
+binary is `hived`.
+
+**Agent sessions are console-only.** Each session is an interactive `pi` TUI running in a PTY
+owned by `hived`; the GUI attaches through `sessions.terminal`, renders the terminal on a `vt100`
+canvas in the Orca terminal palette (background `#101116`, foreground `#00a2ff`, cursor `#9dff00`,
+independent of the app light/dark theme), streams input via `sessions.input`, resizes with
+`sessions.resize`, and receives live output as ephemeral `session.output` events. Model, thinking
+level and preset come from config (`[general] default_model`, `default_thinking`, `default_preset`)
+and `pi.extra_args`; change them inside pi's own TUI if needed. The earlier RPC/native chat mode
+was removed: `pi --mode rpc`, the native markdown chat/timeline, prompt dialogs and
+`ui_response`, the pipeline stepper/verdict, model/thinking pickers and hive-side orchestration
+no longer exist.
 
 The M2 GUI (Iced 0.14) provides:
 
@@ -20,34 +32,48 @@ The M2 GUI (Iced 0.14) provides:
   Ctrl+P project palette with filter and keyboard selection;
 - session tabs with status badges and counts, a New session button (Ctrl+N), and close
   confirmation for live pi states (`Starting`, `Waiting user`, `Running`, `Compacting`);
-- native markdown chat with tool cards, chronological timeline ordering, streaming text that
-  settles on `text_end` / `agent_settled` / session-state transitions, steer/follow-up queue,
-  model and thinking-level pickers, and a Stop action while a run is active;
+- console session tabs that attach to the session PTY replay ring and render the live `pi` TUI
+  (`vt100` screen, ANSI/256/24-bit palettes, bold/italic/underline/inverse, cursor) on the Orca
+  terminal profile; keyboard input is encoded and forwarded to the PTY and window resizes update
+  the terminal grid; close uses `kill_process: true`;
 - empty states for no projects and no sessions, and a pi-missing banner when the configured
   binary cannot be found;
-- history page with search and project/state filters, resume of closed sessions with restored
-  messages (also when opening an existing daemon session), and a one-line marker when the pi
-  session file is missing (the tab still opens with an empty chat);
-- one-line status area with expandable error details (`Details`), link clicks restricted to
-  `http`/`https` and opened via `xdg-open`, and a cached light/dark theme toggle that follows the
-  current Omarchy palette;
+- history page with search and project/state filters and resume of closed sessions (resuming
+  reattaches the console, which continues pi's session file when present);
+- Settings window from the topbar Settings button: interface language (English/Русский), Theme
+  (Calm / Orca Neon), default model and default preset, selected from searchable dropdowns, saved
+  to `[general]` in `~/.config/hive/config.toml` and applied immediately;
+- 28 px bottom status bar with shortcut key chips (Ctrl+K, Ctrl+N, Ctrl+P) and the
+  daemon/local-mode indicator, plus one-line status areas with expandable error details
+  (`Details`) on History and Sources; light/dark is toggled by the icon button in the topbar next
+  to Settings for the active built-in theme preset (Calm / Orca Neon), and custom `colors.toml`
+  theme files are not loaded; the console keeps its own terminal colors;
 - daemon event subscription with seq-gap resync (`state.snapshot` + resubscribe from the snapshot
   `seq`, no duplicate messages), throttled reconnects, and a local-mode fallback status line when
   `hived` is not running.
 
+The GUI redesign (U1–U4) uses the calm graphite theme with a single Orca accent:
+
+- 46 px topbar with the brand mark, section tabs on the workspace page (Sessions, History,
+  Sources, Subscriptions, Terminal), page title/back/refresh actions on other pages, and
+  theme/settings icon buttons;
+- searchable 280 px sidebar with project groups, session rows and status dots, plus a 28 px
+  status bar with shortcut key chips and the daemon indicator;
+- 50 px session header (title, status pill, model/preset meta) and a collapsible 312 px right-hand
+  session context panel that auto-hides below 1100 px;
+- Ctrl+K command palette for actions, projects and open sessions, Ctrl+/ keyboard shortcuts overlay
+  and the Ctrl+P project palette;
+- empty states with primary actions on the Workspace, History, Sources, Terminal and Subscriptions
+  pages;
+- Settings → Theme switches between Calm (calm graphite + Orca accent, default) and Orca Neon
+  (black-violet surfaces with neon accents), stored as `theme_preset = "calm" | "neon"` in
+  `[general]` and applied immediately on save.
+
 The M3 additions provide:
 
-- prompt dialogs for blocking extension UI requests (`confirm`, `select`, `input`, `editor`) in a
-  FIFO queue, with client-side and daemon-side timeout expiry (`cancelled`), and the
-  `auto-trust-safe` policy that auto-acknowledges only fire-and-forget `notify`, `setStatus` and
-  `setTitle`;
-- fire-and-forget extension UI requests (`notify`, `setStatus`, `setTitle`, `set_editor_text`) are
-  displayed without sending a response: a one-line status notice, a per-session status marker on
-  the tab/sidebar, a session tab and pane title update, and a composer prefill for the active
-  session;
 - desktop notifications on configurable session state changes with a 30 s per-session/state
-  dedup window, focus suppression for the focused active session, per-run aggregation of
-  orchestration `done` events, and the `notify.test` IPC method; the focus contract is file-based:
+  dedup window, focus suppression for the focused active session, and the `notify.test` IPC
+  method; the focus contract is file-based:
   the GUI atomically writes `state_dir/focus.json` (`focused` + active session), the daemon reads
   it before each state transition, and the legacy `state_dir/focus` session-id file is accepted
   as a fallback;
@@ -56,7 +82,9 @@ The M3 additions provide:
   stale snapshot;
 - a subscriptions page showing active/fallback subscriptions, `checked_at` and per-provider
   readiness badges, with a red active badge on a recent quota error or non-ready active
-  provider; provider auth checks run `pi auth check` throttled to 60 s per provider. Opening the
+  provider; quota-error badges only appear when the 24 h quota log has entries, and console mode
+  does not parse provider output, so the quota log is normally empty. Provider auth checks run
+  `pi auth check` throttled to 60 s per provider. Opening the
   page uses cached readiness (`refresh: false`) on a background thread, and the explicit Refresh
   action triggers forced checks in the background with a Refreshing indicator, so the GUI never
   blocks on auth checks.
@@ -87,20 +115,10 @@ The M4 additions provide the source-module system (v1):
   filters, item details with action buttons, and a Run agent action that creates a session with
   the item context in its prompt.
 
-The M5 additions provide pipelines and concurrency:
+The M5 additions provide concurrency and subscriptions (pipeline stepper and hive-side
+orchestration were removed in console-only mode):
 
-- pipeline inside pi: planner presets (`planner`, `planner-zai`), a stepper reconstructed from
-  `subagent` tool calls, reviewer verdict parsing (`VERDICT: APPROVE` /
-  `VERDICT: REQUEST_CHANGES`, the last verdict line wins) and verdict highlighting; the GUI
-  session pane renders the stepper and the verdict banner above the chat when a run has steps or a
-  verdict;
-- hive-side orchestration: a numbered-plan contract (`1. Title`, `2) Title`) with indented bodies
-  and fallback parsing (markdown headings, then bullets), a state machine
-  plan -> parallel coders -> reviewer -> fix rounds up to `max_fix_rounds` (default 2) reusing the
-  same coder session ids, a failed coder recorded without aborting the run, and the
-  `run_orchestration` fake-pi integration seam in
-  `crates/hive-daemon/src/orchestrator_task.rs`;
-- concurrency and subscriptions: `Scheduler` enforces `general.max_concurrent_sessions` (default
+- `Scheduler` enforces `general.max_concurrent_sessions` (default
   3) with a FIFO queue of `queued` sessions that start when a slot frees (terminal state, abort or
   close), and prompt/resume of an inactive session are refused with a readable error when the
   limit is full; role/subscription routing (`Planner`/`Reviewer` prefer active, coders spread
@@ -129,7 +147,7 @@ The M6 additions provide the terminal tab, bar widget and packaging:
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0013)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0014)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
@@ -142,8 +160,9 @@ Requirements:
 - Linux with Wayland (X11 and other platforms are not supported);
 - a stable Rust toolchain via [rust-toolchain.toml](rust-toolchain.toml) (includes `rustfmt` and
   `clippy` for checks);
-- `pi` available in `PATH` with its agent directory at `~/.pi/agent` (pi ≥ the version documented in
-  the pi RPC docs; the daemon spawns `pi --mode rpc`);
+- `pi` available in `PATH` with its agent directory at `~/.pi/agent` (the daemon spawns an
+  interactive `pi` TUI in a PTY for each session; configure model/thinking/preset and extra flags
+  through `[general]` and `[pi].extra_args`);
 - optional: [Omarchy](https://omarchy.org/) for the bar widget (`omarchy bar put`) — the GUI works
   without it.
 
@@ -155,8 +174,8 @@ cargo build --release
 
 This produces the three release binaries in `target/release/`: `hive` (the GUI), `hived` (the
 daemon) and `hive-cli` (scripts, bar-widget focus and diagnostics). Because the workspace also
-contains `hive-testkit`, the same build produces the `fake-pi` testkit binary used by the test
-suite (it is not needed at runtime). Install the three release binaries into `/usr/bin` (or another
+contains `hive-testkit`, the same build produces the `fake-console` and `fake-pi` testkit binaries
+used by the test suite (they are not needed at runtime). Install the three release binaries into `/usr/bin` (or another
 directory in `PATH`), install the desktop entry/icon/systemd unit, then enable the daemon:
 
 ```bash
@@ -181,7 +200,7 @@ binaries, the systemd user unit, the desktop entry and the icon:
 ```bash
 cd contrib
 makepkg -f
-sudo pacman -U hive-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U hive-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 (The package version follows `pkgver` in `PKGBUILD`.)
@@ -220,8 +239,12 @@ v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1
 - **Subscriptions are display-only.** There is no automatic subscription switching in v1; changing
   the model is manual per session (or by changing the default). Role/subscription routing is
   routing metadata only, and the daemon never substitutes a model behind the user's back.
-- **Attachments and images are not displayed in chat.** Messages render as text/markdown; image
-  and file attachment content is not shown.
+- **The 24 h quota-error log may be empty.** The console supervisor does not parse provider
+  output, so provider quota errors are not auto-classified from stream events (that behaviour was
+  removed with the native chat/RPC path in ADR 0014); quota-error badges appear only when the
+  quota log has entries.
+- **Attachments and images are handled inside pi's TUI.** hive has no native chat renderer, so
+  image and file attachments are not displayed by hive itself.
 - **No worktree or git branch support in v1.** Agents work in the project's current working
   directory; per-task worktrees are planned for v1.1.
 - **Nexus and Trello modules are not shipped in v1.0** (planned for v1.1). Only the demo module
@@ -229,16 +252,21 @@ v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1
 - **No in-app diff review, commit or push.** Use the shell tab or your own git tooling.
 - **No full-text search across history and no export.** History search covers the session list;
   session text remains in pi's session files.
-- **No themes beyond the Omarchy light/dark palette and no i18n beyond English** (Russian is
-  planned for v1.7).
+- **Two built-in theme presets (Calm / Orca Neon) plus light/dark appearance.** Choose the preset
+  in Settings → Theme or `theme_preset = "calm" | "neon"` in `[general]` (default `"calm"`);
+  custom theme files are not supported. The UI is available in English and Russian; choose the
+  language with `language = "en" | "ru"` in `[general]` of the config (default `"en"`).
 - **Linux/Wayland only, single user, no remote machines.** No macOS/Windows build; agents run on
   this machine only (remote projects are usable through `ssh` in the shell tab).
-- **Hive-side orchestration has no dedicated GUI trigger in v1.** The pipeline stepper and
-  verdict banner work for sessions running the planner preset; `run_orchestration` is the daemon
-  seam for orchestration and is exercised through fake-pi tests.
+- **Console-only sessions (no native chat UI).** Agent sessions are interactive `pi` TUIs in a
+  PTY: the native markdown chat/timeline, `pi --mode rpc` integration, blocking prompt dialogs,
+  pipeline stepper/verdict, model/thinking pickers and hive-side orchestration were removed.
+  Model, thinking and preset come from config (`[general] default_model/default_thinking/
+  default_preset`) and `pi.extra_args`; use pi's own TUI controls inside the console.
 - **The shell tab terminal backend is a minimal PTY** (`libc::forkpty` with plain-text screen
   output), not a full terminal emulator; shell applications that need cursor addressing or
-  advanced terminal features may render imperfectly.
+  advanced terminal features may render imperfectly. Session consoles use the raw PTY + `vt100`
+  renderer in the Orca terminal palette instead.
 
 ## Build and test
 
@@ -255,12 +283,12 @@ cargo test --workspace -- --ignored # same check directly (no ignored tests in v
 Standalone acceptance/debug scripts (see [docs/testing.md](docs/testing.md) for details):
 
 - `scripts/soak.sh [--fast|--seconds N|--sessions N|--scenario NAME]` — private `hived` +
-  fake-pi soak (default 2 hours / 8 sessions, `--fast` = 300 s acceptance run, RSS ≤ 300 MB).
+  fake-console soak (default 2 hours / 8 sessions, `--fast` = 300 s acceptance run, RSS ≤ 300 MB).
 - `scripts/install-check.sh` — build the Arch package, stage it in a temp root, check layout and
   run the staged daemon through `hive-cli up`/`doctor`/`status`/`down` in a hermetic sandbox.
 - `scripts/demo-scenario.sh [--skip-cargo-tests]` — headless demo of the spec §17.1 phases with
-  fake-pi (install sanity/doctor, sessions, agent question, stop/resume, demo module, pipeline,
-  shell tab, bar status/focus, shutdown).
+  fake-console (install sanity/doctor, projects/sessions, console input, stop/resume, demo module,
+  console e2e, shell tab, bar status/focus, shutdown).
 
 v1.0 has no ignored test skeletons; see [docs/testing.md](docs/testing.md) for the test layers,
 task → tests map and conventions.
@@ -269,17 +297,16 @@ task → tests map and conventions.
 
 ```
 crates/
-  hive-core/      domain types, config, XDG paths, scheduling, orchestrator state machine, subs
+  hive-core/      domain types, config, XDG paths, scheduling, subs
   hive-store/     SQLite schema, migrations, repositories, busy retry
-  hive-pi/        pi RPC client: spawn, JSONL transport, commands/events, state mapping, pipelines
   hive-ipc/       daemon <-> client protocol (JSONL, methods, events, seq)
-  hive-daemon/    hived binary: unix socket, pi supervisor, event stream, modules/notify, orchestration/scheduler
+  hive-daemon/    hived binary: unix socket, console supervisor, event stream, modules/notify, scheduler
   hive-cli/       hive-cli binary: scripts, bar widget focus, diagnostics
   hive-mod-api/   embeddable module contract (Module, Item, ActionSpec, registry)
   hive-mod-demo/  demo module for v1 (fixtures, dry-run, rate limit)
-  hive-ui/        GUI binary hive + view models (Iced 0.14)
-  hive-term/      shell terminal pane (libc::forkpty PTY, plain-text screen, T21)
-  hive-testkit/   fake-pi and shared fixtures
+  hive-ui/        GUI binary hive + view models, vt100 console canvas (Iced 0.14)
+  hive-term/      console RawPty backend + shell terminal pane (libc::forkpty PTY)
+  hive-testkit/   fake-console, fake-pi and shared fixtures
 contrib/          PKGBUILD, systemd user unit, desktop entry/icon, Omarchy bar widget
 docs/             spec, plan, architecture, ADRs, testing, roadmap
 scripts/          test and soak helpers

@@ -1,54 +1,107 @@
 //! Iced application state and update logic for the hive GUI (T8).
 //!
 //! The app is intentionally split into small modules: [`crate::theme`] owns theming,
-//! [`crate::views`] renders the layout and [`crate::projects`] owns the project list. Chat,
-//! session tabs and history live in their own modules.
+//! [`crate::views`] renders the layout, [`crate::console`] owns the terminal emulator view-model
+//! and [`crate::projects`] owns the project list. Sessions, history and shell terminal tabs live
+//! in their own modules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsStatus};
-use hive_core::{Config, Paths, SessionState, SessionSummary};
-use hive_ipc::ErrorCode;
+use hive_core::{Config, Language, Paths, SessionState, SessionSummary, ThemePreset};
 use hive_mod_api::{ActionResult, Filter, Item, ItemDetail, ModuleError};
-use hive_pi::pipeline_inside::PipelineRun;
-use hive_pi::resume::ResumeError;
-use hive_pi::{Event, ExtensionUiRequest, ExtensionUiResponse};
-use iced::widget::{button, column, container, pane_grid, row, text};
+use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use serde_json::{json, Value};
 
 use crate::action_dialog::{ActionDialog, ActionDialogState};
-use crate::chat::ChatModel;
 use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
+use crate::command_palette::{Command, CommandPalette, PaletteItem};
+use crate::console::{self, ConsolePane};
+use crate::folder_picker::FolderPicker;
 use crate::headless::{pi_binary_available, shortcut_for, Action, KeyCombo};
 use crate::history::HistoryView;
 use crate::i18n;
 use crate::modules::{ModuleTab, ModuleTabState};
-use crate::pipeline::PipelineViewModel;
-use crate::projects::ProjectList;
-use crate::prompt_dialog::{DialogQueue, DialogState, PromptDialog, PromptDialogKind};
+use crate::projects::{ProjectEntry, ProjectList};
+use crate::select::{SearchSelect, SelectKind, SelectOption};
 use crate::sessions::{ProjectSessions, SessionTabs};
+use crate::settings::SettingsDraft;
+use crate::style;
 use crate::subs::SubsView;
 use crate::terminal::{TerminalTabId, TerminalTabs};
-use crate::theme::{omarchy_colors_path, Appearance, ThemeState};
+use crate::theme::{Appearance, ThemeState};
 use crate::views;
 
 /// Minimum delay between daemon reconnection attempts from the UI tick.
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Sleep interval of the UI tick thread.
+const TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Spacing between reconnect polls from the tick thread.
+///
+/// Slightly wider than [`CONNECT_RETRY_INTERVAL`]: the throttling gate in `try_connect` stamps
+/// `last_connect_attempt` only after the tick is delivered, so polling at exactly the gate
+/// interval would be rejected every other time and stretch reconnects to about two seconds.
+const RECONNECT_POLL_INTERVAL: Duration = Duration::new(1, 50_000_000);
+/// Width of the left projects sidebar in logical pixels.
+///
+/// Rendered breakdown: `views::projects` fixes the panel container width to exactly this value
+/// and keeps all of its own padding inside that fixed width.
+pub const SIDEBAR_WIDTH: f32 = 280.0;
+/// Height of the topbar and its divider.
+///
+/// Rendered breakdown: 45 px topbar content (`TOOLBAR_HEIGHT - 1.0` in `views::topbar`) + 1 px
+/// divider = 46 px.
+pub const TOOLBAR_HEIGHT: f32 = 46.0;
+/// Height of the session header above the workspace tab strip and its divider.
+///
+/// Rendered breakdown: 49 px header row (`SESSION_HEADER_HEIGHT - 1.0` centered in
+/// `views::session_header`) + 1 px bottom divider = 50 px.
+pub const SESSION_HEADER_HEIGHT: f32 = 50.0;
+/// Width of the right-hand session context panel including its left divider.
+///
+/// Rendered breakdown: 1 px vertical divider (`style::divider` strip) + 311 px panel content
+/// (`CONTEXT_PANEL_WIDTH - 1.0`) = 312 px; the panel reserves exactly this width when visible.
+pub const CONTEXT_PANEL_WIDTH: f32 = 312.0;
+/// Minimum window width at which the session context panel stays visible.
+///
+/// Rendered breakdown: 280 px sidebar (`SIDEBAR_WIDTH`) + 312 px context panel
+/// (`CONTEXT_PANEL_WIDTH`) + 508 px workspace = 1100 px. A 508 px workspace is the minimum
+/// usable one: the session header keeps room for the two 30 px icon buttons and a clipped
+/// title/meta column inside its 16 px side padding, and the console still gets a usable grid.
+/// At narrower widths the panel auto-hides without resetting the user's `context_panel_open`
+/// preference, leaving the whole workspace width to the console.
+pub const CONTEXT_PANEL_MIN_WINDOW_WIDTH: f32 = 1100.0;
+/// Height of the session tab strip and its divider.
+///
+/// Rendered breakdown: 28 px scrollable tab row (`views::session_tabs`) + 8 px vertical
+/// container padding (`[4.0, 8.0]`) + 1 px divider = 37 px.
+pub const TAB_STRIP_HEIGHT: f32 = 37.0;
+/// Height of the bottom status bar including its divider.
+///
+/// Rendered breakdown: 1 px divider + 27 px bar (`STATUS_BAR_HEIGHT - 1.0` centered in
+/// `views::status_bar`) = 28 px.
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+/// Horizontal/vertical chrome around the workspace console in logical pixels.
+///
+/// The base layout column, the workspace container and the console canvas all render with
+/// zero padding and zero spacing, so the terminal fills the remaining window area edge to
+/// edge and there is no extra chrome to subtract beyond the frame bars above.
+pub const WORKSPACE_CHROME: f32 = 0.0;
 
-/// Content of one center pane.
-#[derive(Debug, Clone)]
+/// Content of one session workspace pane.
+#[derive(Debug)]
 pub struct PaneContent {
     pub project: Option<PathBuf>,
     pub title: String,
-    pub chat: ChatModel,
-    pub input: String,
-    pub pipeline: PipelineRun,
+    pub session_id: Option<String>,
+    pub console: Option<ConsolePane>,
 }
 
 /// Top-level page shown in the main window.
@@ -66,27 +119,33 @@ pub enum AppPage {
 pub enum Message {
     Keyboard(iced::keyboard::Event),
     WindowFocusChanged(bool),
+    WindowResized(iced::Size),
     BeginAddProject,
-    ProjectInputChanged(String),
-    SubmitProject,
     CancelAddProject,
+    FolderPickerPathChanged(String),
+    FolderPickerPathSubmitted,
+    FolderPickerNavigate(PathBuf),
+    FolderPickerUp,
+    FolderPickerConfirm,
     ProjectSelected(PathBuf),
     RemoveProject(PathBuf),
+    SidebarSearchChanged(String),
     OpenProjectPalette,
     CloseProjectPalette,
     PaletteFilterChanged(String),
     PaletteProjectSelected(PathBuf),
     PaletteSubmit,
+    OpenCommandPalette,
+    CloseCommandPalette,
+    CommandPaletteQueryChanged(String),
+    CommandPaletteMoveUp,
+    CommandPaletteMoveDown,
+    CommandPaletteSubmit,
+    CommandPaletteItemSelected(usize),
+    ToggleShortcuts,
     ToggleDetails,
     ToggleTheme,
-    PaneDragged(pane_grid::DragEvent),
-    PaneResized(pane_grid::ResizeEvent),
-    ComposerChanged(String),
-    SendPrompt,
-    SteerPrompt,
-    Stop,
-    ModelSelected(String),
-    ThinkingLevelSelected(String),
+    ToggleContextPanel,
     LinkClicked(String),
     ActivateTab(String),
     RequestCloseTab(String),
@@ -97,6 +156,7 @@ pub enum Message {
         state: SessionState,
     },
     NewSession,
+    OpenWorkspace,
     OpenHistory,
     CloseHistory,
     OpenSubs,
@@ -107,6 +167,18 @@ pub enum Message {
     RefreshModules,
     OpenTerminal,
     CloseTerminal,
+    OpenSettings,
+    CloseSettings,
+    SettingsLanguageChanged(Language),
+    SettingsThemePresetChanged(String),
+    SettingsModelChanged(String),
+    SettingsPresetChanged(String),
+    SettingsSave,
+    OpenSelect(SelectKind),
+    SelectQueryChanged(String),
+    SelectFirstMatch,
+    SelectChosen(String),
+    CloseSelect,
     TerminalOpenTab,
     TerminalActivateTab(TerminalTabId),
     TerminalCloseTab(TerminalTabId),
@@ -147,12 +219,6 @@ pub enum Message {
     HistoryStateFilterChanged(Option<SessionState>),
     ClearHistoryFilters,
     OpenHistoryEntry(String),
-    DialogTextChanged(String),
-    DialogSelectOption(usize),
-    DialogToggleConfirm,
-    DialogConfirmSelected(bool),
-    DialogSubmit,
-    DialogCancel,
     Tick,
 }
 
@@ -226,16 +292,16 @@ struct ActionDialogContext {
 /// Top-level GUI state.
 pub struct App {
     config: Config,
+    config_file: Option<PathBuf>,
     projects: ProjectList,
     selected_project: Option<PathBuf>,
-    panes: pane_grid::State<PaneContent>,
-    active_pane: pane_grid::Pane,
-    project_input: Option<String>,
+    folder_picker: Option<FolderPicker>,
+    settings: Option<SettingsDraft>,
+    select: Option<SearchSelect>,
     theme: ThemeState,
     session_tabs: SessionTabs,
     project_sessions: ProjectSessions,
     session_panes: BTreeMap<String, PaneContent>,
-    messages_loaded: BTreeSet<String>,
     next_session_seq: u64,
     pending_close: Option<String>,
     socket: Option<PathBuf>,
@@ -243,11 +309,16 @@ pub struct App {
     focused: bool,
     last_connect_attempt: Option<Instant>,
     daemon: Option<DaemonConnection>,
+    window_size: iced::Size,
     status: Option<String>,
     error_details: Option<String>,
     details_open: bool,
     palette_open: bool,
     palette_filter: String,
+    command_palette: Option<CommandPalette>,
+    shortcuts_open: bool,
+    sidebar_filter: String,
+    context_panel_open: bool,
     pi_available: bool,
     page: AppPage,
     history: HistoryView,
@@ -272,10 +343,17 @@ pub struct App {
     action_dialog_pending: bool,
     terminal_tabs: TerminalTabs,
     terminal_input: String,
-    extension_statuses: BTreeMap<String, String>,
     known_sessions: BTreeMap<String, SessionSummary>,
-    dialogs: BTreeMap<String, DialogQueue>,
-    dialog_deadlines: BTreeMap<(String, String), Instant>,
+    tick_wake: Arc<AtomicBool>,
+    tick_poll: Arc<AtomicBool>,
+}
+
+/// Parses a stored or submitted theme preset value; unknown values fall back to `Calm`.
+fn parse_theme_preset(value: &str) -> ThemePreset {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "neon" => ThemePreset::Neon,
+        _ => ThemePreset::Calm,
+    }
 }
 
 impl App {
@@ -285,31 +363,62 @@ impl App {
     pub fn new() -> Self {
         let paths = Paths::from_env().ok();
         let config = load_config(paths.as_ref());
+        let theme_preset = config.general.theme_preset;
         let focus_file = paths
             .as_ref()
             .map(|paths| paths.state_dir.join("focus.json"));
+        let config_file = paths.as_ref().map(|paths| paths.config_file.clone());
         let socket = paths.map(|paths| paths.socket_file);
-        let theme = match omarchy_colors_path() {
-            Some(path) => ThemeState::load_from(&path),
-            None => ThemeState::local(),
-        };
-        Self::with_optional_socket_and_theme(socket, focus_file, config, theme)
+        Self::with_optional_socket_and_theme(
+            socket,
+            focus_file,
+            config,
+            ThemeState::local_with_preset(theme_preset),
+            config_file,
+        )
     }
 
     /// Creates the app for a specific daemon socket and configuration (used by tests).
     ///
     /// Uses the built-in theme without reading `$HOME` and never loads the real user config.
     pub fn with_socket(socket: PathBuf, config: Config) -> Self {
+        let theme_preset = config.general.theme_preset;
         let focus_file = Paths::from_env()
             .ok()
             .map(|paths| paths.state_dir.join("focus.json"));
-        Self::with_optional_socket_and_theme(Some(socket), focus_file, config, ThemeState::local())
+        Self::with_optional_socket_and_theme(
+            Some(socket),
+            focus_file,
+            config,
+            ThemeState::local_with_preset(theme_preset),
+            None,
+        )
+    }
+
+    /// Creates a purely local app that persists settings to `config_file` (used by tests): no
+    /// daemon connection and no `$HOME` reads, but Settings saves are written to the given file.
+    pub fn with_config_file(config: Config, config_file: PathBuf) -> Self {
+        let theme_preset = config.general.theme_preset;
+        Self::build(
+            None,
+            None,
+            config,
+            ThemeState::local_with_preset(theme_preset),
+            Some(config_file),
+        )
     }
 
     /// Creates a purely local app: no config/theme file reads, no daemon connection and no
     /// filesystem writes.
     pub fn local(config: Config) -> Self {
-        Self::build(None, None, config, ThemeState::local())
+        let theme_preset = config.general.theme_preset;
+        Self::build(
+            None,
+            None,
+            config,
+            ThemeState::local_with_preset(theme_preset),
+            None,
+        )
     }
 
     fn with_optional_socket_and_theme(
@@ -317,8 +426,9 @@ impl App {
         focus_file: Option<PathBuf>,
         config: Config,
         theme: ThemeState,
+        config_file: Option<PathBuf>,
     ) -> Self {
-        let mut app = Self::build(socket, focus_file, config, theme);
+        let mut app = Self::build(socket, focus_file, config, theme, config_file);
         app.try_connect();
         app
     }
@@ -328,35 +438,28 @@ impl App {
         focus_file: Option<PathBuf>,
         config: Config,
         theme: ThemeState,
+        config_file: Option<PathBuf>,
     ) -> Self {
+        i18n::set_language(config.general.language);
         let projects = ProjectList::scan(&config);
         let pi_available = pi_binary_available(&config.pi.binary);
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
-        let title = pane_title(selected_project.as_ref());
-        let mut chat = ChatModel::new();
-        chat.set_model(&config.general.default_model);
-        chat.set_thinking_level(&config.general.default_thinking);
-        let (panes, active_pane) = pane_grid::State::new(PaneContent {
-            project: selected_project.clone(),
-            title,
-            chat,
-            input: String::new(),
-            pipeline: PipelineRun::new(),
-        });
         let (subs_tx, subs_rx) = mpsc::channel();
         let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
+        let tick_wake = Arc::new(AtomicBool::new(false));
+        let tick_poll = Arc::new(AtomicBool::new(socket.is_some()));
         Self {
             config,
+            config_file,
             projects,
             selected_project,
-            panes,
-            active_pane,
-            project_input: None,
+            folder_picker: None,
+            settings: None,
+            select: None,
             theme,
             session_tabs: SessionTabs::new(),
             project_sessions: ProjectSessions::new(),
             session_panes: BTreeMap::new(),
-            messages_loaded: BTreeSet::new(),
             next_session_seq: 0,
             pending_close: None,
             socket,
@@ -364,11 +467,16 @@ impl App {
             focused: false,
             last_connect_attempt: None,
             daemon: None,
+            window_size: iced::Size::new(1280.0, 800.0),
             status: None,
             error_details: None,
             details_open: false,
             palette_open: false,
             palette_filter: String::new(),
+            command_palette: None,
+            shortcuts_open: false,
+            sidebar_filter: String::new(),
+            context_panel_open: true,
             pi_available,
             page: AppPage::Workspace,
             history: HistoryView::default(),
@@ -393,14 +501,12 @@ impl App {
             action_dialog_pending: false,
             terminal_tabs: TerminalTabs::new(),
             terminal_input: String::new(),
-            extension_statuses: BTreeMap::new(),
             known_sessions: BTreeMap::new(),
-            dialogs: BTreeMap::new(),
-            dialog_deadlines: BTreeMap::new(),
+            tick_wake,
+            tick_poll,
         }
     }
 
-    /// Loaded configuration.
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -430,16 +536,68 @@ impl App {
         self.palette_open
     }
 
-    /// Input of the active pane.
-    pub fn active_input(&self) -> Option<&str> {
-        self.panes
-            .get(self.active_pane)
-            .map(|pane| pane.input.as_str())
+    /// Whether the Ctrl+K command palette overlay is open.
+    pub fn command_palette_open(&self) -> bool {
+        self.command_palette.is_some()
     }
 
-    /// Chat model shown in the active pane.
-    pub fn active_chat(&self) -> Option<&ChatModel> {
-        self.panes.get(self.active_pane).map(|pane| &pane.chat)
+    /// Currently open command palette state, if any.
+    pub fn command_palette(&self) -> Option<&CommandPalette> {
+        self.command_palette.as_ref()
+    }
+
+    /// Whether the Ctrl+/ keyboard shortcuts help overlay is open.
+    pub fn shortcuts_open(&self) -> bool {
+        self.shortcuts_open
+    }
+
+    /// Whether the "Add project" folder picker overlay is open.
+    pub fn folder_picker_open(&self) -> bool {
+        self.folder_picker.is_some()
+    }
+
+    /// Currently open "Add project" folder picker, if any.
+    pub fn folder_picker(&self) -> Option<&FolderPicker> {
+        self.folder_picker.as_ref()
+    }
+
+    /// Whether the Settings overlay is open.
+    pub fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Currently open Settings draft, if any.
+    pub fn settings(&self) -> Option<&SettingsDraft> {
+        self.settings.as_ref()
+    }
+
+    /// Currently open searchable select overlay, if any.
+    pub fn select(&self) -> Option<&SearchSelect> {
+        self.select.as_ref()
+    }
+
+    /// Whether the GUI currently has a live connection to `hived`.
+    pub fn daemon_connected(&self) -> bool {
+        self.daemon.is_some()
+    }
+
+    /// Current sidebar project/session search filter text.
+    pub fn sidebar_filter(&self) -> &str {
+        &self.sidebar_filter
+    }
+
+    /// Whether the user preference for the right-hand session context panel is open.
+    pub fn context_panel_open(&self) -> bool {
+        self.context_panel_open
+    }
+
+    /// Whether the session context panel is actually rendered right now: the user preference is
+    /// open, the window is at least [`CONTEXT_PANEL_MIN_WINDOW_WIDTH`] wide and a session is
+    /// active.
+    pub fn context_panel_visible(&self) -> bool {
+        self.context_panel_open
+            && self.window_size.width >= CONTEXT_PANEL_MIN_WINDOW_WIDTH
+            && self.session_tabs.active().is_some()
     }
 
     /// Currently visible top-level page.
@@ -513,30 +671,49 @@ impl App {
         self.action_dialog_pending
     }
 
-    /// Per-session status marker set by a fire-and-forget `setStatus` request.
-    pub fn session_extension_status(&self, session_id: &str) -> Option<&str> {
-        self.extension_statuses.get(session_id).map(String::as_str)
+    /// Currently active session console, if attached or created.
+    pub fn active_console(&self) -> Option<&ConsolePane> {
+        self.session_tabs
+            .active()
+            .and_then(|id| self.session_console(id))
     }
 
-    /// Title of the active center pane (session title or project placeholder).
+    /// Console of any open session, whether active or stashed.
+    pub fn session_console(&self, session_id: &str) -> Option<&ConsolePane> {
+        self.session_panes
+            .get(session_id)
+            .and_then(|pane| pane.console.as_ref())
+    }
+
+    /// Title of the active session pane, or the selected project placeholder title.
     pub fn active_pane_title(&self) -> Option<&str> {
-        self.panes
-            .get(self.active_pane)
-            .map(|pane| pane.title.as_str())
+        if let Some(pane) = self
+            .session_tabs
+            .active()
+            .and_then(|id| self.session_panes.get(id))
+        {
+            return Some(pane.title.as_str());
+        }
+        None
     }
 
-    /// Chat model of an open session, whether active or stashed.
-    pub fn session_chat(&self, session_id: &str) -> Option<&ChatModel> {
-        if self.session_tabs.active() == Some(session_id) {
-            self.panes.get(self.active_pane).map(|pane| &pane.chat)
-        } else {
-            self.session_panes.get(session_id).map(|pane| &pane.chat)
-        }
+    /// Currently selected project path as the workspace pane project.
+    pub fn active_project(&self) -> Option<&std::path::Path> {
+        self.session_tabs
+            .active()
+            .and_then(|id| self.session_panes.get(id))
+            .and_then(|pane| pane.project.as_deref())
+            .or(self.selected_project.as_deref())
     }
 
     /// Loaded project list.
     pub fn projects(&self) -> &ProjectList {
         &self.projects
+    }
+
+    /// Sidebar session groups keyed by project.
+    pub fn project_sessions(&self) -> &ProjectSessions {
+        &self.project_sessions
     }
 
     /// Currently selected project path.
@@ -554,58 +731,65 @@ impl App {
         &self.terminal_tabs
     }
 
+    /// Console grid size (columns, rows) for the current window and frame layout.
+    pub fn grid_size(&self) -> (u16, u16) {
+        self.current_grid_size()
+    }
+
     /// Current input of the terminal command field.
     pub fn terminal_input(&self) -> &str {
         &self.terminal_input
-    }
-
-    /// Head prompt dialog displayed as an overlay, if any is pending.
-    pub fn pending_dialog(&self) -> Option<&PromptDialog> {
-        self.visible_dialog().map(|(dialog, _)| dialog)
-    }
-
-    /// Number of dialogs queued for the session that owns the visible dialog.
-    pub fn pending_dialog_count(&self) -> usize {
-        self.visible_dialog().map(|(_, total)| total).unwrap_or(0)
-    }
-
-    /// Front dialog queued for a specific session.
-    pub fn session_dialog(&self, session_id: &str) -> Option<&PromptDialog> {
-        self.dialogs.get(session_id).and_then(|queue| queue.front())
     }
 
     /// Handles one message, mutating state in place.
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Keyboard(event) => {
-                if let Some(action) = shortcut_from_event(&event) {
-                    self.handle_shortcut(action);
-                }
+                return self.handle_keyboard(event);
             }
             Message::WindowFocusChanged(focused) => {
                 self.focused = focused;
                 self.write_focus();
             }
+            Message::WindowResized(size) => {
+                self.handle_window_resized(size);
+            }
             Message::BeginAddProject => {
-                self.project_input = Some(String::new());
-            }
-            Message::ProjectInputChanged(value) => {
-                self.project_input = Some(value);
-            }
-            Message::SubmitProject => {
-                if let Some(input) = self.project_input.take() {
-                    let path = input.trim();
-                    if !path.is_empty() {
-                        let path = PathBuf::from(path);
-                        self.projects.add(path.clone());
-                        self.selected_project = Some(path.clone());
-                        self.sync_placeholder_pane();
-                        self.add_project_to_daemon(&path);
-                    }
-                }
+                let start =
+                    FolderPicker::default_start_dir(&self.config, self.selected_project.as_deref());
+                self.close_all_overlays();
+                self.folder_picker = Some(FolderPicker::open(start));
             }
             Message::CancelAddProject => {
-                self.project_input = None;
+                self.folder_picker = None;
+            }
+            Message::FolderPickerPathChanged(value) => {
+                if let Some(picker) = &mut self.folder_picker {
+                    picker.set_path_input(value);
+                }
+            }
+            Message::FolderPickerPathSubmitted => {
+                if let Some(picker) = &mut self.folder_picker {
+                    picker.submit_path_input();
+                }
+            }
+            Message::FolderPickerNavigate(path) => {
+                if let Some(picker) = &mut self.folder_picker {
+                    picker.navigate(&path);
+                }
+            }
+            Message::FolderPickerUp => {
+                if let Some(picker) = &mut self.folder_picker {
+                    picker.up();
+                }
+            }
+            Message::FolderPickerConfirm => {
+                if let Some(picker) = self.folder_picker.take() {
+                    let path = picker.current_dir().to_path_buf();
+                    self.projects.add(path.clone());
+                    self.selected_project = Some(path.clone());
+                    self.add_project_to_daemon(&path);
+                }
             }
             Message::ProjectSelected(path) => {
                 self.select_project(path);
@@ -626,49 +810,49 @@ impl App {
             Message::PaletteSubmit => {
                 self.submit_project_palette();
             }
+            Message::OpenCommandPalette => {
+                return self.open_command_palette();
+            }
+            Message::CloseCommandPalette => {
+                self.command_palette = None;
+            }
+            Message::CommandPaletteQueryChanged(value) => {
+                if let Some(palette) = self.command_palette.as_mut() {
+                    palette.set_query(value);
+                }
+            }
+            Message::CommandPaletteMoveUp => {
+                self.command_palette_move_up();
+            }
+            Message::CommandPaletteMoveDown => {
+                self.command_palette_move_down();
+            }
+            Message::CommandPaletteSubmit => {
+                self.submit_command_palette();
+            }
+            Message::CommandPaletteItemSelected(index) => {
+                self.select_command_palette_item(index);
+            }
+            Message::ToggleShortcuts => {
+                self.toggle_shortcuts();
+            }
             Message::ToggleDetails => {
                 if self.error_details.is_some() {
                     self.details_open = !self.details_open;
                 }
             }
             Message::RemoveProject(path) => {
-                self.projects.remove(path.clone());
-                if self.selected_project.as_ref() == Some(&path) {
-                    self.selected_project = self
-                        .projects
-                        .entries()
-                        .first()
-                        .map(|entry| entry.path.clone());
-                }
-                self.sync_placeholder_pane();
-                self.remove_project_from_daemon(&path);
+                self.remove_project(path);
+            }
+            Message::SidebarSearchChanged(value) => {
+                self.sidebar_filter = value;
             }
             Message::ToggleTheme => {
-                self.theme.toggle();
+                self.toggle_theme();
             }
-            Message::PaneDragged(_) => {}
-            Message::PaneResized(event) => {
-                self.panes.resize(event.split, event.ratio);
-            }
-            Message::ComposerChanged(value) => {
-                if let Some(pane) = self.active_pane_mut() {
-                    pane.input = value;
-                }
-            }
-            Message::SendPrompt => {
-                self.submit_prompt(false);
-            }
-            Message::SteerPrompt => {
-                self.submit_prompt(true);
-            }
-            Message::Stop => {
-                self.stop_active_session();
-            }
-            Message::ModelSelected(model) => {
-                self.select_model(model);
-            }
-            Message::ThinkingLevelSelected(level) => {
-                self.select_thinking_level(level);
+            Message::ToggleContextPanel => {
+                self.context_panel_open = !self.context_panel_open;
+                self.sync_console_size();
             }
             Message::LinkClicked(url) => {
                 self.handle_link(&url);
@@ -692,6 +876,9 @@ impl App {
             }
             Message::NewSession => {
                 self.open_new_session();
+            }
+            Message::OpenWorkspace => {
+                self.page = AppPage::Workspace;
             }
             Message::OpenHistory => {
                 self.open_history();
@@ -740,6 +927,53 @@ impl App {
             }
             Message::TerminalSubmit => {
                 self.submit_terminal_input();
+            }
+            Message::OpenSettings => {
+                self.open_settings();
+            }
+            Message::CloseSettings => {
+                self.settings = None;
+            }
+            Message::SettingsLanguageChanged(language) => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_language(language);
+                }
+            }
+            Message::SettingsThemePresetChanged(value) => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_theme_preset(parse_theme_preset(&value));
+                }
+            }
+            Message::SettingsModelChanged(value) => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_default_model(value);
+                }
+            }
+            Message::SettingsPresetChanged(value) => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_default_preset(value);
+                }
+            }
+            Message::SettingsSave => {
+                self.save_settings();
+            }
+            Message::OpenSelect(kind) => {
+                self.open_select(kind);
+                return iced::widget::operation::focus(views::select::search_input_id());
+            }
+            Message::SelectQueryChanged(query) => {
+                if let Some(select) = self.select.as_mut() {
+                    select.set_query(query);
+                }
+            }
+            Message::SelectFirstMatch => {
+                self.select_first_match();
+            }
+            Message::SelectChosen(value) => {
+                self.select_chosen(&value);
+            }
+            Message::CloseSelect => {
+                self.select = None;
             }
             Message::SelectModuleTab(id) => {
                 self.select_module_tab(&id);
@@ -818,52 +1052,6 @@ impl App {
             Message::OpenHistoryEntry(id) => {
                 self.open_history_entry(&id);
             }
-            Message::DialogTextChanged(value) => {
-                if let Some((session_id, request_id)) = self.visible_dialog_context() {
-                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
-                        match &mut dialog.kind {
-                            PromptDialogKind::Input { text, .. }
-                            | PromptDialogKind::Editor { text } => *text = value,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Message::DialogSelectOption(index) => {
-                if let Some((session_id, request_id)) = self.visible_dialog_context() {
-                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
-                        if let PromptDialogKind::Select { options, selected } = &mut dialog.kind {
-                            if index < options.len() {
-                                *selected = Some(index);
-                            }
-                        }
-                    }
-                }
-            }
-            Message::DialogToggleConfirm => {
-                if let Some((session_id, request_id)) = self.visible_dialog_context() {
-                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
-                        if let PromptDialogKind::Confirm { confirmed } = &mut dialog.kind {
-                            *confirmed = !*confirmed;
-                        }
-                    }
-                }
-            }
-            Message::DialogConfirmSelected(value) => {
-                if let Some((session_id, request_id)) = self.visible_dialog_context() {
-                    if let Some(dialog) = self.dialog_mut(&session_id, &request_id) {
-                        if let PromptDialogKind::Confirm { confirmed } = &mut dialog.kind {
-                            *confirmed = value;
-                        }
-                    }
-                }
-            }
-            Message::DialogSubmit => {
-                self.submit_dialog();
-            }
-            Message::DialogCancel => {
-                self.cancel_dialog();
-            }
             Message::Tick => {
                 self.tick();
             }
@@ -873,82 +1061,34 @@ impl App {
 
     /// Renders the complete application view tree.
     pub fn view(&self) -> Element<'_, Message> {
-        let toolbar = match self.page {
-            AppPage::Workspace => {
-                let mut close_tab = button(text(i18n::CLOSE_TAB)).style(button::secondary);
-                if let Some(id) = self.session_tabs.active() {
-                    close_tab = close_tab.on_press(Message::RequestCloseTab(id.to_owned()));
-                }
-                row![
-                    button(text(i18n::NEW_SESSION))
-                        .on_press(Message::NewSession)
-                        .style(button::primary),
-                    button(text(i18n::PROJECT_PALETTE))
-                        .on_press(Message::OpenProjectPalette)
-                        .style(button::secondary),
-                    close_tab,
-                    iced::widget::Space::new().width(Length::Fill),
-                    button(text(i18n::HISTORY_BUTTON))
-                        .on_press(Message::OpenHistory)
-                        .style(button::secondary),
-                    button(text(i18n::SUBS_BUTTON))
-                        .on_press(Message::OpenSubs)
-                        .style(button::secondary),
-                    button(text(i18n::MODULES_BUTTON))
-                        .on_press(Message::OpenModules)
-                        .style(button::secondary),
-                    button(text(i18n::TERMINAL_BUTTON))
-                        .on_press(Message::OpenTerminal)
-                        .style(button::secondary),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-            }
-            AppPage::History => row![button(text(i18n::HISTORY_BACK))
-                .on_press(Message::CloseHistory)
-                .style(button::secondary)]
-            .spacing(8),
-            AppPage::Subs => row![
-                button(text(i18n::SUBS_BACK))
-                    .on_press(Message::CloseSubs)
-                    .style(button::secondary),
-                button(text(i18n::SUBS_REFRESH))
-                    .on_press(Message::RefreshSubs)
-                    .style(button::secondary),
-            ]
-            .spacing(8),
-            AppPage::Modules => row![
-                button(text(i18n::MODULES_BACK))
-                    .on_press(Message::CloseModules)
-                    .style(button::secondary),
-                button(text(i18n::MODULES_REFRESH))
-                    .on_press(Message::RefreshModules)
-                    .style(button::secondary),
-            ]
-            .spacing(8),
-            AppPage::Terminal => row![
-                button(text(i18n::TERMINAL_BACK))
-                    .on_press(Message::CloseTerminal)
-                    .style(button::secondary),
-                button(text(i18n::TERMINAL_OPEN))
-                    .on_press(Message::TerminalOpenTab)
-                    .style(button::secondary),
-            ]
-            .spacing(8),
-        };
+        let topbar = views::topbar::view(self.page, self.appearance() == Appearance::Light);
 
         let body: Element<'_, Message> = match self.page {
             AppPage::Workspace => {
-                let sidebar = views::projects::view_with_sessions_and_statuses(
+                let sidebar = views::projects::view_full(
                     &self.projects,
                     self.selected_project.as_deref(),
-                    self.project_input.as_deref(),
                     Some(&self.project_sessions),
                     self.session_tabs.active(),
-                    Some(&self.extension_statuses),
+                    &self.sidebar_filter,
                 );
-                let workspace = self.workspace_view();
-                row![sidebar, workspace].height(Length::Fill).into()
+                let workspace = container(self.workspace_view())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(0)
+                    .style(|theme: &Theme| container::Style {
+                        background: Some(style::tokens(theme).bg.into()),
+                        ..container::Style::default()
+                    });
+                let mut layout = row![sidebar, workspace].height(Length::Fill).spacing(0);
+                if self.context_panel_visible() {
+                    if let Some(context) =
+                        views::session_context::SessionContextData::from_app(self)
+                    {
+                        layout = layout.push(views::session_context::view(context));
+                    }
+                }
+                layout.into()
             }
             AppPage::History => views::history::view_with_details(
                 &self.history,
@@ -981,20 +1121,28 @@ impl App {
         };
 
         let base: Element<'_, Message> = {
-            let mut layout = column![toolbar].spacing(8);
+            let mut layout = column![topbar].spacing(0);
             if !self.pi_available {
                 layout = layout.push(
-                    container(text(i18n::EMPTY_NO_PI).size(12))
-                        .padding(6)
-                        .width(Length::Fill)
-                        .style(container::rounded_box),
+                    container(
+                        text(i18n::empty_no_pi())
+                            .size(style::TEXT_CAPTION)
+                            .style(style::text_muted),
+                    )
+                    .padding(6)
+                    .width(Length::Fill)
+                    .style(style::card),
                 );
             }
             layout = layout.push(body);
+            layout = layout.push(views::status_bar::view(self.daemon_connected()));
             container(layout)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .padding(8)
+                .style(|theme: &Theme| container::Style {
+                    background: Some(style::tokens(theme).bg.into()),
+                    ..container::Style::default()
+                })
                 .into()
         };
 
@@ -1009,13 +1157,34 @@ impl App {
             base
         };
 
-        if let Some((dialog, total)) = self.visible_dialog() {
-            let overlay = views::prompt_dialog::view(dialog, 1, total);
-            root = iced::widget::stack![root, overlay].into();
+        if self.shortcuts_open {
+            root = iced::widget::stack![root, views::shortcuts::view()].into();
         }
+
+        if let Some(palette) = &self.command_palette {
+            root = iced::widget::stack![
+                root,
+                views::command_palette::view_with_viewport(palette, self.window_size.height)
+            ]
+            .into();
+        }
+
+        if let Some(picker) = &self.folder_picker {
+            root = iced::widget::stack![root, views::folder_picker::view(picker)].into();
+        }
+
         if let Some(dialog) = self.action_dialog.as_ref() {
             let overlay = views::action_dialog::view(dialog);
             root = iced::widget::stack![root, overlay].into();
+        }
+
+        if let Some(settings) = self.settings.as_ref() {
+            let overlay = views::settings::view(settings);
+            root = iced::widget::stack![root, overlay].into();
+        }
+
+        if let Some(select) = &self.select {
+            root = iced::widget::stack![root, views::select::view(select)].into();
         }
         root
     }
@@ -1032,10 +1201,10 @@ impl App {
 
     /// Window title.
     pub fn title(&self) -> String {
-        i18n::APP_TITLE.to_owned()
+        i18n::app_title().to_owned()
     }
 
-    /// Subscribes to keyboard shortcuts, window focus changes and periodic daemon event draining.
+    /// Subscribes to keyboard shortcuts, window focus/resize changes and periodic event draining.
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
             iced::keyboard::listen().map(Message::Keyboard),
@@ -1046,48 +1215,43 @@ impl App {
                 iced::Event::Window(iced::window::Event::Unfocused) => {
                     Some(Message::WindowFocusChanged(false))
                 }
+                iced::Event::Window(iced::window::Event::Resized(size)) => {
+                    Some(Message::WindowResized(size))
+                }
                 _ => None,
             }),
-            Subscription::run_with(Duration::from_millis(50), tick_stream),
+            Subscription::run_with(
+                TickKey {
+                    wake: self.tick_wake.clone(),
+                    poll: self.tick_poll.clone(),
+                },
+                tick_stream,
+            ),
         ])
     }
 
     fn workspace_view(&self) -> Element<'_, Message> {
-        let theme = self.theme();
-        let grid = pane_grid(&self.panes, |_pane, content, _is_maximized| {
-            let body = views::chat::view(&content.chat, &content.input, &theme);
-            let body = if !content.pipeline.steps.is_empty() || content.pipeline.verdict.is_some() {
-                let pipeline = PipelineViewModel::from_run(&content.pipeline);
-                column![views::pipeline::view(&pipeline), body]
-                    .spacing(4)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            } else {
-                body
-            };
-            let title_bar = pane_grid::TitleBar::new(text(&content.title).size(14));
-            pane_grid::Content::new(body).title_bar(title_bar)
-        })
-        .spacing(4)
-        .on_drag(Message::PaneDragged)
-        .on_resize(8, Message::PaneResized);
-
-        let mut workspace = column![
-            views::session_tabs::view_with_statuses(
-                &self.session_tabs,
-                Some(&self.extension_statuses)
-            ),
-            views::session_tabs::counts_view(self.session_tabs.counts()),
-        ]
-        .spacing(4);
+        let header = views::session_header::view(
+            &self.session_tabs,
+            &self.config.general.default_model,
+            &self.config.general.default_preset,
+            self.context_panel_open,
+        );
+        let mut workspace = column![header, views::session_tabs::view(&self.session_tabs)]
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         if let Some(status) = &self.status {
-            workspace = workspace.push(views::status::view(
-                status,
-                self.error_details.as_deref(),
-                self.details_open,
-            ));
+            workspace = workspace.push(
+                container(views::status::view(
+                    status,
+                    self.error_details.as_deref(),
+                    self.details_open,
+                ))
+                .width(Length::Fill)
+                .padding([2, 6]),
+            );
         }
 
         if let Some(id) = &self.pending_close {
@@ -1097,30 +1261,42 @@ impl App {
                 .iter()
                 .find(|tab| &tab.id == id)
                 .map(|tab| tab.title.as_str())
-                .unwrap_or(i18n::CLOSE_CONFIRMATION);
+                .unwrap_or(i18n::close_confirmation());
             let prompt = row![
-                text(format!("{}: {title}", i18n::CLOSE_CONFIRMATION)).size(12),
-                button(text(i18n::CLOSE_CONFIRM)).on_press(Message::ConfirmCloseTab),
-                button(text(i18n::CANCEL)).on_press(Message::CancelCloseTab),
+                text(format!("{}: {title}", i18n::close_confirmation()))
+                    .size(style::TEXT_SECONDARY),
+                button(text(i18n::close_confirm()).size(style::TEXT_BODY))
+                    .on_press(Message::ConfirmCloseTab)
+                    .padding([3, 8])
+                    .style(style::primary_button),
+                button(text(i18n::cancel()).size(style::TEXT_BODY))
+                    .on_press(Message::CancelCloseTab)
+                    .padding([3, 8])
+                    .style(style::ghost_button),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center);
-            workspace = workspace.push(container(prompt).padding(4).style(container::rounded_box));
+            workspace = workspace.push(
+                container(prompt)
+                    .width(Length::Fill)
+                    .padding([4, 6])
+                    .style(style::card),
+            );
         }
 
-        let grid = container(grid)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(4)
-            .style(container::bordered_box);
+        let body: Element<'_, Message> = if let Some(console) = self.active_console() {
+            views::console::view(console)
+        } else if self.session_tabs.active().is_some() {
+            views::console::disconnected()
+        } else {
+            views::console::placeholder()
+        };
         workspace
-            .push(grid)
-            .width(Length::Fill)
-            .height(Length::Fill)
+            .push(container(body).width(Length::Fill).height(Length::Fill))
             .into()
     }
 
-    fn handle_shortcut(&mut self, action: Action) {
+    fn handle_shortcut(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::NewSession => {
                 self.open_new_session();
@@ -1128,11 +1304,11 @@ impl App {
             Action::ProjectPalette => {
                 self.open_project_palette();
             }
-            Action::SendPrompt => {
-                self.submit_prompt(false);
+            Action::CommandPalette => {
+                return self.open_command_palette();
             }
-            Action::Stop => {
-                self.stop_active_session();
+            Action::ShortcutsHelp => {
+                self.toggle_shortcuts();
             }
             Action::NextTab => {
                 self.activate_next_tab();
@@ -1143,24 +1319,8 @@ impl App {
                 }
             }
             Action::CloseDialog => {
-                if self.visible_dialog_context().is_some() {
-                    self.cancel_dialog();
-                    return;
-                }
-                if let Some(terminal) = self.action_dialog.as_ref().map(|dialog| {
-                    matches!(
-                        dialog.state,
-                        ActionDialogState::Cancelled
-                            | ActionDialogState::Done(_)
-                            | ActionDialogState::Failed(_)
-                    )
-                }) {
-                    if terminal {
-                        self.close_action_dialog();
-                    } else {
-                        self.cancel_action_dialog();
-                    }
-                    return;
+                if self.close_topmost_overlay() {
+                    return Task::none();
                 }
                 if matches!(
                     self.page,
@@ -1168,142 +1328,507 @@ impl App {
                 ) {
                     self.page = AppPage::Workspace;
                 }
-                self.project_input = None;
+                self.folder_picker = None;
+                self.settings = None;
                 self.pending_close = None;
                 self.close_project_palette();
             }
         }
+        Task::none()
     }
 
-    fn active_pane_mut(&mut self) -> Option<&mut PaneContent> {
-        let pane = self.active_pane;
-        self.panes.get_mut(pane)
+    /// Whether any modal/dialog overlay (palettes, shortcuts help, dialogs) is open.
+    pub fn overlay_open(&self) -> bool {
+        self.palette_open
+            || self.command_palette.is_some()
+            || self.shortcuts_open
+            || self.action_dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.settings.is_some()
+            || self.select.is_some()
+            || self.pending_close.is_some()
     }
 
-    fn submit_prompt(&mut self, steer: bool) {
-        let active_id = self.session_tabs.active().map(str::to_owned);
-        let text = match self.active_pane_mut() {
-            Some(pane) => {
-                let text = pane.input.trim().to_owned();
-                if text.is_empty() {
-                    return;
-                }
-                text
+    fn handle_keyboard(&mut self, event: iced::keyboard::Event) -> Task<Message> {
+        if let Some(action) = raw_shortcut(&event) {
+            let repeat = matches!(
+                &event,
+                iced::keyboard::Event::KeyPressed { repeat: true, .. }
+            );
+            if repeat {
+                return Task::none();
             }
+            if action != Action::CloseDialog || self.overlay_open() {
+                return self.handle_shortcut(action);
+            }
+        }
+        if self.command_palette.is_some() {
+            if let iced::keyboard::Event::KeyPressed { key, .. } = &event {
+                use iced::keyboard::key::Named;
+                match key.as_ref() {
+                    iced::keyboard::Key::Named(Named::ArrowUp) => {
+                        self.command_palette_move_up();
+                        return Task::none();
+                    }
+                    iced::keyboard::Key::Named(Named::ArrowDown) => {
+                        self.command_palette_move_down();
+                        return Task::none();
+                    }
+                    iced::keyboard::Key::Named(Named::Enter) => {
+                        self.submit_command_palette();
+                        return Task::none();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.forward_console_key(&event);
+        Task::none()
+    }
+
+    fn forward_console_key(&mut self, event: &iced::keyboard::Event) {
+        if self.page != AppPage::Workspace || self.overlay_open() {
+            return;
+        }
+        let Some(session_id) = self.session_tabs.active().map(str::to_owned) else {
+            return;
+        };
+        let Some(console) = self.session_console(&session_id) else {
+            return;
+        };
+        if !console.attached || !console.alive {
+            return;
+        }
+        let modifiers = match event {
+            iced::keyboard::Event::KeyPressed { modifiers, .. } => *modifiers,
+            _ => return,
+        };
+        let Some(bytes) = console::encode_key(event, modifiers) else {
+            return;
+        };
+        let result = match self.daemon.as_mut() {
+            Some(conn) => conn.client.sessions_input(&session_id, &bytes),
             None => return,
         };
+        if let Err(err) = result {
+            self.record_error(&err);
+        }
+    }
 
-        if self.daemon.is_some() {
-            let Some(session_id) = active_id else {
-                self.set_plain_status(i18n::NO_ACTIVE_SESSION.to_owned());
-                return;
-            };
-            let result = match self.daemon.as_mut() {
-                Some(conn) if steer => conn.client.sessions_steer(&session_id, &text),
-                Some(conn) => conn.client.sessions_prompt(&session_id, &text),
-                None => Ok(()),
-            };
-            match result {
-                Ok(()) => {
-                    if let Some(pane) = self.active_pane_mut() {
-                        pane.input.clear();
+    fn current_grid_size(&self) -> (u16, u16) {
+        let panel_width = if self.context_panel_visible() {
+            CONTEXT_PANEL_WIDTH
+        } else {
+            0.0
+        };
+        let available_width =
+            (self.window_size.width - SIDEBAR_WIDTH - panel_width - WORKSPACE_CHROME).max(0.0);
+        let available_height = (self.window_size.height
+            - TOOLBAR_HEIGHT
+            - SESSION_HEADER_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - STATUS_BAR_HEIGHT
+            - WORKSPACE_CHROME)
+            .max(0.0);
+        console::grid_size(available_width, available_height)
+    }
+
+    fn handle_window_resized(&mut self, size: iced::Size) {
+        self.window_size = size;
+        self.sync_console_size();
+    }
+
+    /// Resizes every attached console to the current grid size and tells the daemon about live
+    /// panes (shared by window resize and context-panel toggling).
+    fn sync_console_size(&mut self) {
+        let (cols, rows) = self.current_grid_size();
+        let mut resized = Vec::new();
+        for (id, pane) in self.session_panes.iter_mut() {
+            if let Some(console) = pane.console.as_mut() {
+                if console.attached && (console.cols != cols || console.rows != rows) {
+                    console.resize(cols, rows);
+                    if console.alive {
+                        resized.push(id.clone());
                     }
                 }
-                Err(err) => self.record_error(&err),
             }
-            return;
         }
-
-        if let Some(pane) = self.active_pane_mut() {
-            pane.chat.apply_event(&Event::MessageEnd {
-                message: json!({ "role": "user", "content": text }),
-            });
-            pane.input.clear();
-        }
-    }
-
-    fn stop_active_session(&mut self) {
-        let active_id = self.session_tabs.active().map(str::to_owned);
-        if let Some(pane) = self.active_pane_mut() {
-            pane.chat.request_stop();
-        }
-        if self.daemon.is_none() {
-            return;
-        }
-        let Some(session_id) = active_id else {
-            return;
-        };
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_abort(&session_id),
-            None => Ok(()),
-        };
-        if let Err(err) = result {
-            self.record_error(&err);
+        for id in resized {
+            let result = match self.daemon.as_mut() {
+                Some(conn) => conn.client.sessions_resize(&id, cols, rows),
+                None => return,
+            };
+            if let Err(err) = result {
+                // A session that exits between the alive check and the resize request is not an
+                // error worth surfacing in the status bar.
+                if !is_not_live_error(&err) {
+                    self.record_error(&err);
+                }
+            }
         }
     }
 
-    fn select_model(&mut self, model: String) {
-        if let Some(pane) = self.active_pane_mut() {
-            pane.chat.set_model(&model);
+    fn ensure_active_console_attached(&mut self) {
+        if let Some(id) = self.session_tabs.active().map(str::to_owned) {
+            self.ensure_console_attached(&id);
         }
-        let active_id = self.session_tabs.active().map(str::to_owned);
+    }
+
+    fn ensure_console_attached(&mut self, session_id: &str) {
         if self.daemon.is_none() {
             return;
         }
-        let Some(session_id) = active_id else {
+        if self
+            .session_console(session_id)
+            .is_some_and(|console| console.attached)
+        {
             return;
-        };
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_set_model(&session_id, &model),
+        }
+        let (cols, rows) = self.current_grid_size();
+        let snapshot = match self.daemon.as_mut() {
+            Some(conn) => conn
+                .client
+                .sessions_terminal(session_id, Some(cols), Some(rows)),
             None => return,
         };
-        if let Err(err) = result {
-            self.record_error(&err);
+        match snapshot {
+            Ok(snapshot) => {
+                let state = snapshot
+                    .state
+                    .parse::<SessionState>()
+                    .unwrap_or(SessionState::Running);
+                let last_error = self
+                    .known_sessions
+                    .get(session_id)
+                    .and_then(|summary| summary.last_error.clone());
+                let Some(pane) = self.session_panes.get_mut(session_id) else {
+                    return;
+                };
+                let console = pane.console.get_or_insert_with(|| {
+                    let mut console = ConsolePane::new(snapshot.cols, snapshot.rows);
+                    console.session_id = session_id.to_owned();
+                    console
+                });
+                console.session_id = session_id.to_owned();
+                console.attach_replay(snapshot.seq, &snapshot.data, snapshot.cols, snapshot.rows);
+                console.alive = snapshot.alive;
+                console.state = state;
+                console.set_last_error(last_error);
+            }
+            Err(err) => self.record_error(&err),
         }
     }
 
-    fn select_thinking_level(&mut self, level: String) {
-        if let Some(pane) = self.active_pane_mut() {
-            pane.chat.set_thinking_level(&level);
+    fn detach_all_consoles(&mut self) {
+        for pane in self.session_panes.values_mut() {
+            if let Some(console) = pane.console.as_mut() {
+                console.detach();
+            }
         }
-        let active_id = self.session_tabs.active().map(str::to_owned);
-        if self.daemon.is_none() {
-            return;
+    }
+
+    fn open_select(&mut self, kind: SelectKind) {
+        let select = match kind {
+            SelectKind::SettingsLanguage => {
+                let Some(draft) = self.settings.as_ref() else {
+                    return;
+                };
+                let selected = match draft.language() {
+                    Language::En => "en",
+                    Language::Ru => "ru",
+                };
+                SearchSelect::new(
+                    kind,
+                    i18n::settings_language_label(),
+                    i18n::select_search_placeholder(),
+                    vec![
+                        SelectOption {
+                            value: "en".to_owned(),
+                            label: i18n::language_english().to_owned(),
+                        },
+                        SelectOption {
+                            value: "ru".to_owned(),
+                            label: i18n::language_russian().to_owned(),
+                        },
+                    ],
+                    Some(selected.to_owned()),
+                    i18n::select_no_matches(),
+                )
+            }
+            SelectKind::SettingsThemePreset => {
+                let Some(draft) = self.settings.as_ref() else {
+                    return;
+                };
+                let selected = match draft.theme_preset() {
+                    ThemePreset::Calm => "calm",
+                    ThemePreset::Neon => "neon",
+                };
+                SearchSelect::new(
+                    kind,
+                    i18n::settings_theme_label(),
+                    i18n::select_search_placeholder(),
+                    vec![
+                        SelectOption {
+                            value: "calm".to_owned(),
+                            label: i18n::theme_calm().to_owned(),
+                        },
+                        SelectOption {
+                            value: "neon".to_owned(),
+                            label: i18n::theme_orca_neon().to_owned(),
+                        },
+                    ],
+                    Some(selected.to_owned()),
+                    i18n::select_no_matches(),
+                )
+            }
+            SelectKind::SettingsModel => {
+                let Some(draft) = self.settings.as_ref() else {
+                    return;
+                };
+                let current = draft.default_model();
+                let selected = if !current.is_empty()
+                    && draft.model_options().iter().any(|option| option == current)
+                {
+                    Some(current.to_owned())
+                } else {
+                    None
+                };
+                let options = draft
+                    .model_options()
+                    .iter()
+                    .map(|model| SelectOption {
+                        value: model.clone(),
+                        label: model.clone(),
+                    })
+                    .collect();
+                SearchSelect::new(
+                    kind,
+                    i18n::settings_model_label(),
+                    i18n::select_search_placeholder(),
+                    options,
+                    selected,
+                    i18n::select_no_matches(),
+                )
+            }
+            SelectKind::SettingsPreset => {
+                let Some(draft) = self.settings.as_ref() else {
+                    return;
+                };
+                let mut options = vec![SelectOption {
+                    value: String::new(),
+                    label: i18n::settings_preset_none().to_owned(),
+                }];
+                for preset in draft.preset_options() {
+                    if preset.is_empty() {
+                        continue;
+                    }
+                    options.push(SelectOption {
+                        value: preset.clone(),
+                        label: preset.clone(),
+                    });
+                }
+                SearchSelect::new(
+                    kind,
+                    i18n::settings_preset_label(),
+                    i18n::select_search_placeholder(),
+                    options,
+                    Some(draft.default_preset().to_owned()),
+                    i18n::select_no_matches(),
+                )
+            }
+            SelectKind::HistoryProject => {
+                let projects: BTreeSet<String> = self
+                    .history
+                    .sessions()
+                    .iter()
+                    .map(|session| session.project_path.to_string_lossy().into_owned())
+                    .collect();
+                let mut options = vec![SelectOption {
+                    value: String::new(),
+                    label: i18n::history_all_projects().to_owned(),
+                }];
+                for project in projects {
+                    options.push(SelectOption {
+                        value: project.clone(),
+                        label: project,
+                    });
+                }
+                SearchSelect::new(
+                    kind,
+                    i18n::history_project_filter_title(),
+                    i18n::select_search_placeholder(),
+                    options,
+                    Some(self.history.project_filter().unwrap_or_default().to_owned()),
+                    i18n::select_no_matches(),
+                )
+            }
+            SelectKind::HistoryState => {
+                let mut options = vec![SelectOption {
+                    value: String::new(),
+                    label: i18n::history_all_states().to_owned(),
+                }];
+                for (state, label) in views::history::state_filter_options() {
+                    options.push(SelectOption {
+                        value: state.as_str().to_owned(),
+                        label: label.to_owned(),
+                    });
+                }
+                SearchSelect::new(
+                    kind,
+                    i18n::history_state_filter_title(),
+                    i18n::select_search_placeholder(),
+                    options,
+                    Some(
+                        self.history
+                            .state_filter()
+                            .map(|state| state.as_str().to_owned())
+                            .unwrap_or_default(),
+                    ),
+                    i18n::select_no_matches(),
+                )
+            }
+        };
+        if matches!(
+            kind,
+            SelectKind::SettingsLanguage
+                | SelectKind::SettingsThemePreset
+                | SelectKind::SettingsModel
+                | SelectKind::SettingsPreset
+        ) {
+            // Settings dropdowns are a child layer of the settings modal: keep the draft
+            // open while replacing any other overlay (including a previous select).
+            self.close_overlays_keeping_settings();
+        } else {
+            self.close_all_overlays();
         }
-        let Some(session_id) = active_id else {
+        self.select = Some(select);
+    }
+
+    fn select_first_match(&mut self) {
+        let choice = self.select.as_ref().and_then(|select| {
+            select
+                .enter_value()
+                .map(|value| (select.kind(), value.to_owned()))
+        });
+        let Some((kind, value)) = choice else {
             return;
         };
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_set_thinking(&session_id, &level),
-            None => return,
+        self.select = None;
+        self.apply_select_choice(kind, &value);
+    }
+
+    fn select_chosen(&mut self, value: &str) {
+        let Some(select) = self.select.take() else {
+            return;
         };
-        if let Err(err) = result {
-            self.record_error(&err);
+        self.apply_select_choice(select.kind(), value);
+    }
+
+    fn apply_select_choice(&mut self, kind: SelectKind, value: &str) {
+        match kind {
+            SelectKind::SettingsLanguage => {
+                let language = if value == "ru" {
+                    Language::Ru
+                } else {
+                    Language::En
+                };
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_language(language);
+                }
+            }
+            SelectKind::SettingsThemePreset => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_theme_preset(parse_theme_preset(value));
+                }
+            }
+            SelectKind::SettingsModel => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_default_model(value.to_owned());
+                }
+            }
+            SelectKind::SettingsPreset => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_default_preset(value.to_owned());
+                }
+            }
+            SelectKind::HistoryProject => {
+                if value.is_empty() {
+                    self.history.filter_by_project(None);
+                } else {
+                    self.history.filter_by_project(Some(value));
+                }
+            }
+            SelectKind::HistoryState => {
+                if value.is_empty() {
+                    self.history.filter_by_state(None);
+                } else if let Ok(state) = value.parse::<SessionState>() {
+                    self.history.filter_by_state(Some(state));
+                }
+            }
         }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(draft) = self.settings.as_mut() else {
+            return;
+        };
+        if !draft.validate() {
+            return;
+        }
+        let mut next = self.config.clone();
+        draft.apply(&mut next);
+        if let Some(path) = self.config_file.clone() {
+            if let Err(err) = Config::save(&next, &path) {
+                let message = format!(
+                    "{}: {}",
+                    i18n::settings_write_failed(),
+                    one_line(&err.to_string())
+                );
+                draft.set_error(message);
+                return;
+            }
+        }
+        self.config = next;
+        i18n::set_language(self.config.general.language);
+        self.theme.set_preset(self.config.general.theme_preset);
+        self.settings = None;
+    }
+
+    /// Trimmed non-empty defaults for new sessions, taken from the live config.
+    fn session_defaults(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let general = &self.config.general;
+        (
+            trimmed_non_empty(&general.default_model),
+            trimmed_non_empty(&general.default_thinking),
+            trimmed_non_empty(&general.default_preset),
+        )
     }
 
     fn open_new_session(&mut self) {
-        self.stash_active_session();
         self.next_session_seq += 1;
         let seq = self.next_session_seq;
         let project_path = self.selected_project.clone().unwrap_or_default();
-        let title = format!("{} {}", i18n::SESSION_DEFAULT_TITLE, seq);
+        let title = format!("{} {}", i18n::session_default_title(), seq);
 
         if self.daemon.is_some() {
-            let model = self.config.general.default_model.clone();
-            let thinking = self.config.general.default_thinking.clone();
+            let (model, thinking, preset) = self.session_defaults();
             let result = match self.daemon.as_mut() {
                 Some(conn) => conn.client.sessions_create(
                     &project_path,
                     Some(&title),
-                    Some(&model),
-                    Some(&thinking),
                     None,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                    preset.as_deref(),
                 ),
                 None => return,
             };
             match result {
-                Ok(summary) => self.upsert_daemon_session(summary, true),
+                Ok(summary) => {
+                    let id = summary.id.as_str().to_owned();
+                    self.upsert_daemon_session(summary, true);
+                    self.ensure_console_attached(&id);
+                }
                 Err(err) => self.record_error(&err),
             }
             return;
@@ -1314,19 +1839,13 @@ impl App {
             .open(id.clone(), project_path.clone(), title.clone());
         self.project_sessions
             .open(id.clone(), project_path.clone(), title.clone());
-
-        let mut chat = ChatModel::new();
-        chat.set_model(&self.config.general.default_model);
-        chat.set_thinking_level(&self.config.general.default_thinking);
         let content = PaneContent {
             project: Some(project_path),
             title,
-            chat,
-            input: String::new(),
-            pipeline: PipelineRun::new(),
+            session_id: Some(id.clone()),
+            console: None,
         };
-        self.session_panes.insert(id, content.clone());
-        self.set_active_pane_content(content);
+        self.session_panes.insert(id, content);
         self.write_focus();
     }
 
@@ -1393,17 +1912,19 @@ impl App {
         let request_id = self.subs_request_id;
         self.subs_refreshing = true;
         let sender = self.subs_tx.clone();
+        let wake = self.tick_wake.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-subs".to_owned())
             .spawn(move || {
                 let result = fetch_subs_status(&socket, refresh);
                 let _ = sender.send(SubsFetchResult { request_id, result });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             self.subs_refreshing = false;
             self.set_plain_status(format!(
                 "{}: {}",
-                i18n::REQUEST_FAILED,
+                i18n::request_failed(),
                 one_line(&err.to_string())
             ));
         }
@@ -1424,8 +1945,8 @@ impl App {
                             self.subs = SubsView::from_status(&status, &quota, now);
                             let stale_error = self.error_details.is_some()
                                 || self.status.as_deref().is_some_and(|status| {
-                                    status.starts_with(i18n::REQUEST_FAILED)
-                                        || status.starts_with(i18n::DAEMON_UNAVAILABLE)
+                                    status.starts_with(i18n::request_failed())
+                                        || status.starts_with(i18n::daemon_unavailable())
                                 });
                             if stale_error {
                                 self.clear_status();
@@ -1475,14 +1996,14 @@ impl App {
 
     fn open_terminal_tab(&mut self) {
         let Some(project_path) = self.selected_project.clone() else {
-            self.set_plain_status(i18n::TERMINAL_NO_ACTIVE_PROJECT.to_owned());
+            self.set_plain_status(i18n::terminal_no_active_project().to_owned());
             return;
         };
         let title = project_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| i18n::TERMINAL_TITLE.to_owned());
+            .unwrap_or_else(|| i18n::terminal_title().to_owned());
         self.terminal_tabs.open(&project_path, &title);
         self.terminal_input.clear();
     }
@@ -1499,7 +2020,7 @@ impl App {
             Err(err) => {
                 self.set_plain_status(format!(
                     "{}: {}",
-                    i18n::TERMINAL_INPUT_FAILED,
+                    i18n::terminal_input_failed(),
                     one_line(&err.to_string())
                 ));
             }
@@ -1521,6 +2042,7 @@ impl App {
         self.module_list_request_id += 1;
         let request_id = self.module_list_request_id;
         let sender = self.module_fetch_tx.clone();
+        let wake = self.tick_wake.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-modules-list".to_owned())
             .spawn(move || {
@@ -1530,11 +2052,12 @@ impl App {
                     refresh,
                     result,
                 });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             self.set_plain_status(format!(
                 "{}: {}",
-                i18n::REQUEST_FAILED,
+                i18n::request_failed(),
                 one_line(&err.to_string())
             ));
         }
@@ -1559,6 +2082,7 @@ impl App {
             tab.state = ModuleTabState::Loading;
         }
         let sender = self.module_fetch_tx.clone();
+        let wake = self.tick_wake.clone();
         let module_for_thread = module.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-module-items".to_owned())
@@ -1569,12 +2093,13 @@ impl App {
                     module: module_for_thread,
                     result,
                 });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             if let Some(tab) = self.modules.iter_mut().find(|tab| tab.module_id == module) {
                 tab.set_error(format!(
                     "{}: {}",
-                    i18n::MODULES_REQUEST_SPAWN_FAILED,
+                    i18n::modules_request_spawn_failed(),
                     one_line(&err.to_string())
                 ));
             }
@@ -1618,6 +2143,7 @@ impl App {
         self.module_detail_target = Some((module_owned.clone(), item_owned.clone()));
         self.module_detail = None;
         let sender = self.module_fetch_tx.clone();
+        let wake = self.tick_wake.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-module-item".to_owned())
             .spawn(move || {
@@ -1628,11 +2154,12 @@ impl App {
                     item: item_owned,
                     result,
                 });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             self.set_plain_status(format!(
                 "{}: {}",
-                i18n::REQUEST_FAILED,
+                i18n::request_failed(),
                 one_line(&err.to_string())
             ));
         }
@@ -1665,9 +2192,10 @@ impl App {
                     })
             });
         let Some(spec) = spec else {
-            self.set_plain_status(i18n::ACTION_DIALOG_ACTION_NOT_FOUND.to_owned());
+            self.set_plain_status(i18n::action_dialog_action_not_found().to_owned());
             return;
         };
+        self.close_all_overlays();
         self.action_dialog = Some(ActionDialog::from_spec(spec));
         self.action_dialog_context = Some(ActionDialogContext {
             module: module.to_owned(),
@@ -1699,7 +2227,10 @@ impl App {
         let (payload, action) = match prepared {
             Ok(prepared) => prepared,
             Err(reason) => {
-                self.set_plain_status(format!("{}: {reason}", i18n::ACTION_DIALOG_INVALID_PAYLOAD));
+                self.set_plain_status(format!(
+                    "{}: {reason}",
+                    i18n::action_dialog_invalid_payload()
+                ));
                 return;
             }
         };
@@ -1707,6 +2238,7 @@ impl App {
         let request_id = self.action_dialog_request_id;
         self.action_dialog_pending = true;
         let sender = self.module_fetch_tx.clone();
+        let wake = self.tick_wake.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-module-act-dry-run".to_owned())
             .spawn(move || {
@@ -1723,10 +2255,11 @@ impl App {
                     dry_run: true,
                     result,
                 });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             self.action_dialog_pending = false;
-            let reason = format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string()));
+            let reason = format!("{}: {}", i18n::request_failed(), one_line(&err.to_string()));
             self.set_error_status(reason.clone(), &err.to_string());
             if let Some(dialog) = self.action_dialog.as_mut() {
                 dialog.apply_result(Err(ModuleError::Unavailable(reason)));
@@ -1766,7 +2299,10 @@ impl App {
         let (payload, action) = match prepared {
             Some(Ok(prepared)) => prepared,
             Some(Err(reason)) => {
-                self.set_plain_status(format!("{}: {reason}", i18n::ACTION_DIALOG_INVALID_PAYLOAD));
+                self.set_plain_status(format!(
+                    "{}: {reason}",
+                    i18n::action_dialog_invalid_payload()
+                ));
                 return;
             }
             None => return,
@@ -1775,6 +2311,7 @@ impl App {
         let request_id = self.action_dialog_request_id;
         self.action_dialog_pending = true;
         let sender = self.module_fetch_tx.clone();
+        let wake = self.tick_wake.clone();
         let spawned = std::thread::Builder::new()
             .name("hive-ui-module-act".to_owned())
             .spawn(move || {
@@ -1791,10 +2328,11 @@ impl App {
                     dry_run: false,
                     result,
                 });
+                wake.store(true, Ordering::Release);
             });
         if let Err(err) = spawned {
             self.action_dialog_pending = false;
-            let reason = format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string()));
+            let reason = format!("{}: {}", i18n::request_failed(), one_line(&err.to_string()));
             self.set_error_status(reason.clone(), &err.to_string());
             if let Some(dialog) = self.action_dialog.as_mut() {
                 dialog.apply_result(Err(ModuleError::Unavailable(reason)));
@@ -1822,7 +2360,7 @@ impl App {
             return;
         };
         let Some(prompt) = tab.run_agent_prompt(item_id) else {
-            self.set_plain_status(i18n::MODULES_ITEM_NOT_LOADED.to_owned());
+            self.set_plain_status(i18n::modules_item_not_loaded().to_owned());
             return;
         };
         let item_title = match &tab.state {
@@ -1834,31 +2372,26 @@ impl App {
             _ => item_id.to_owned(),
         };
         let Some(project_path) = self.selected_project.clone() else {
-            self.set_plain_status(i18n::MODULES_NO_ACTIVE_PROJECT.to_owned());
+            self.set_plain_status(i18n::modules_no_active_project().to_owned());
             return;
         };
 
         if self.daemon.is_none() {
             self.open_new_session();
-            if let Some(pane) = self.active_pane_mut() {
-                pane.chat.apply_event(&Event::MessageEnd {
-                    message: json!({ "role": "user", "content": prompt }),
-                });
-            }
             self.clear_status();
             self.page = AppPage::Workspace;
             return;
         }
 
-        let model = self.config.general.default_model.clone();
-        let thinking = self.config.general.default_thinking.clone();
+        let (model, thinking, preset) = self.session_defaults();
         let result = match self.daemon.as_mut() {
             Some(conn) => conn.client.sessions_create(
                 &project_path,
                 Some(&item_title),
-                Some(&model),
-                Some(&thinking),
-                None,
+                Some(&prompt),
+                model.as_deref(),
+                thinking.as_deref(),
+                preset.as_deref(),
             ),
             None => return,
         };
@@ -1871,17 +2404,9 @@ impl App {
         };
         let session_id = summary.id.as_str().to_owned();
         self.upsert_daemon_session(summary, true);
-        let prompted = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_prompt(&session_id, &prompt),
-            None => Ok(()),
-        };
-        match prompted {
-            Ok(()) => {
-                self.clear_status();
-                self.page = AppPage::Workspace;
-            }
-            Err(err) => self.record_error(&err),
-        }
+        self.ensure_console_attached(&session_id);
+        self.clear_status();
+        self.page = AppPage::Workspace;
     }
 
     fn drain_module_results(&mut self) {
@@ -1903,7 +2428,7 @@ impl App {
                                 self.set_error_status(
                                     format!(
                                         "{}: {}",
-                                        i18n::REQUEST_FAILED,
+                                        i18n::request_failed(),
                                         one_line(&err.to_string())
                                     ),
                                     &err.to_string(),
@@ -1946,7 +2471,7 @@ impl App {
                         && self
                             .status
                             .as_deref()
-                            .is_some_and(|status| status.starts_with(i18n::REQUEST_FAILED))
+                            .is_some_and(|status| status.starts_with(i18n::request_failed()))
                     {
                         self.clear_status();
                     }
@@ -1970,7 +2495,9 @@ impl App {
                                     let reason = response
                                         .error
                                         .filter(|reason| !reason.trim().is_empty())
-                                        .unwrap_or_else(|| i18n::MODULES_STALE_FALLBACK.to_owned());
+                                        .unwrap_or_else(|| {
+                                            i18n::modules_stale_fallback().to_owned()
+                                        });
                                     tab.set_error(reason);
                                 } else {
                                     tab.set_items(response.items);
@@ -1979,7 +2506,7 @@ impl App {
                             Err(err) => {
                                 tab.set_error(format!(
                                     "{}: {}",
-                                    i18n::MODULES_INVALID_ITEMS_RESPONSE,
+                                    i18n::modules_invalid_items_response(),
                                     one_line(&err.to_string())
                                 ));
                             }
@@ -2015,7 +2542,7 @@ impl App {
                                 self.set_error_status(
                                     format!(
                                         "{}: {}",
-                                        i18n::REQUEST_FAILED,
+                                        i18n::request_failed(),
                                         one_line(&err.to_string())
                                     ),
                                     &err.to_string(),
@@ -2095,44 +2622,10 @@ impl App {
                 return;
             }
         };
-        let Some(file) = summary
-            .pi_session_file
-            .clone()
-            .or_else(|| entry.pi_session_file.clone())
-        else {
-            self.set_plain_status(i18n::HISTORY_NO_SESSION_FILE.to_owned());
-            return;
-        };
-        let restored = match hive_pi::resume::parse_session_file(&file) {
-            Ok(restored) => Some(restored),
-            Err(ResumeError::Unavailable(_)) => None,
-            Err(err) => {
-                self.set_plain_status(format!(
-                    "{}: {}",
-                    i18n::RESUME_FAILED,
-                    one_line(&err.to_string())
-                ));
-                return;
-            }
-        };
-        let real_id = summary.id.as_str().to_owned();
-        self.messages_loaded.insert(real_id.clone());
+        let id = summary.id.as_str().to_owned();
         self.upsert_daemon_session(summary, true);
-        let restored_messages = restored
-            .as_ref()
-            .map(|restored| restored.messages.as_slice())
-            .unwrap_or(&[]);
-        if let Some(pane) = self.session_panes.get_mut(&real_id) {
-            pane.chat.load_history(restored_messages);
-        }
-        if self.session_tabs.active() == Some(real_id.as_str()) {
-            self.load_active_session();
-        }
-        if restored.is_some() {
-            self.clear_status();
-        } else {
-            self.set_plain_status(i18n::HISTORY_UNAVAILABLE.to_owned());
-        }
+        self.ensure_console_attached(&id);
+        self.clear_status();
         self.page = AppPage::Workspace;
     }
 
@@ -2149,16 +2642,48 @@ impl App {
         }
     }
 
-    fn remove_project_from_daemon(&mut self, path: &std::path::Path) {
-        if self.daemon.is_none() {
-            return;
+    fn remove_project(&mut self, path: PathBuf) {
+        if self.daemon.is_some() {
+            let result = match self.daemon.as_mut() {
+                Some(conn) => conn.client.projects_remove(&path),
+                None => return,
+            };
+            if let Err(err) = result {
+                self.record_error(&err);
+                return;
+            }
         }
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.projects_remove(path),
-            None => return,
-        };
-        if let Err(err) = result {
-            self.record_error(&err);
+        let active_before = self.session_tabs.active().map(str::to_owned);
+        self.projects.remove(path.clone());
+        let mut tab_ids: Vec<String> = self
+            .session_tabs
+            .tabs()
+            .iter()
+            .filter(|tab| tab.project_path == path)
+            .map(|tab| tab.id.clone())
+            .collect();
+        if let Some(active) = active_before.as_deref() {
+            tab_ids.sort_by_key(|id| id == active);
+        }
+        for id in tab_ids {
+            self.remove_tab_locally(&id);
+        }
+        self.known_sessions
+            .retain(|_, summary| summary.project_path != path);
+        if self.selected_project.as_ref() == Some(&path)
+            || self
+                .selected_project
+                .as_ref()
+                .is_some_and(|selected| !self.projects.contains(selected))
+        {
+            self.selected_project = self
+                .projects
+                .entries()
+                .first()
+                .map(|entry| entry.path.clone());
+        }
+        if self.session_tabs.active() != active_before.as_deref() {
+            self.write_focus();
         }
     }
 
@@ -2191,34 +2716,33 @@ impl App {
                 return;
             }
         };
-        let (seq, sessions) = match parse_snapshot(&snapshot) {
+        let (seq, sessions, projects) = match parse_snapshot(&snapshot) {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.set_error_status(
-                    format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
+                    format!("{}: {}", i18n::request_failed(), one_line(&err.to_string())),
                     &err.to_string(),
                 );
                 return;
             }
         };
-        let subscription = match client.subscribe(Some(seq)) {
+        let subscription = match client.subscribe_with_wake(Some(seq), self.tick_wake.clone()) {
             Ok(subscription) => subscription,
             Err(err) => {
                 self.set_unavailable_status(Some(&err.summary()));
                 return;
             }
         };
-        // A connect or reconnect reloads non-empty session history from `sessions.messages`
-        // before any queued subscription events are applied on the next tick. The subscription
-        // resumes after the snapshot seq; `ChatModel` dedupes any message that is both in the
-        // fetched history and replayed from the retained ring (`seq > snapshot seq`).
-        self.messages_loaded.clear();
+        self.detach_all_consoles();
         self.daemon = Some(DaemonConnection {
             client,
             subscription,
         });
+        self.tick_poll.store(false, Ordering::Release);
         self.clear_status();
+        self.apply_snapshot_projects(projects);
         self.apply_snapshot(sessions);
+        self.ensure_active_console_attached();
         self.write_focus();
     }
 
@@ -2255,19 +2779,19 @@ impl App {
         if resync {
             self.resync_events();
         } else if connection_lost {
-            self.daemon = None;
+            self.drop_daemon_connection();
             self.set_unavailable_status(None);
         }
-        self.expire_dialogs();
         self.drain_subs_results();
         self.drain_module_results();
+        self.tick_poll.store(
+            self.daemon.is_none() && self.socket.is_some(),
+            Ordering::Release,
+        );
     }
 
-    /// Refetches `state.snapshot` after a seq gap and resumes the subscription from its seq.
-    ///
-    /// The live connection is kept. Snapshot sessions reload history from `sessions.messages`
-    /// before the new subscription replays events after the snapshot seq, picking up messages
-    /// that dropped out of the ring; an empty history response preserves displayed messages.
+    /// Refetches `state.snapshot` after a seq gap, resubscribes from its seq and re-attaches
+    /// the active console via `sessions.terminal` (the replay ring covers missed output).
     fn resync_events(&mut self) {
         let snapshot = match self.daemon.as_mut() {
             Some(conn) => conn.client.state_snapshot(),
@@ -2280,21 +2804,27 @@ impl App {
                 return;
             }
         };
-        let (seq, sessions) = match parse_snapshot(&snapshot) {
+        let (seq, sessions, projects) = match parse_snapshot(&snapshot) {
             Ok(parsed) => parsed,
             Err(err) => {
+                // The reader thread has already exited, so the installed subscription is dead;
+                // tear it down and keep reconnect polling enabled instead of stranding the UI.
+                self.drop_daemon_connection();
                 self.set_error_status(
-                    format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.to_string())),
+                    format!("{}: {}", i18n::request_failed(), one_line(&err.to_string())),
                     &err.to_string(),
                 );
                 return;
             }
         };
-        self.messages_loaded.clear();
+        self.detach_all_consoles();
+        self.apply_snapshot_projects(projects);
         self.apply_snapshot(sessions);
         self.write_focus();
         let subscription = match self.daemon.as_mut() {
-            Some(conn) => conn.client.subscribe(Some(seq)),
+            Some(conn) => conn
+                .client
+                .subscribe_with_wake(Some(seq), self.tick_wake.clone()),
             None => return,
         };
         match subscription {
@@ -2302,18 +2832,45 @@ impl App {
                 if let Some(conn) = self.daemon.as_mut() {
                     conn.subscription = subscription;
                 }
+                self.ensure_active_console_attached();
             }
             Err(err) => self.handle_daemon_connection_error(&err),
         }
     }
 
-    fn handle_daemon_connection_error(&mut self, err: &ClientError) {
+    /// Drops the daemon connection and its dead subscription, detaches consoles and enables
+    /// reconnect polling.
+    fn drop_daemon_connection(&mut self) {
         self.daemon = None;
+        self.detach_all_consoles();
+        self.tick_poll.store(
+            self.daemon.is_none() && self.socket.is_some(),
+            Ordering::Release,
+        );
+    }
+
+    fn handle_daemon_connection_error(&mut self, err: &ClientError) {
+        self.drop_daemon_connection();
         match err {
             ClientError::Unavailable(_) | ClientError::Eof | ClientError::Io(_) => {
                 self.set_unavailable_status(Some(&err.summary()));
             }
             _ => self.record_error(err),
+        }
+    }
+
+    fn apply_snapshot_projects(&mut self, projects: ProjectList) {
+        self.projects = projects;
+        let selected_exists = self
+            .selected_project
+            .as_ref()
+            .is_some_and(|selected| self.projects.contains(selected));
+        if !selected_exists {
+            self.selected_project = self
+                .projects
+                .entries()
+                .first()
+                .map(|entry| entry.path.clone());
         }
     }
 
@@ -2334,7 +2891,13 @@ impl App {
         }
         self.known_sessions.clear();
         for summary in sessions {
-            self.upsert_daemon_session(summary, false);
+            let id = summary.id.as_str().to_owned();
+            let open = self.session_tabs.tabs().iter().any(|tab| tab.id == id);
+            if open || is_live_session_state(summary.state) {
+                self.upsert_daemon_session(summary, false);
+            } else {
+                self.known_sessions.insert(id, summary);
+            }
         }
     }
 
@@ -2342,12 +2905,16 @@ impl App {
         let id = summary.id.as_str().to_owned();
         let active_before = self.session_tabs.active().map(str::to_owned);
         self.known_sessions.insert(id.clone(), summary.clone());
+        let already_open = self.session_tabs.tabs().iter().any(|tab| tab.id == id);
+        if !activate && !already_open && !is_live_session_state(summary.state) {
+            return;
+        }
         let previous_active = self.session_tabs.active().map(str::to_owned);
         let title = summary
             .title
             .clone()
             .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| format!("{} {id}", i18n::SESSION_DEFAULT_TITLE));
+            .unwrap_or_else(|| format!("{} {id}", i18n::session_default_title()));
 
         self.session_tabs
             .open(id.clone(), summary.project_path.clone(), title.clone());
@@ -2361,44 +2928,28 @@ impl App {
         self.session_tabs.apply_state(&id, summary.state);
         self.project_sessions.apply_state(&id, summary.state);
 
-        if !self.session_panes.contains_key(&id) {
-            let mut chat = ChatModel::new();
-            chat.set_model(
-                summary
-                    .model
-                    .as_deref()
-                    .unwrap_or(&self.config.general.default_model),
-            );
-            chat.set_thinking_level(
-                summary
-                    .thinking
-                    .as_deref()
-                    .unwrap_or(&self.config.general.default_thinking),
-            );
+        let last_error = summary.last_error.clone();
+        if let Some(pane) = self.session_panes.get_mut(&id) {
+            pane.project = Some(summary.project_path.clone());
+            pane.title.clone_from(&title);
+            if let Some(console) = pane.console.as_mut() {
+                console.set_state(summary.state);
+                console.set_last_error(last_error);
+            }
+        } else {
             self.session_panes.insert(
                 id.clone(),
                 PaneContent {
                     project: Some(summary.project_path.clone()),
                     title: title.clone(),
-                    chat,
-                    input: String::new(),
-                    pipeline: PipelineRun::new(),
+                    session_id: Some(id.clone()),
+                    console: None,
                 },
             );
-        } else if let Some(pane) = self.session_panes.get_mut(&id) {
-            pane.project = Some(summary.project_path.clone());
-            pane.title.clone_from(&title);
         }
-        if let Some(pane) = self.session_panes.get_mut(&id) {
-            pane.chat.apply_session_state(summary.state);
-        }
-        self.apply_chat_state(&id, summary.state);
-        self.load_session_messages(&id);
 
-        let became_active = self.session_tabs.active() == Some(id.as_str())
-            && previous_active.as_deref() != Some(id.as_str());
-        if became_active {
-            self.load_active_session();
+        if activate {
+            self.ensure_console_attached(&id);
         }
         if self.session_tabs.active() != active_before.as_deref() {
             self.write_focus();
@@ -2408,6 +2959,29 @@ impl App {
     fn handle_daemon_event(&mut self, event: hive_ipc::Event) {
         use hive_ipc::event_names;
         match event.event.as_str() {
+            event_names::SESSION_OUTPUT => {
+                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(seq) = event.data.get("seq").and_then(Value::as_u64) else {
+                    return;
+                };
+                let Some(data) = event.data.get("data").and_then(Value::as_str) else {
+                    return;
+                };
+                let Ok(bytes) = hive_ipc::decode_bytes(data) else {
+                    return;
+                };
+                if let Some(console) = self
+                    .session_panes
+                    .get_mut(id)
+                    .and_then(|pane| pane.console.as_mut())
+                {
+                    if console.attached {
+                        console.feed(seq, &bytes);
+                    }
+                }
+            }
             event_names::SESSIONS_CREATED | event_names::SESSIONS_UPDATED => {
                 let Some(session) = event.data.get("session").cloned() else {
                     return;
@@ -2415,13 +2989,18 @@ impl App {
                 let Ok(summary) = serde_json::from_value::<SessionSummary>(session) else {
                     return;
                 };
+                let active_before = self.session_tabs.active().map(str::to_owned);
                 self.upsert_daemon_session(summary, false);
+                if self.session_tabs.active() != active_before.as_deref() {
+                    self.ensure_active_console_attached();
+                }
             }
             event_names::SESSIONS_REMOVED => {
                 let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
                     return;
                 };
-                self.remove_tab_locally(id);
+                let id = id.to_owned();
+                self.remove_tab_locally(&id);
             }
             event_names::SESSION_STATE => {
                 let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
@@ -2438,230 +3017,26 @@ impl App {
                 let id = id.to_owned();
                 self.apply_session_state(&id, state);
             }
-            event_names::SESSION_MESSAGE => {
-                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let Some(message) = event.data.get("message").cloned() else {
-                    return;
-                };
-                self.apply_chat_event(id, &Event::MessageEnd { message });
-            }
-            event_names::SESSION_DELTA => {
-                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let Some(delta) = event.data.get("delta").and_then(Value::as_str) else {
-                    return;
-                };
-                let pi_event = Event::MessageUpdate {
-                    assistant_message_event: json!({ "type": "text_delta", "delta": delta }),
-                    usage: json!({}),
-                };
-                self.apply_chat_event(id, &pi_event);
-            }
-            event_names::SESSION_TOOL => {
-                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let Some(tool_call_id) = event
-                    .data
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return;
-                };
-                let Some(tool_name) = event
-                    .data
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return;
-                };
-                let pi_event = match event.data.get("phase").and_then(Value::as_str) {
-                    Some("start") => Event::ToolExecutionStart {
-                        tool_call_id,
-                        tool_name,
-                        args: event.data.get("args").cloned().unwrap_or(Value::Null),
-                    },
-                    Some("end") => Event::ToolExecutionEnd {
-                        tool_call_id,
-                        tool_name,
-                        result: event.data.get("result").cloned().unwrap_or(Value::Null),
-                        is_error: event
-                            .data
-                            .get("is_error")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        duration_ms: None,
-                    },
-                    _ => return,
-                };
-                self.apply_chat_event(id, &pi_event);
-            }
-            event_names::SESSION_UI_REQUEST => {
-                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let Some(request_value) = event.data.get("request").cloned() else {
-                    return;
-                };
-                let Ok(request) = serde_json::from_value::<ExtensionUiRequest>(request_value)
-                else {
-                    return;
-                };
-                if request.is_fire_and_forget() {
-                    self.handle_fire_and_forget(id, &request);
-                    return;
-                }
-                let session_id = id.to_owned();
-                let request_id = request.id.clone();
-                let timeout_ms = request.timeout_ms();
-                let dialog = PromptDialog::from_request(&request);
-                self.dialogs
-                    .entry(session_id.clone())
-                    .or_default()
-                    .push(dialog);
-                if let Some(timeout_ms) = timeout_ms {
-                    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-                    self.dialog_deadlines
-                        .insert((session_id, request_id), deadline);
-                }
-            }
-            event_names::SESSION_QUEUE => {
-                let Some(id) = event.data.get("session_id").and_then(Value::as_str) else {
-                    return;
-                };
-                let steering = event
-                    .data
-                    .get("steering")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let follow_up = event
-                    .data
-                    .get("follow_up")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let pi_event = Event::QueueUpdate {
-                    steering: vec![Value::Null; steering],
-                    follow_up: vec![Value::Null; follow_up],
-                };
-                self.apply_chat_event(id, &pi_event);
-            }
+            event_names::SESSION_QUEUE => {}
             _ => {}
-        }
-    }
-
-    /// Displays one fire-and-forget extension UI request without sending any
-    /// `sessions.ui_response` (spec §5.4).
-    fn handle_fire_and_forget(&mut self, session_id: &str, request: &ExtensionUiRequest) {
-        match request.method.as_str() {
-            "notify" => {
-                if let Some(message) = payload_text(request, &["message", "text"]) {
-                    let line = one_line(&message);
-                    if !line.is_empty() {
-                        self.set_plain_status(line);
-                    }
-                }
-            }
-            "setStatus" => {
-                let marker = payload_text(request, &["statusText", "status", "text"])
-                    .map(|text| one_line(&text))
-                    .filter(|text| !text.is_empty());
-                match marker {
-                    Some(marker) => {
-                        self.extension_statuses
-                            .insert(session_id.to_owned(), marker);
-                    }
-                    None => {
-                        self.extension_statuses.remove(session_id);
-                    }
-                }
-            }
-            "setTitle" => {
-                if let Some(title) = payload_text(request, &["title", "text"]) {
-                    let title = one_line(&title);
-                    if !title.is_empty() {
-                        self.set_session_title(session_id, &title);
-                    }
-                }
-            }
-            "set_editor_text" => {
-                if let Some(text) = payload_text(request, &["text", "value"]) {
-                    if self.session_tabs.active() == Some(session_id) {
-                        if let Some(pane) = self.active_pane_mut() {
-                            pane.input = text;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn set_session_title(&mut self, session_id: &str, title: &str) {
-        let active_before = self.session_tabs.active().map(str::to_owned);
-        let tab_project = self
-            .session_tabs
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .map(|tab| tab.project_path.clone());
-        if let Some(project_path) = tab_project {
-            self.session_tabs
-                .open(session_id, project_path.clone(), title.to_owned());
-            if let Some(previous) = active_before.as_deref() {
-                self.session_tabs.activate(previous);
-            }
-            self.project_sessions
-                .open(session_id, project_path, title.to_owned());
-        }
-        if let Some(summary) = self.known_sessions.get_mut(session_id) {
-            summary.title = Some(title.to_owned());
-        }
-        if let Some(pane) = self.session_panes.get_mut(session_id) {
-            pane.title = title.to_owned();
-        }
-        if self.session_tabs.active() == Some(session_id) {
-            if let Some(pane) = self.active_pane_mut() {
-                pane.title = title.to_owned();
-            }
-        }
-    }
-
-    fn apply_chat_event(&mut self, session_id: &str, event: &Event) {
-        if self.session_tabs.active() == Some(session_id) {
-            if let Some(pane) = self.active_pane_mut() {
-                pane.chat.apply_event(event);
-                pane.pipeline.apply_event(event);
-            }
-        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
-            pane.chat.apply_event(event);
-            pane.pipeline.apply_event(event);
         }
     }
 
     fn apply_session_state(&mut self, session_id: &str, state: SessionState) {
         self.session_tabs.apply_state(session_id, state);
         self.project_sessions.apply_state(session_id, state);
-        self.apply_chat_state(session_id, state);
-    }
-
-    fn apply_chat_state(&mut self, session_id: &str, state: SessionState) {
-        if self.session_tabs.active() == Some(session_id) {
-            if let Some(pane) = self.active_pane_mut() {
-                pane.chat.apply_session_state(state);
-            }
-        } else if let Some(pane) = self.session_panes.get_mut(session_id) {
-            pane.chat.apply_session_state(state);
+        if let Some(console) = self
+            .session_panes
+            .get_mut(session_id)
+            .and_then(|pane| pane.console.as_mut())
+        {
+            console.set_state(state);
         }
     }
 
     fn record_error(&mut self, err: &ClientError) {
         self.set_error_status(
-            format!("{}: {}", i18n::REQUEST_FAILED, one_line(&err.summary())),
+            format!("{}: {}", i18n::request_failed(), one_line(&err.summary())),
             &err.details(),
         );
     }
@@ -2687,8 +3062,8 @@ impl App {
     fn set_unavailable_status(&mut self, detail: Option<&str>) {
         self.status = Some(
             match detail.map(str::trim).filter(|text| !text.is_empty()) {
-                Some(detail) => format!("{} ({})", i18n::DAEMON_UNAVAILABLE, one_line(detail)),
-                None => i18n::DAEMON_UNAVAILABLE.to_owned(),
+                Some(detail) => format!("{} ({})", i18n::daemon_unavailable(), one_line(detail)),
+                None => i18n::daemon_unavailable().to_owned(),
             },
         );
         self.error_details = detail
@@ -2701,17 +3076,14 @@ impl App {
     }
 
     fn activate_tab(&mut self, id: &str) {
-        if self.session_tabs.active() == Some(id) {
-            return;
-        }
         if !self.session_tabs.tabs().iter().any(|tab| tab.id == id) {
             return;
         }
-        self.stash_active_session();
-        self.session_tabs.activate(id);
-        self.load_active_session();
-        self.load_session_messages(id);
-        self.write_focus();
+        if self.session_tabs.active() != Some(id) {
+            self.session_tabs.activate(id);
+            self.write_focus();
+        }
+        self.ensure_console_attached(id);
     }
 
     fn activate_next_tab(&mut self) {
@@ -2741,6 +3113,7 @@ impl App {
                 | SessionState::WaitingUser
                 | SessionState::Compacting
         ) {
+            self.close_all_overlays();
             self.pending_close = Some(id);
         } else {
             self.pending_close = None;
@@ -2751,7 +3124,7 @@ impl App {
     fn close_tab_now(&mut self, id: &str) {
         if self.daemon.is_some() {
             let result = match self.daemon.as_mut() {
-                Some(conn) => conn.client.sessions_close(id, false),
+                Some(conn) => conn.client.sessions_close(id, true),
                 None => Ok(()),
             };
             if let Err(err) = result {
@@ -2764,73 +3137,185 @@ impl App {
     fn remove_tab_locally(&mut self, id: &str) {
         let was_active = self.session_tabs.active() == Some(id);
         self.session_panes.remove(id);
-        self.messages_loaded.remove(id);
-        self.extension_statuses.remove(id);
-        self.dialogs.remove(id);
-        self.dialog_deadlines
-            .retain(|(session_id, _), _| session_id != id);
+        if self.pending_close.as_deref() == Some(id) {
+            self.pending_close = None;
+        }
         self.session_tabs.close(id);
         self.project_sessions.close(id);
         if was_active {
-            self.load_active_session();
+            self.ensure_active_console_attached();
             self.write_focus();
-        }
-    }
-
-    fn stash_active_session(&mut self) {
-        if let Some(id) = self.session_tabs.active().map(str::to_owned) {
-            if let Some(pane) = self.panes.get(self.active_pane) {
-                self.session_panes.insert(id, pane.clone());
-            }
-        }
-    }
-
-    fn load_active_session(&mut self) {
-        let Some(id) = self.session_tabs.active().map(str::to_owned) else {
-            self.sync_placeholder_pane();
-            return;
-        };
-        let content = if let Some(content) = self.session_panes.get(&id).cloned() {
-            content
-        } else {
-            let Some(tab) = self
-                .session_tabs
-                .tabs()
-                .iter()
-                .find(|tab| tab.id == id)
-                .cloned()
-            else {
-                return;
-            };
-            let mut chat = ChatModel::new();
-            chat.set_model(&self.config.general.default_model);
-            chat.set_thinking_level(&self.config.general.default_thinking);
-            let content = PaneContent {
-                project: Some(tab.project_path),
-                title: tab.title,
-                chat,
-                input: String::new(),
-                pipeline: PipelineRun::new(),
-            };
-            self.session_panes.insert(id, content.clone());
-            content
-        };
-        self.set_active_pane_content(content);
-    }
-
-    fn set_active_pane_content(&mut self, content: PaneContent) {
-        if let Some(pane) = self.active_pane_mut() {
-            *pane = content;
         }
     }
 
     fn select_project(&mut self, path: PathBuf) {
         self.selected_project = Some(path);
-        self.project_input = None;
-        self.sync_placeholder_pane();
+        self.folder_picker = None;
+    }
+
+    fn open_settings(&mut self) {
+        self.close_all_overlays();
+        self.settings = Some(SettingsDraft::from_config(&self.config));
+    }
+
+    /// Closes every overlay except the settings draft (used when opening a settings dropdown
+    /// select, which intentionally nests inside the settings modal).
+    fn close_overlays_keeping_settings(&mut self) {
+        self.close_project_palette();
+        self.command_palette = None;
+        self.shortcuts_open = false;
+        self.folder_picker = None;
+        self.select = None;
+        self.pending_close = None;
+        if self.action_dialog.is_some() {
+            self.close_action_dialog();
+        }
+    }
+
+    /// Closes every overlay so that openers can enforce a single-overlay invariant: a new
+    /// overlay always replaces whatever was open before it, never stacking on top.
+    fn close_all_overlays(&mut self) {
+        self.close_overlays_keeping_settings();
+        self.settings = None;
+    }
+
+    /// Closes the visually topmost overlay, in the strict reverse of [`App::view`]'s stacking
+    /// order: select, settings, action dialog, folder picker, command palette, shortcuts,
+    /// project palette. Returns `true` when an overlay was handled.
+    fn close_topmost_overlay(&mut self) -> bool {
+        if self.select.take().is_some() {
+            return true;
+        }
+        if self.settings.take().is_some() {
+            return true;
+        }
+        if self.action_dialog.is_some() {
+            let terminal = self.action_dialog.as_ref().is_some_and(|dialog| {
+                matches!(
+                    dialog.state,
+                    ActionDialogState::Cancelled
+                        | ActionDialogState::Done(_)
+                        | ActionDialogState::Failed(_)
+                )
+            });
+            if terminal {
+                self.close_action_dialog();
+            } else {
+                self.cancel_action_dialog();
+            }
+            return true;
+        }
+        if self.folder_picker.take().is_some() {
+            return true;
+        }
+        if self.command_palette.take().is_some() {
+            return true;
+        }
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            return true;
+        }
+        if self.palette_open {
+            self.close_project_palette();
+            return true;
+        }
+        false
+    }
+
+    fn toggle_theme(&mut self) {
+        self.theme.toggle();
+    }
+
+    fn handle_link(&mut self, url: &str) {
+        if let Some(mut command) = web_link_command(url) {
+            let _ = command.spawn();
+        }
+    }
+
+    fn open_command_palette(&mut self) -> Task<Message> {
+        let blocked = self.action_dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.settings.is_some()
+            || self.select.is_some()
+            || self.pending_close.is_some()
+            || self.shortcuts_open;
+        if blocked {
+            return Task::none();
+        }
+        self.close_all_overlays();
+        self.command_palette = Some(CommandPalette::new(&self.projects, &self.session_tabs));
+        iced::widget::operation::focus(views::command_palette::input_id())
+    }
+
+    fn command_palette_move_up(&mut self) {
+        if let Some(palette) = self.command_palette.as_mut() {
+            palette.move_up();
+        }
+    }
+
+    fn command_palette_move_down(&mut self) {
+        if let Some(palette) = self.command_palette.as_mut() {
+            palette.move_down();
+        }
+    }
+
+    fn submit_command_palette(&mut self) {
+        let item = self
+            .command_palette
+            .as_ref()
+            .and_then(CommandPalette::submit);
+        if let Some(item) = item {
+            self.run_command_palette_item(item);
+        }
+    }
+
+    fn select_command_palette_item(&mut self, index: usize) {
+        let item = self
+            .command_palette
+            .as_ref()
+            .and_then(|palette| palette.item_at(index));
+        if let Some(item) = item {
+            self.run_command_palette_item(item);
+        }
+    }
+
+    fn run_command_palette_item(&mut self, item: PaletteItem) {
+        self.command_palette = None;
+        match item {
+            PaletteItem::Command(command) => self.run_command_palette_command(command),
+            PaletteItem::Project(path) => self.select_project(path),
+            PaletteItem::Session(id) => {
+                self.page = AppPage::Workspace;
+                self.activate_tab(&id);
+            }
+        }
+    }
+
+    fn run_command_palette_command(&mut self, command: Command) {
+        match command {
+            Command::NewSession => self.open_new_session(),
+            Command::OpenHistory => self.open_history(),
+            Command::OpenSubs => self.open_subs(),
+            Command::OpenModules => self.open_modules(),
+            Command::OpenTerminal => self.open_terminal(),
+            Command::OpenSettings => self.open_settings(),
+            Command::ToggleTheme => self.toggle_theme(),
+            Command::ShowShortcuts => self.toggle_shortcuts(),
+            Command::OpenProjectPalette => self.open_project_palette(),
+        }
+    }
+
+    fn toggle_shortcuts(&mut self) {
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            return;
+        }
+        self.close_all_overlays();
+        self.shortcuts_open = true;
     }
 
     fn open_project_palette(&mut self) {
+        self.close_all_overlays();
         self.palette_open = true;
         self.palette_filter.clear();
     }
@@ -2850,227 +3335,11 @@ impl App {
         }
     }
 
-    fn load_session_messages(&mut self, id: &str) {
-        if self.messages_loaded.contains(id) || self.daemon.is_none() {
-            return;
-        }
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_messages(id),
-            None => return,
-        };
-        let Ok(value) = result else {
-            return;
-        };
-        let messages = match value {
-            Value::Array(items) => items,
-            other => other
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        };
-        self.messages_loaded.insert(id.to_owned());
-        // `sessions.messages` returns an empty list for sessions without a live pi process.
-        // Never replace already displayed chat (especially on reconnect/resync) with it.
-        if messages.is_empty() {
-            return;
-        }
-        let chat = match self.session_panes.get_mut(id) {
-            Some(pane) => {
-                pane.chat.load_history(&messages);
-                pane.chat.clone()
-            }
-            None => return,
-        };
-        if self.session_tabs.active() == Some(id) {
-            if let Some(active) = self.active_pane_mut() {
-                active.chat = chat;
-            }
-        }
-    }
-
-    fn visible_dialog(&self) -> Option<(&PromptDialog, usize)> {
-        if let Some(active) = self.session_tabs.active() {
-            if let Some(queue) = self.dialogs.get(active) {
-                if let Some(dialog) = queue.front() {
-                    return Some((dialog, queue.len()));
-                }
-            }
-        }
-        self.dialogs
-            .iter()
-            .find_map(|(_, queue)| queue.front().map(|dialog| (dialog, queue.len())))
-    }
-
-    fn visible_dialog_context(&self) -> Option<(String, String)> {
-        if let Some(active) = self.session_tabs.active() {
-            if let Some(queue) = self.dialogs.get(active) {
-                if let Some(dialog) = queue.front() {
-                    return Some((active.to_owned(), dialog.id.clone()));
-                }
-            }
-        }
-        self.dialogs.iter().find_map(|(session_id, queue)| {
-            queue
-                .front()
-                .map(|dialog| (session_id.clone(), dialog.id.clone()))
-        })
-    }
-
-    fn dialog_mut(&mut self, session_id: &str, request_id: &str) -> Option<&mut PromptDialog> {
-        self.dialogs
-            .get_mut(session_id)
-            .and_then(|queue| queue.get_mut(request_id))
-    }
-
-    fn remove_dialog(&mut self, session_id: &str, request_id: &str) {
-        let mut empty = false;
-        if let Some(queue) = self.dialogs.get_mut(session_id) {
-            queue.remove(request_id);
-            empty = queue.is_empty();
-        }
-        if empty {
-            self.dialogs.remove(session_id);
-        }
-        self.dialog_deadlines
-            .remove(&(session_id.to_owned(), request_id.to_owned()));
-    }
-
-    fn mark_dialog_expired(&mut self, session_id: &str, request_id: &str) {
-        if let Some(dialog) = self.dialog_mut(session_id, request_id) {
-            dialog.mark_expired();
-        }
-        self.dialog_deadlines
-            .remove(&(session_id.to_owned(), request_id.to_owned()));
-    }
-
-    fn expire_dialogs(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<(String, String)> = self
-            .dialog_deadlines
-            .iter()
-            .filter(|(_, deadline)| **deadline <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for (session_id, request_id) in expired {
-            self.mark_dialog_expired(&session_id, &request_id);
-        }
-    }
-
-    fn submit_dialog(&mut self) {
-        let Some((session_id, request_id)) = self.visible_dialog_context() else {
-            return;
-        };
-        let dialog = match self
-            .dialogs
-            .get(&session_id)
-            .and_then(|queue| queue.front())
-        {
-            Some(dialog) if dialog.id == request_id => dialog.clone(),
-            _ => return,
-        };
-        if dialog.state == DialogState::Expired {
-            return;
-        }
-        if self.daemon.is_none() {
-            self.remove_dialog(&session_id, &request_id);
-            return;
-        }
-        let answer = answer_value(&dialog.submit());
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn
-                .client
-                .sessions_ui_response(&session_id, &request_id, answer),
-            None => Ok(()),
-        };
-        self.finish_dialog_response(&session_id, &request_id, result);
-    }
-
-    fn cancel_dialog(&mut self) {
-        let Some((session_id, request_id)) = self.visible_dialog_context() else {
-            return;
-        };
-        let dialog = match self
-            .dialogs
-            .get(&session_id)
-            .and_then(|queue| queue.front())
-        {
-            Some(dialog) if dialog.id == request_id => dialog.clone(),
-            _ => return,
-        };
-        if dialog.state == DialogState::Expired || self.daemon.is_none() {
-            self.remove_dialog(&session_id, &request_id);
-            return;
-        }
-        let answer = answer_value(&dialog.cancel());
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn
-                .client
-                .sessions_ui_response(&session_id, &request_id, answer),
-            None => Ok(()),
-        };
-        self.finish_dialog_response(&session_id, &request_id, result);
-    }
-
-    fn finish_dialog_response(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-        result: Result<(), ClientError>,
-    ) {
-        match result {
-            Ok(()) => self.remove_dialog(session_id, request_id),
-            Err(err) if dialog_answer_gone(&err) => {
-                self.mark_dialog_expired(session_id, request_id);
-                self.set_error_status(
-                    format!(
-                        "{}: {}",
-                        i18n::DIALOG_EXPIRED_STATUS,
-                        one_line(&err.summary())
-                    ),
-                    &err.details(),
-                );
-            }
-            Err(err) => self.record_error(&err),
-        }
-    }
-
-    fn handle_link(&mut self, url: &str) {
-        if !is_web_link(url) {
-            return;
-        }
-        let _ = std::process::Command::new("xdg-open")
-            .arg(url.trim())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-
     fn write_focus(&self) {
         let Some(path) = &self.focus_file else {
             return;
         };
         write_focus_file(path, self.focused, self.session_tabs.active());
-    }
-
-    fn sync_placeholder_pane(&mut self) {
-        // The pane grid shows the active session while any tab is open; only the placeholder
-        // (no active tab) follows project selection and resets when the last tab closes.
-        if self.session_tabs.active().is_some() {
-            return;
-        }
-        let title = pane_title(self.selected_project.as_ref());
-        let project = self.selected_project.clone();
-        let mut chat = ChatModel::new();
-        chat.set_model(&self.config.general.default_model);
-        chat.set_thinking_level(&self.config.general.default_thinking);
-        if let Some(pane) = self.active_pane_mut() {
-            pane.project = project;
-            pane.title = title;
-            pane.chat = chat;
-            pane.input.clear();
-        }
     }
 }
 
@@ -3084,6 +3353,7 @@ impl Default for App {
 pub fn run() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .title(App::title)
+        .font(iced_fonts::LUCIDE_FONT_BYTES)
         .theme(App::theme)
         .subscription(App::subscription)
         .window_size(iced::Size::new(1280.0, 800.0))
@@ -3142,28 +3412,28 @@ fn parse_action_outcome(outcome: Value, dry_run: bool) -> Result<ActionResult, M
     }
     if status == "failed" {
         return Err(ModuleError::Failed(
-            i18n::ACTION_DIALOG_ACTION_FAILED.to_owned(),
+            i18n::action_dialog_action_failed().to_owned(),
         ));
     }
     if status == "skipped" {
         return Err(ModuleError::Rejected(
-            i18n::ACTION_DIALOG_SKIPPED.to_owned(),
+            i18n::action_dialog_skipped().to_owned(),
         ));
     }
     if let Some(result) = outcome.get("result").filter(|value| !value.is_null()) {
         return serde_json::from_value::<ActionResult>(result.clone()).map_err(|err| {
-            ModuleError::Failed(format!("{}: {err}", i18n::ACTION_DIALOG_INVALID_RESULT))
+            ModuleError::Failed(format!("{}: {err}", i18n::action_dialog_invalid_result()))
         });
     }
     if queued || status == "queued" {
         return Ok(ActionResult {
-            message: i18n::ACTION_DIALOG_QUEUED.to_owned(),
+            message: i18n::action_dialog_queued().to_owned(),
             dry_run,
             payload_preview: None,
         });
     }
     Err(ModuleError::Failed(
-        i18n::ACTION_DIALOG_MISSING_RESULT.to_owned(),
+        i18n::action_dialog_missing_result().to_owned(),
     ))
 }
 
@@ -3175,23 +3445,70 @@ fn non_empty_filter(value: String) -> Option<String> {
     }
 }
 
-fn payload_text(request: &ExtensionUiRequest, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| {
-        request
-            .payload
-            .get(*key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
+fn trimmed_non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn parse_snapshot(snapshot: &Value) -> Result<(u64, Vec<SessionSummary>), serde_json::Error> {
+fn is_live_session_state(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Starting
+            | SessionState::Running
+            | SessionState::WaitingUser
+            | SessionState::Compacting
+            | SessionState::Queued
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotProject {
+    path: PathBuf,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_project_valid")]
+    valid: bool,
+    #[serde(default)]
+    last_used: Option<i64>,
+}
+
+fn default_project_valid() -> bool {
+    true
+}
+
+fn parse_snapshot(
+    snapshot: &Value,
+) -> Result<(u64, Vec<SessionSummary>, ProjectList), serde_json::Error> {
     let seq = snapshot.get("seq").and_then(Value::as_u64).unwrap_or(0);
     let sessions = match snapshot.get("sessions") {
         Some(value) => serde_json::from_value::<Vec<SessionSummary>>(value.clone())?,
         None => Vec::new(),
     };
-    Ok((seq, sessions))
+    let projects = match snapshot.get("projects") {
+        Some(value) => {
+            let entries: Vec<SnapshotProject> = serde_json::from_value(value.clone())?;
+            ProjectList::from_entries(entries.into_iter().map(|project| {
+                let name = project
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        project
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| project.path.to_string_lossy().into_owned())
+                    });
+                ProjectEntry {
+                    path: project.path,
+                    name,
+                    valid: project.valid,
+                    last_used_at: project.last_used,
+                }
+            }))
+        }
+        None => ProjectList::default(),
+    };
+    Ok((seq, sessions, projects))
 }
 
 fn load_config(paths: Option<&Paths>) -> Config {
@@ -3244,81 +3561,67 @@ fn write_focus_file(path: &Path, focused: bool, session: Option<&str>) {
     }
 }
 
+fn is_not_live_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Daemon(ipc)
+            if ipc.code == hive_ipc::ErrorCode::InvalidRequest
+                && ipc.message.contains("is not live")
+    )
+}
+
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn answer_value(response: &ExtensionUiResponse) -> Value {
-    if let Some(confirmed) = response.confirmed {
-        json!({ "confirmed": confirmed })
-    } else if response.cancelled == Some(true) {
-        json!({ "cancelled": true })
-    } else {
-        json!({ "value": response.value.clone().unwrap_or_default() })
+#[derive(Clone)]
+struct TickKey {
+    wake: Arc<AtomicBool>,
+    poll: Arc<AtomicBool>,
+}
+
+impl std::hash::Hash for TickKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.wake) as usize).hash(state);
+        (Arc::as_ptr(&self.poll) as usize).hash(state);
     }
 }
 
-fn dialog_answer_gone(err: &ClientError) -> bool {
-    match err {
-        ClientError::Daemon(error) => {
-            if matches!(
-                error.code,
-                ErrorCode::NotFound
-                    | ErrorCode::Conflict
-                    | ErrorCode::InvalidRequest
-                    | ErrorCode::Timeout
-            ) {
-                return true;
-            }
-            let message = error.message.to_ascii_lowercase();
-            message.contains("unknown")
-                || message.contains("expired")
-                || message.contains("not found")
-                || message.contains("not running")
-                || message.contains("no pending")
-                || message.contains("already")
-        }
-        _ => false,
-    }
-}
-
-/// Periodic tick stream for draining daemon events (50–100 ms).
-///
-/// `iced::time::every` requires the `tokio` or `smol` backend, while the GUI uses the
-/// `thread-pool` feature; a tiny timer thread feeding a futures channel provides the same
-/// subscription without changing crate features.
-fn tick_stream(interval: &Duration) -> iced::futures::channel::mpsc::UnboundedReceiver<Message> {
+fn tick_stream(key: &TickKey) -> iced::futures::channel::mpsc::UnboundedReceiver<Message> {
     let (sender, receiver) = iced::futures::channel::mpsc::unbounded();
-    let interval = *interval;
+    let wake = Arc::clone(&key.wake);
+    let poll = Arc::clone(&key.poll);
     let _ = std::thread::Builder::new()
         .name("hive-ui-tick".to_owned())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            if sender.unbounded_send(Message::Tick).is_err() {
-                break;
+        .spawn(move || {
+            let mut last_poll: Option<Instant> = None;
+            loop {
+                std::thread::sleep(TICK_INTERVAL);
+                // The subscription owning the receiver may be dropped while idle; exit promptly
+                // instead of waking up every tick forever.
+                if sender.is_closed() {
+                    break;
+                }
+                let woke = wake.swap(false, Ordering::AcqRel);
+                let poll_due = poll.load(Ordering::Acquire)
+                    && last_poll.is_none_or(|last| last.elapsed() >= RECONNECT_POLL_INTERVAL);
+                if !woke && !poll_due {
+                    continue;
+                }
+                if poll_due {
+                    last_poll = Some(Instant::now());
+                }
+                if sender.unbounded_send(Message::Tick).is_err() {
+                    break;
+                }
             }
         });
     receiver
 }
 
-fn pane_title(project: Option<&PathBuf>) -> String {
-    project
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| i18n::SESSION_PLACEHOLDER.to_owned())
-}
-
-fn shortcut_from_event(event: &iced::keyboard::Event) -> Option<Action> {
+fn raw_shortcut(event: &iced::keyboard::Event) -> Option<Action> {
     match event {
-        iced::keyboard::Event::KeyPressed {
-            key,
-            modifiers,
-            repeat,
-            ..
-        } => {
-            if *repeat {
-                return None;
-            }
+        iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
             let key = key_name(key)?;
             shortcut_for(&KeyCombo {
                 ctrl: modifiers.control(),
@@ -3351,48 +3654,206 @@ fn is_web_link(url: &str) -> bool {
     matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") && rest.starts_with("//")
 }
 
+/// Builds the browser command for a web link, or `None` for anything that is not http(s).
+///
+/// The command is only constructed here; [`App::handle_link`] is the single caller that spawns
+/// it, so non-web URLs never reach `xdg-open`.
+fn web_link_command(url: &str) -> Option<ProcessCommand> {
+    if !is_web_link(url) {
+        return None;
+    }
+    let mut command = ProcessCommand::new("xdg-open");
+    command
+        .arg(url.trim())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Some(command)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_web_link;
+    use super::*;
 
     #[test]
-    fn placeholder_pane_is_not_clobbered_while_session_active_and_resets_after_last_close() {
-        use super::*;
-
+    fn local_new_session_keeps_tab_and_has_no_console_until_daemon_attaches() {
         let mut config = Config::default();
         config.general.project_roots = Vec::new();
         let mut app = App::local(config);
         app.selected_project = Some(PathBuf::from("/work/alpha"));
-        app.sync_placeholder_pane();
-
         let _ = app.update(Message::NewSession);
         let id = app
             .session_tabs
             .active()
             .expect("active session")
             .to_owned();
-        let _ = app.update(Message::ComposerChanged("keep me".to_owned()));
-        let _ = app.update(Message::SendPrompt);
-        assert_eq!(app.active_input(), Some(""));
-        assert_eq!(app.active_chat().expect("chat").messages().len(), 1);
+        assert_eq!(id, "session-1");
+        assert_eq!(app.active_pane_title(), Some("Session 1"));
+        assert!(app.active_console().is_none());
+        let pane = app.session_panes.get(&id).expect("session pane");
+        assert_eq!(pane.session_id.as_deref(), Some("session-1"));
+        assert!(pane.console.is_none());
+    }
 
-        let pane = app.panes.get(app.active_pane).expect("pane");
-        let session_title = pane.title.clone();
-        let session_project = pane.project.clone();
+    #[test]
+    fn grid_size_accounts_for_sidebar_toolbar_session_header_and_tab_strip() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        // No active session yet: the context panel is hidden even with the preference open.
+        let (cols, rows) = app.current_grid_size();
+        assert_eq!(
+            (cols, rows),
+            console::grid_size(
+                1280.0 - SIDEBAR_WIDTH - WORKSPACE_CHROME,
+                800.0
+                    - TOOLBAR_HEIGHT
+                    - SESSION_HEADER_HEIGHT
+                    - TAB_STRIP_HEIGHT
+                    - STATUS_BAR_HEIGHT
+                    - WORKSPACE_CHROME
+            )
+        );
 
-        app.select_project(PathBuf::from("/work/beta"));
-        let pane = app.panes.get(app.active_pane).expect("pane");
-        assert_eq!(pane.title, session_title);
-        assert_eq!(pane.project, session_project);
-        assert_eq!(app.active_chat().expect("chat").messages().len(), 1);
+        // With an active session at 1280 px the context panel is visible and subtracts its width.
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let (cols, rows) = app.current_grid_size();
+        assert_eq!(
+            (cols, rows),
+            console::grid_size(
+                1280.0 - SIDEBAR_WIDTH - CONTEXT_PANEL_WIDTH - WORKSPACE_CHROME,
+                800.0
+                    - TOOLBAR_HEIGHT
+                    - SESSION_HEADER_HEIGHT
+                    - TAB_STRIP_HEIGHT
+                    - STATUS_BAR_HEIGHT
+                    - WORKSPACE_CHROME
+            )
+        );
+        assert_eq!(SESSION_HEADER_HEIGHT, 50.0);
+        assert_eq!(CONTEXT_PANEL_WIDTH, 312.0);
+        assert_eq!(CONTEXT_PANEL_MIN_WINDOW_WIDTH, 1100.0);
+    }
 
-        let _ = app.update(Message::RequestCloseTab(id));
-        assert!(app.session_tabs().active().is_none());
-        let pane = app.panes.get(app.active_pane).expect("pane");
-        assert_eq!(pane.project, Some(PathBuf::from("/work/beta")));
-        assert_eq!(pane.title, "beta");
-        assert!(pane.chat.messages().is_empty());
-        assert!(pane.input.is_empty());
+    fn sample_action_dialog() -> ActionDialog {
+        ActionDialog::from_spec(hive_mod_api::ActionSpec {
+            id: "demo".to_owned(),
+            label: "Demo".to_owned(),
+            side_effect: hive_mod_api::SideEffect::Read,
+            requires_confirmation: false,
+            fields: Vec::new(),
+            idempotent_per: None,
+            rate_limit_per_min: None,
+        })
+    }
+
+    fn stacked_app() -> App {
+        let mut app = App::local(Config::default());
+        app.palette_open = true;
+        app.shortcuts_open = true;
+        app.command_palette = Some(CommandPalette::from_entries(Vec::new()));
+        app.folder_picker = Some(FolderPicker::open("/"));
+        app.action_dialog = Some(sample_action_dialog());
+        app.action_dialog_context = Some(ActionDialogContext {
+            module: "demo".to_owned(),
+            item: "item".to_owned(),
+        });
+        let draft = SettingsDraft::from_config(&app.config);
+        app.settings = Some(draft);
+        app.select = Some(SearchSelect::new(
+            SelectKind::HistoryState,
+            "State",
+            "Search",
+            Vec::new(),
+            None,
+            "No matches",
+        ));
+        app.pending_close = Some("session-1".to_owned());
+        app
+    }
+
+    #[test]
+    fn close_topmost_overlay_matches_reverse_view_stacking_order() {
+        let mut app = stacked_app();
+
+        // 1. select (topmost in view())
+        assert!(app.close_topmost_overlay());
+        assert!(app.select.is_none());
+        assert!(app.settings.is_some());
+        assert!(app.action_dialog.is_some());
+        assert!(app.folder_picker.is_some());
+        assert!(app.command_palette.is_some());
+        assert!(app.shortcuts_open);
+        assert!(app.palette_open);
+
+        // 2. settings
+        assert!(app.close_topmost_overlay());
+        assert!(app.settings.is_none());
+        assert!(app.action_dialog.is_some());
+        assert!(app.folder_picker.is_some());
+
+        // 3. action dialog in editing state cancels but stays open (old semantics)
+        assert!(app.close_topmost_overlay());
+        assert!(app
+            .action_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.state == ActionDialogState::Cancelled));
+        assert!(app.folder_picker.is_some());
+
+        // 4. terminal action dialog closes
+        assert!(app.close_topmost_overlay());
+        assert!(app.action_dialog.is_none());
+        assert!(app.action_dialog_context.is_none());
+        assert!(app.folder_picker.is_some());
+
+        // 5. folder picker
+        assert!(app.close_topmost_overlay());
+        assert!(app.folder_picker.is_none());
+        assert!(app.command_palette.is_some());
+        assert!(app.shortcuts_open);
+
+        // 6. command palette
+        assert!(app.close_topmost_overlay());
+        assert!(app.command_palette.is_none());
+        assert!(app.shortcuts_open);
+        assert!(app.palette_open);
+
+        // 7. shortcuts
+        assert!(app.close_topmost_overlay());
+        assert!(!app.shortcuts_open);
+        assert!(app.palette_open);
+
+        // 8. project palette
+        assert!(app.close_topmost_overlay());
+        assert!(!app.palette_open);
+        assert!(!app.close_topmost_overlay());
+    }
+
+    #[test]
+    fn close_topmost_overlay_closes_terminal_action_dialog_in_one_step() {
+        let mut app = App::local(Config::default());
+        let mut dialog = sample_action_dialog();
+        dialog.state = ActionDialogState::Done("ok".to_owned());
+        app.action_dialog = Some(dialog);
+        assert!(app.close_topmost_overlay());
+        assert!(app.action_dialog.is_none());
+    }
+
+    #[test]
+    fn close_all_overlays_clears_every_overlay_field() {
+        let mut app = stacked_app();
+        app.close_all_overlays();
+        assert!(!app.overlay_open());
+        assert!(app.pending_close.is_none());
+        assert!(app.action_dialog.is_none());
+        assert!(app.action_dialog_context.is_none());
+        assert!(app.folder_picker.is_none());
+        assert!(app.command_palette.is_none());
+        assert!(!app.shortcuts_open);
+        assert!(!app.palette_open);
+        assert!(app.settings.is_none());
+        assert!(app.select.is_none());
     }
 
     #[test]
@@ -3405,5 +3866,29 @@ mod tests {
         assert!(!is_web_link("https://example.com\nmalicious"));
         assert!(!is_web_link(""));
         assert!(!is_web_link("not a link"));
+    }
+
+    #[test]
+    fn non_web_link_messages_never_build_or_spawn_a_browser_command() {
+        let mut app = App::local(Config::default());
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "mailto:user@example.com",
+            "https://example.com\nmalicious",
+            "",
+            "not a link",
+        ] {
+            assert!(
+                web_link_command(url).is_none(),
+                "non-web URL must not produce an xdg-open command: {url:?}"
+            );
+            let _ = app.update(Message::LinkClicked(url.to_owned()));
+            assert!(
+                app.status().is_none(),
+                "non-web URL must be ignored without a status change: {url:?}"
+            );
+        }
+        assert!(web_link_command("https://example.com/path").is_some());
     }
 }

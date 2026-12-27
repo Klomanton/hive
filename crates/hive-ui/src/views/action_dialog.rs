@@ -2,28 +2,37 @@
 
 use hive_mod_api::FieldKind;
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
-use iced::{Alignment, Element, Length};
+use iced::{font, Alignment, Element, Font, Length};
 
 use crate::action_dialog::{ActionDialog, ActionDialogState, FormField};
 use crate::app::Message;
 use crate::i18n;
+use crate::style;
 
 /// Renders the action confirmation dialog for the current dialog state.
 pub fn view<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
     let title = if dialog.spec.label.trim().is_empty() {
-        i18n::ACTION_DIALOG_TITLE
+        i18n::action_dialog_title()
     } else {
         dialog.spec.label.as_str()
     };
     let header = row![
-        text(title).size(16),
+        text(title)
+            .size(style::TEXT_HEADING)
+            .font(Font {
+                weight: font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .style(style::text_primary),
         Space::new().width(Length::Fill),
-        text(dialog.spec.id.clone()).size(11),
+        text(dialog.spec.id.clone())
+            .size(style::TEXT_CAPTION)
+            .style(style::text_muted),
     ]
-    .spacing(8)
+    .spacing(style::SPACE_SM)
     .align_y(Alignment::Center);
 
-    let mut body = column![header].spacing(8).width(Length::Fill);
+    let mut body = column![header].spacing(style::SPACE_SM).width(Length::Fill);
 
     match &dialog.state {
         ActionDialogState::Editing => {
@@ -31,13 +40,12 @@ pub fn view<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
             body = body.push(
                 row![
                     Space::new().width(Length::Fill),
-                    secondary_button(i18n::ACTION_DIALOG_CANCEL)
+                    ghost_button(i18n::action_dialog_cancel())
                         .on_press(Message::ActionDialogCancel),
-                    button(text(i18n::ACTION_DIALOG_PREVIEW))
-                        .on_press(Message::ActionDialogPreview)
-                        .style(button::primary),
+                    primary_button(i18n::action_dialog_preview())
+                        .on_press(Message::ActionDialogPreview),
                 ]
-                .spacing(8)
+                .spacing(style::SPACE_SM)
                 .align_y(Alignment::Center),
             );
         }
@@ -47,13 +55,12 @@ pub fn view<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
             body = body.push(
                 row![
                     Space::new().width(Length::Fill),
-                    secondary_button(i18n::ACTION_DIALOG_CANCEL)
+                    ghost_button(i18n::action_dialog_cancel())
                         .on_press(Message::ActionDialogCancel),
-                    button(text(i18n::ACTION_DIALOG_CONFIRM))
-                        .on_press(Message::ActionDialogConfirm)
-                        .style(button::primary),
+                    primary_button(i18n::action_dialog_confirm())
+                        .on_press(Message::ActionDialogConfirm),
                 ]
-                .spacing(8)
+                .spacing(style::SPACE_SM)
                 .align_y(Alignment::Center),
             );
         }
@@ -62,35 +69,57 @@ pub fn view<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
             body = body.push(payload_preview_section(dialog));
             body = body.push(
                 row![
-                    text(i18n::ACTION_DIALOG_SUBMITTING).size(12),
+                    text(i18n::action_dialog_submitting())
+                        .size(style::TEXT_SECONDARY)
+                        .style(style::text_muted),
                     Space::new().width(Length::Fill),
-                    secondary_button(i18n::ACTION_DIALOG_CANCEL)
+                    ghost_button(i18n::action_dialog_cancel())
                         .on_press(Message::ActionDialogCancel),
                 ]
-                .spacing(8)
+                .spacing(style::SPACE_SM)
                 .align_y(Alignment::Center),
             );
         }
         ActionDialogState::Done(message) => {
-            body = body.push(text(i18n::ACTION_DIALOG_DONE).size(13));
-            body = body.push(text(message.clone()).size(12));
+            body = body.push(
+                text(i18n::action_dialog_done())
+                    .size(style::TEXT_BODY)
+                    .style(style::text_primary),
+            );
+            body = body.push(
+                text(message.clone())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_muted),
+            );
             body = body.push(close_row());
         }
         ActionDialogState::Failed(reason) => {
-            body = body.push(text(i18n::ACTION_DIALOG_FAILED).size(13));
-            body = body.push(text(reason.clone()).size(12));
+            body = body.push(
+                text(i18n::action_dialog_failed())
+                    .size(style::TEXT_BODY)
+                    .style(style::text_danger),
+            );
+            body = body.push(
+                text(reason.clone())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_primary),
+            );
             body = body.push(close_row());
         }
         ActionDialogState::Cancelled => {
-            body = body.push(text(i18n::ACTION_DIALOG_CANCELLED).size(13));
+            body = body.push(
+                text(i18n::action_dialog_cancelled())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_muted),
+            );
             body = body.push(close_row());
         }
     }
 
     let panel = container(body)
-        .padding(12)
+        .padding(style::SPACE_LG)
         .width(Length::Fixed(460.0))
-        .style(container::bordered_box);
+        .style(style::overlay_panel);
 
     container(panel)
         .width(Length::Fill)
@@ -98,34 +127,51 @@ pub fn view<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
         .padding(48)
         .center_x(Length::Fill)
         .center_y(Length::Fill)
+        .style(style::scrim)
         .into()
 }
 
-fn secondary_button(label: &'static str) -> iced::widget::Button<'static, Message> {
-    button(text(label)).style(button::secondary)
+fn ghost_button(label: &'static str) -> iced::widget::Button<'static, Message> {
+    button(text(label).size(style::TEXT_BODY))
+        .padding([6.0, 10.0])
+        .style(style::ghost_button)
+}
+
+fn primary_button(label: &'static str) -> iced::widget::Button<'static, Message> {
+    button(text(label).size(style::TEXT_BODY))
+        .padding([6.0, 12.0])
+        .style(style::primary_button)
 }
 
 fn close_row<'a>() -> Element<'a, Message> {
     row![
         Space::new().width(Length::Fill),
-        secondary_button(i18n::ACTION_DIALOG_CLOSE).on_press(Message::ActionDialogClose),
+        ghost_button(i18n::action_dialog_close()).on_press(Message::ActionDialogClose),
     ]
     .align_y(Alignment::Center)
     .into()
 }
 
 fn fields_section<'a>(dialog: &'a ActionDialog, editable: bool) -> Element<'a, Message> {
-    let mut section = column![text(i18n::ACTION_DIALOG_FIELDS).size(13)].spacing(6);
+    let mut section = column![subheading(i18n::action_dialog_fields())].spacing(style::SPACE_SM);
     if dialog.fields().is_empty() {
         return section
-            .push(text(i18n::ACTION_DIALOG_NO_FIELDS).size(12))
+            .push(
+                text(i18n::action_dialog_no_fields())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_muted),
+            )
             .into();
     }
-    let mut fields = column![].spacing(6).width(Length::Fill);
+    let mut fields = column![].spacing(style::SPACE_SM).width(Length::Fill);
     for field in dialog.fields() {
         fields = fields.push(field_control(field, editable));
     }
-    section = section.push(scrollable(fields).height(Length::Fixed(220.0)));
+    section = section.push(
+        scrollable(fields)
+            .style(style::scrollable)
+            .height(Length::Fixed(220.0)),
+    );
     section.into()
 }
 
@@ -135,36 +181,51 @@ fn field_control<'a>(field: &'a FormField, editable: bool) -> Element<'a, Messag
     } else {
         field.spec.label.as_str()
     };
-    let mut heading = row![text(label).size(12)]
-        .spacing(6)
-        .align_y(Alignment::Center);
+    let mut heading = row![text(label)
+        .size(style::TEXT_SECONDARY)
+        .style(style::text_primary)]
+    .spacing(style::SPACE_SM)
+    .align_y(Alignment::Center);
     if field.spec.required {
-        heading = heading.push(text(i18n::ACTION_DIALOG_REQUIRED).size(10));
+        heading = heading.push(
+            text(i18n::action_dialog_required())
+                .size(style::TEXT_CAPTION)
+                .style(style::text_warning),
+        );
     }
 
     let control: Element<'a, Message> = match &field.spec.kind {
         FieldKind::Text => {
             if editable {
                 let field_id = field.spec.id.clone();
-                text_input(i18n::ACTION_DIALOG_TEXT_PLACEHOLDER, field.text.as_str())
+                text_input(i18n::action_dialog_text_placeholder(), field.text.as_str())
                     .on_input(move |value| Message::ActionDialogTextChanged {
                         field: field_id.clone(),
                         value,
                     })
                     .on_submit(Message::ActionDialogPreview)
+                    .padding([6.0, 10.0])
+                    .size(style::TEXT_BODY)
+                    .style(style::input)
                     .width(Length::Fill)
                     .into()
             } else if field.text.trim().is_empty() {
-                text(i18n::ACTION_DIALOG_NO_VALUE).size(12).into()
+                text(i18n::action_dialog_no_value())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_muted)
+                    .into()
             } else {
-                text(field.text.clone()).size(12).into()
+                text(field.text.clone())
+                    .size(style::TEXT_BODY)
+                    .style(style::text_primary)
+                    .into()
             }
         }
         FieldKind::Duration => {
             if editable {
                 let field_id = field.spec.id.clone();
                 text_input(
-                    i18n::ACTION_DIALOG_DURATION_PLACEHOLDER,
+                    i18n::action_dialog_duration_placeholder(),
                     field.text.as_str(),
                 )
                 .on_input(move |value| Message::ActionDialogTextChanged {
@@ -172,68 +233,103 @@ fn field_control<'a>(field: &'a FormField, editable: bool) -> Element<'a, Messag
                     value,
                 })
                 .on_submit(Message::ActionDialogPreview)
+                .padding([6.0, 10.0])
+                .size(style::TEXT_BODY)
+                .style(style::input)
                 .width(Length::Fill)
                 .into()
             } else if field.text.trim().is_empty() {
-                text(i18n::ACTION_DIALOG_NO_VALUE).size(12).into()
+                text(i18n::action_dialog_no_value())
+                    .size(style::TEXT_SECONDARY)
+                    .style(style::text_muted)
+                    .into()
             } else {
-                text(field.text.clone()).size(12).into()
+                text(field.text.clone())
+                    .size(style::TEXT_BODY)
+                    .style(style::text_primary)
+                    .into()
             }
         }
         FieldKind::Select { .. } => {
             let options = field.options();
             if editable {
-                let mut buttons = row![].spacing(4).align_y(Alignment::Center);
+                let mut buttons = row![].spacing(style::SPACE_XS).align_y(Alignment::Center);
                 for (index, option) in options.iter().enumerate() {
                     let selected = field.selected == Some(index);
                     let field_id = field.spec.id.clone();
-                    let style = if selected {
-                        button::primary
-                    } else {
-                        button::secondary
-                    };
                     buttons = buttons.push(
-                        button(text(option.clone()).size(11))
+                        button(text(option.clone()).size(style::TEXT_BODY))
+                            .padding([4.0, 8.0])
                             .on_press(Message::ActionDialogSelect {
                                 field: field_id,
                                 index,
                             })
-                            .style(style),
+                            .style(style::sidebar_item(selected)),
                     );
                 }
                 buttons.into()
             } else {
                 match field.selected.and_then(|index| options.get(index)) {
-                    Some(option) => text(option.clone()).size(12).into(),
-                    None => text(i18n::ACTION_DIALOG_NO_SELECTION).size(12).into(),
+                    Some(option) => text(option.clone())
+                        .size(style::TEXT_BODY)
+                        .style(style::text_primary)
+                        .into(),
+                    None => text(i18n::action_dialog_no_selection())
+                        .size(style::TEXT_SECONDARY)
+                        .style(style::text_muted)
+                        .into(),
                 }
             }
         }
     };
 
     column![heading, control]
-        .spacing(4)
+        .spacing(style::SPACE_XS)
         .width(Length::Fill)
         .into()
 }
 
 fn payload_preview_section<'a>(dialog: &'a ActionDialog) -> Element<'a, Message> {
-    let mut section = column![text(i18n::ACTION_DIALOG_PAYLOAD_PREVIEW).size(13)].spacing(4);
+    let mut section =
+        column![subheading(i18n::action_dialog_payload_preview())].spacing(style::SPACE_XS);
     match dialog.payload_preview() {
         Ok(payload) => {
             let rendered =
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
             section = section.push(
-                container(text(rendered).size(11))
-                    .padding(6)
-                    .width(Length::Fill)
-                    .style(container::rounded_box),
+                container(
+                    text(rendered)
+                        .size(style::TEXT_SECONDARY)
+                        .font(style::FONT_MONO)
+                        .style(style::text_primary),
+                )
+                .padding(style::SPACE_SM)
+                .width(Length::Fill)
+                .style(style::card),
             );
         }
         Err(reason) => {
-            section = section
-                .push(text(format!("{}: {reason}", i18n::ACTION_DIALOG_INVALID_PAYLOAD)).size(12));
+            section = section.push(
+                text(format!(
+                    "{}: {reason}",
+                    i18n::action_dialog_invalid_payload()
+                ))
+                .size(style::TEXT_SECONDARY)
+                .style(style::text_danger),
+            );
         }
     }
     section.into()
+}
+
+/// 15px semibold section heading.
+fn subheading<'a>(label: impl Into<String>) -> Element<'a, Message> {
+    text(label.into())
+        .size(style::TEXT_HEADING)
+        .font(Font {
+            weight: font::Weight::Semibold,
+            ..Font::DEFAULT
+        })
+        .style(style::text_primary)
+        .into()
 }

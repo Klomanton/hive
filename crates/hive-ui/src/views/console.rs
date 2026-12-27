@@ -1,0 +1,490 @@
+//! Canvas rendering of a [`ConsolePane`]'s `vt100` screen in the Orca terminal palette.
+
+use iced::widget::{canvas, container};
+use iced::{font, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use vt100::Color as VtColor;
+
+use crate::app::Message;
+use crate::console::{ConsolePane, CELL_HEIGHT, CELL_WIDTH};
+use crate::i18n;
+use crate::sessions::StatusBadge;
+use crate::style;
+use crate::views::{empty, status_badge};
+
+/// Orca terminal surface background.
+pub const TERMINAL_BG: Color = Color::from_rgb8(0x10, 0x11, 0x16);
+/// Orca terminal default foreground.
+pub const TERMINAL_FG: Color = Color::from_rgb8(0x00, 0xa2, 0xff);
+/// Orca terminal cursor color.
+pub const TERMINAL_CURSOR: Color = Color::from_rgb8(0x9d, 0xff, 0x00);
+
+/// Orca cyberpunk-scarlet ANSI 0-15 palette.
+pub const ANSI_PALETTE: [Color; 16] = [
+    Color::from_rgb8(0x24, 0x00, 0x00), // black
+    Color::from_rgb8(0xff, 0x00, 0x4c), // red
+    Color::from_rgb8(0x00, 0xe6, 0x76), // green
+    Color::from_rgb8(0xff, 0x91, 0x00), // yellow
+    Color::from_rgb8(0x00, 0xc3, 0xff), // blue
+    Color::from_rgb8(0xd5, 0x7b, 0xff), // magenta
+    Color::from_rgb8(0x00, 0xff, 0xc8), // cyan
+    Color::from_rgb8(0xb4, 0xba, 0xff), // white
+    Color::from_rgb8(0x67, 0x66, 0xb3), // bright black
+    Color::from_rgb8(0xff, 0x56, 0x80), // bright red
+    Color::from_rgb8(0x9d, 0xff, 0x00), // bright green
+    Color::from_rgb8(0xff, 0xfc, 0x58), // bright yellow
+    Color::from_rgb8(0x76, 0xc1, 0xff), // bright blue
+    Color::from_rgb8(0xee, 0x6d, 0xff), // bright magenta
+    Color::from_rgb8(0x98, 0xe3, 0xff), // bright cyan
+    Color::from_rgb8(0xff, 0xff, 0xff), // bright white
+];
+
+const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+/// Maps an ANSI 256-color index to an RGB color (16 palette entries, 6x6x6 cube, grayscale).
+pub fn indexed_color(index: u8) -> Color {
+    match index {
+        0..=15 => ANSI_PALETTE[usize::from(index)],
+        16..=231 => {
+            let value = index - 16;
+            let r = CUBE_LEVELS[usize::from(value / 36)];
+            let g = CUBE_LEVELS[usize::from((value / 6) % 6)];
+            let b = CUBE_LEVELS[usize::from(value % 6)];
+            Color::from_rgb8(r, g, b)
+        }
+        _ => {
+            let level = 8u8.saturating_add(10u8.saturating_mul(index - 232));
+            Color::from_rgb8(level, level, level)
+        }
+    }
+}
+
+/// Resolves one vt100 color against the default foreground/background color.
+pub fn resolve_color(color: VtColor, default: Color) -> Color {
+    match color {
+        VtColor::Default => default,
+        VtColor::Idx(index) => indexed_color(index),
+        VtColor::Rgb(r, g, b) => Color::from_rgb8(r, g, b),
+    }
+}
+
+/// Renders a console pane: its live terminal screen fills the available space, with a compact
+/// status line below it when the session is not alive. Unattached panes show a short hint.
+pub fn view<'a>(pane: &'a ConsolePane) -> Element<'a, Message> {
+    if !pane.attached {
+        return disconnected();
+    }
+    let surface = container(canvas(ConsoleProgram { pane }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(0)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(TERMINAL_BG.into()),
+            ..container::Style::default()
+        });
+    if pane.alive {
+        return surface.into();
+    }
+    let status = if let Some(error) = pane.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+        format!("{}: {}", i18n::status_error(), error)
+    } else {
+        status_badge::label(StatusBadge::from_state(pane.state)).to_owned()
+    };
+    let line = container(
+        iced::widget::text(status)
+            .size(style::TEXT_MIN)
+            .font(style::FONT_MONO)
+            .style(terminal_text),
+    )
+    .width(Length::Fill)
+    .padding([2, 6])
+    .style(|_theme: &Theme| container::Style {
+        background: Some(TERMINAL_BG.into()),
+        ..container::Style::default()
+    });
+    iced::widget::column![surface, line]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .spacing(0)
+        .into()
+}
+
+/// Renders the hint shown when a session has no attached console.
+pub fn disconnected<'a>() -> Element<'a, Message> {
+    hint(i18n::console_disconnected())
+}
+
+/// Primary action of the empty workspace state: label plus its message.
+pub fn empty_primary() -> (&'static str, Message) {
+    (i18n::new_session_label(), Message::NewSession)
+}
+
+/// Secondary action of the empty workspace state: add a project.
+pub fn empty_secondary() -> (&'static str, Message) {
+    (i18n::add_project(), Message::BeginAddProject)
+}
+
+/// Keyboard shortcut hints shown under the empty workspace card.
+pub fn empty_hints() -> [(&'static str, &'static str); 3] {
+    [
+        ("Ctrl+N", i18n::new_session_label()),
+        ("Ctrl+K", i18n::commands_hint()),
+        ("Ctrl+P", i18n::projects_title()),
+    ]
+}
+
+/// Renders the empty workspace surface (no session selected) with primary and secondary
+/// actions plus keyboard shortcut hints.
+pub fn placeholder<'a>() -> Element<'a, Message> {
+    let (primary_label, primary_message) = empty_primary();
+    let (secondary_label, secondary_message) = empty_secondary();
+    let hints = empty_hints();
+    empty::view(
+        i18n::session_placeholder(),
+        i18n::empty_no_sessions(),
+        Some((primary_label, primary_message)),
+        Some((secondary_label, secondary_message)),
+        &hints,
+    )
+}
+
+fn hint<'a>(message: &'a str) -> Element<'a, Message> {
+    container(
+        iced::widget::text(message)
+            .size(style::TEXT_SECONDARY)
+            .font(style::FONT_MONO)
+            .style(terminal_text),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(8)
+    .style(|_theme: &Theme| container::Style {
+        background: Some(TERMINAL_BG.into()),
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn terminal_text(_theme: &Theme) -> iced::widget::text::Style {
+    iced::widget::text::Style {
+        color: Some(TERMINAL_FG),
+    }
+}
+
+struct ConsoleProgram<'a> {
+    pane: &'a ConsolePane,
+}
+
+impl canvas::Program<Message> for ConsoleProgram<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // The terminal keeps its own colors independent of the app light/dark theme: paint the
+        // whole pane (including any area beyond the grid) with the Orca terminal background.
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), TERMINAL_BG);
+        let default_fg = TERMINAL_FG;
+        let default_bg = TERMINAL_BG;
+        let screen = self.pane.screen();
+        let cols = self.pane.cols;
+        let rows = self.pane.rows;
+        let cursor = self
+            .pane
+            .cursor_visible()
+            .then(|| self.pane.cursor_position());
+
+        for row in 0..rows {
+            let y = f32::from(row) * CELL_HEIGHT;
+            // Background runs: fill contiguous cells whose resolved background differs from the
+            // default terminal surface. `None` skips the default/transparent background.
+            let mut bg_start: Option<(u16, Color)> = None;
+            for col in 0..=cols {
+                let bg = if col < cols {
+                    cell_background(
+                        screen.cell(row, col),
+                        default_fg,
+                        default_bg,
+                        cursor == Some((row, col)),
+                    )
+                } else {
+                    None
+                };
+                match (&mut bg_start, bg) {
+                    (Some((_start, color)), Some(next)) if *color == next => {}
+                    (Some((start, color)), next) => {
+                        let len = col - *start;
+                        frame.fill_rectangle(
+                            Point::new(f32::from(*start) * CELL_WIDTH, y),
+                            Size::new(f32::from(len) * CELL_WIDTH, CELL_HEIGHT),
+                            *color,
+                        );
+                        bg_start = next.map(|color| (col, color));
+                    }
+                    (None, Some(next)) => bg_start = Some((col, next)),
+                    (None, None) => {}
+                }
+            }
+
+            for run in collect_text_runs(screen, row, cols, default_fg, default_bg, cursor) {
+                draw_text_run(&mut frame, &run, row);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextStyle {
+    fg: Color,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TextRun {
+    start_col: u16,
+    cols: u16,
+    text: String,
+    style: TextStyle,
+    wide: bool,
+}
+
+fn collect_text_runs(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    default_fg: Color,
+    default_bg: Color,
+    cursor: Option<(u16, u16)>,
+) -> Vec<TextRun> {
+    let mut runs = Vec::new();
+    let mut current: Option<TextRun> = None;
+    let mut col = 0u16;
+    while col < cols {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            col += 1;
+            continue;
+        }
+        let style = cell_text_style(
+            Some(cell),
+            default_fg,
+            default_bg,
+            cursor == Some((row, col)),
+        );
+        if cell.is_wide() {
+            if let Some(run) = current.take() {
+                runs.push(run);
+            }
+            let span = if col + 1 < cols { 2 } else { 1 };
+            runs.push(TextRun {
+                start_col: col,
+                cols: span,
+                text: cell_contents(Some(cell)),
+                style,
+                wide: true,
+            });
+            col = col.saturating_add(span);
+            continue;
+        }
+        let contents = cell_contents(Some(cell));
+        if let Some(run) = current.as_mut() {
+            if run.style == style && run.start_col + run.cols == col {
+                run.text.push_str(&contents);
+                run.cols += 1;
+                col += 1;
+                continue;
+            }
+            if let Some(run) = current.take() {
+                runs.push(run);
+            }
+        }
+        current = Some(TextRun {
+            start_col: col,
+            cols: 1,
+            text: contents,
+            style,
+            wide: false,
+        });
+        col += 1;
+    }
+    if let Some(run) = current.take() {
+        runs.push(run);
+    }
+    runs
+}
+
+fn cell_contents(cell: Option<&vt100::Cell>) -> String {
+    match cell {
+        Some(cell) if !cell.contents().is_empty() => cell.contents().to_owned(),
+        _ => " ".to_owned(),
+    }
+}
+
+fn cell_background(
+    cell: Option<&vt100::Cell>,
+    default_fg: Color,
+    default_bg: Color,
+    cursor_cell: bool,
+) -> Option<Color> {
+    if cursor_cell {
+        return Some(TERMINAL_CURSOR);
+    }
+    let cell = cell?;
+    let raw = cell.bgcolor();
+    if cell.inverse() {
+        let color = resolve_color(cell.fgcolor(), default_fg);
+        return (color != default_bg).then_some(color);
+    }
+    if raw == VtColor::Default {
+        return None;
+    }
+    let color = resolve_color(raw, default_bg);
+    (color != default_bg).then_some(color)
+}
+
+fn cell_text_style(
+    cell: Option<&vt100::Cell>,
+    default_fg: Color,
+    default_bg: Color,
+    cursor_cell: bool,
+) -> TextStyle {
+    let Some(cell) = cell else {
+        return TextStyle {
+            fg: default_fg,
+            bold: false,
+            italic: false,
+            underline: false,
+        };
+    };
+    let mut fg = resolve_color(cell.fgcolor(), default_fg);
+    if cell.inverse() {
+        fg = resolve_color(cell.bgcolor(), default_bg);
+    }
+    if cursor_cell {
+        fg = TERMINAL_BG;
+    }
+    TextStyle {
+        fg,
+        bold: cell.bold(),
+        italic: cell.italic(),
+        underline: cell.underline(),
+    }
+}
+
+fn draw_text_run(frame: &mut canvas::Frame, run: &TextRun, row: u16) {
+    let x = f32::from(run.start_col) * CELL_WIDTH;
+    let y = f32::from(row) * CELL_HEIGHT;
+    let font = Font {
+        weight: if run.style.bold {
+            font::Weight::Bold
+        } else {
+            font::Weight::Normal
+        },
+        style: if run.style.italic {
+            font::Style::Italic
+        } else {
+            font::Style::Normal
+        },
+        ..Font::MONOSPACE
+    };
+    let max_width = if run.wide {
+        f32::from(run.cols) * CELL_WIDTH
+    } else {
+        f32::INFINITY
+    };
+    frame.fill_text(canvas::Text {
+        content: run.text.clone(),
+        position: Point::new(x, y),
+        max_width,
+        color: run.style.fg,
+        size: iced::Pixels(13.0),
+        font,
+        ..canvas::Text::default()
+    });
+    if run.style.underline {
+        let cells = f32::from(run.cols).max(1.0);
+        frame.fill_rectangle(
+            Point::new(x, y + CELL_HEIGHT - 2.0),
+            Size::new(cells * CELL_WIDTH, 1.0),
+            run.style.fg,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn wide_glyph_runs_skip_continuation_and_advance_two_cells() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(1).expect("rows"),
+            NonZeroU16::new(8).expect("cols"),
+            0,
+        );
+        parser.process("A界B".as_bytes());
+        let runs = collect_text_runs(parser.screen(), 0, 8, Color::WHITE, Color::BLACK, None);
+        assert_eq!(runs[0].start_col, 0);
+        assert_eq!(runs[0].text, "A");
+        assert!(!runs[0].wide);
+        assert_eq!(runs[1].start_col, 1);
+        assert_eq!(runs[1].cols, 2);
+        assert!(runs[1].wide);
+        assert_eq!(runs[1].text, "界");
+        assert_eq!(runs[2].start_col, 3);
+        assert!(!runs[2].wide);
+        assert!(runs[2].text.starts_with('B'));
+        assert_eq!(runs[2].text.trim_end(), "B");
+        assert!(!runs[1].text.contains(' '), "wide run = {:?}", runs[1]);
+    }
+
+    #[test]
+    fn default_cells_use_orca_terminal_colors() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(1).expect("rows"),
+            NonZeroU16::new(4).expect("cols"),
+            0,
+        );
+        parser.process(b"hi");
+        let screen = parser.screen();
+        let cell = screen.cell(0, 0).expect("cell");
+        assert_eq!(
+            cell_text_style(Some(cell), TERMINAL_FG, TERMINAL_BG, false).fg,
+            TERMINAL_FG
+        );
+        assert_eq!(
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, false),
+            None
+        );
+        // Missing cells and default background leave the pre-filled terminal surface visible.
+        assert_eq!(cell_background(None, TERMINAL_FG, TERMINAL_BG, false), None);
+        assert_eq!(
+            cell_text_style(None, TERMINAL_FG, TERMINAL_BG, false).fg,
+            TERMINAL_FG
+        );
+        // The cursor cell uses the lime cursor background and a dark glyph.
+        assert_eq!(
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, true),
+            Some(TERMINAL_CURSOR)
+        );
+        assert_eq!(
+            cell_text_style(Some(cell), TERMINAL_FG, TERMINAL_BG, true).fg,
+            TERMINAL_BG
+        );
+        // Default fg resolves to the terminal foreground, not the app theme fg.
+        let runs = collect_text_runs(screen, 0, 4, TERMINAL_FG, TERMINAL_BG, None);
+        assert_eq!(runs[0].style.fg, TERMINAL_FG);
+    }
+}

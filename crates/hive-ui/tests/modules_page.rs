@@ -8,7 +8,7 @@ use hive_core::Config;
 use hive_daemon::DaemonError;
 use hive_mod_api::{Filter, Module};
 use hive_mod_demo::DemoModule;
-use hive_testkit::{binary_path, scenario_path, SandboxEnv};
+use hive_testkit::{console_binary_path, SandboxEnv, CONSOLE_BANNER};
 use hive_ui::app::{App, AppPage, Message};
 use hive_ui::client::DaemonClient;
 use hive_ui::modules::{ModuleTab, ModuleTabState};
@@ -37,66 +37,66 @@ fn demo_tab(with_actions: bool) -> ModuleTab {
 fn module_page_strings_are_english() {
     use hive_ui::i18n;
     let strings = [
-        i18n::MODULES_BUTTON,
-        i18n::MODULES_TITLE,
-        i18n::MODULES_BACK,
-        i18n::MODULES_REFRESH,
-        i18n::MODULES_QUERY_PLACEHOLDER,
-        i18n::MODULES_STATE_PLACEHOLDER,
-        i18n::MODULES_LABEL_PLACEHOLDER,
-        i18n::MODULES_CLEAR_FILTERS,
-        i18n::MODULES_DETAILS_BUTTON,
-        i18n::MODULES_RUN_AGENT,
-        i18n::MODULES_OPEN_LINK,
-        i18n::MODULES_TRUNCATED,
-        i18n::MODULES_TRUNCATED_BANNER,
-        i18n::MODULES_EMPTY,
-        i18n::MODULES_DETAIL_TITLE,
-        i18n::MODULES_NO_ACTIVE_PROJECT,
-        i18n::MODULES_ACTION_SELECTED,
-        i18n::MODULES_ITEM_NOT_LOADED,
-        i18n::MODULES_TAB_ERROR_SUFFIX,
-        i18n::MODULES_TAB_DISABLED_SUFFIX,
-        i18n::MODULES_TAB_LOADING_SUFFIX,
-        i18n::MODULES_LOADING,
-        i18n::MODULES_DISABLED,
-        i18n::MODULES_FAILED_PREFIX,
-        i18n::MODULES_NO_ITEMS,
-        i18n::MODULES_NO_MATCH,
-        i18n::MODULES_REQUEST_SPAWN_FAILED,
-        i18n::MODULES_INVALID_ITEMS_RESPONSE,
-        i18n::MODULES_STALE_FALLBACK,
-        i18n::ACTION_DIALOG_TITLE,
-        i18n::ACTION_DIALOG_FIELDS,
-        i18n::ACTION_DIALOG_REQUIRED,
-        i18n::ACTION_DIALOG_NO_FIELDS,
-        i18n::ACTION_DIALOG_TEXT_PLACEHOLDER,
-        i18n::ACTION_DIALOG_DURATION_PLACEHOLDER,
-        i18n::ACTION_DIALOG_NO_SELECTION,
-        i18n::ACTION_DIALOG_NO_VALUE,
-        i18n::ACTION_DIALOG_PAYLOAD_PREVIEW,
-        i18n::ACTION_DIALOG_INVALID_PAYLOAD,
-        i18n::ACTION_DIALOG_PREVIEW,
-        i18n::ACTION_DIALOG_CONFIRM,
-        i18n::ACTION_DIALOG_CANCEL,
-        i18n::ACTION_DIALOG_CLOSE,
-        i18n::ACTION_DIALOG_SUBMITTING,
-        i18n::ACTION_DIALOG_DONE,
-        i18n::ACTION_DIALOG_FAILED,
-        i18n::ACTION_DIALOG_CANCELLED,
-        i18n::ACTION_DIALOG_UNKNOWN_FIELD,
-        i18n::ACTION_DIALOG_NOT_TEXT_FIELD,
-        i18n::ACTION_DIALOG_NOT_SELECT_FIELD,
-        i18n::ACTION_DIALOG_OPTION_OUT_OF_RANGE,
-        i18n::ACTION_DIALOG_FIELD_REQUIRED,
-        i18n::ACTION_DIALOG_INVALID_DURATION,
-        i18n::ACTION_DIALOG_INVALID_SELECTION,
-        i18n::ACTION_DIALOG_QUEUED,
-        i18n::ACTION_DIALOG_SKIPPED,
-        i18n::ACTION_DIALOG_ACTION_FAILED,
-        i18n::ACTION_DIALOG_INVALID_RESULT,
-        i18n::ACTION_DIALOG_MISSING_RESULT,
-        i18n::ACTION_DIALOG_ACTION_NOT_FOUND,
+        i18n::modules_button(),
+        i18n::modules_title(),
+        i18n::modules_back(),
+        i18n::modules_refresh(),
+        i18n::modules_query_placeholder(),
+        i18n::modules_state_placeholder(),
+        i18n::modules_label_placeholder(),
+        i18n::modules_clear_filters(),
+        i18n::modules_details_button(),
+        i18n::modules_run_agent(),
+        i18n::modules_open_link(),
+        i18n::modules_truncated(),
+        i18n::modules_truncated_banner(),
+        i18n::modules_empty(),
+        i18n::modules_detail_title(),
+        i18n::modules_no_active_project(),
+        i18n::modules_action_selected(),
+        i18n::modules_item_not_loaded(),
+        i18n::modules_tab_error_suffix(),
+        i18n::modules_tab_disabled_suffix(),
+        i18n::modules_tab_loading_suffix(),
+        i18n::modules_loading(),
+        i18n::modules_disabled(),
+        i18n::modules_failed_prefix(),
+        i18n::modules_no_items(),
+        i18n::modules_no_match(),
+        i18n::modules_request_spawn_failed(),
+        i18n::modules_invalid_items_response(),
+        i18n::modules_stale_fallback(),
+        i18n::action_dialog_title(),
+        i18n::action_dialog_fields(),
+        i18n::action_dialog_required(),
+        i18n::action_dialog_no_fields(),
+        i18n::action_dialog_text_placeholder(),
+        i18n::action_dialog_duration_placeholder(),
+        i18n::action_dialog_no_selection(),
+        i18n::action_dialog_no_value(),
+        i18n::action_dialog_payload_preview(),
+        i18n::action_dialog_invalid_payload(),
+        i18n::action_dialog_preview(),
+        i18n::action_dialog_confirm(),
+        i18n::action_dialog_cancel(),
+        i18n::action_dialog_close(),
+        i18n::action_dialog_submitting(),
+        i18n::action_dialog_done(),
+        i18n::action_dialog_failed(),
+        i18n::action_dialog_cancelled(),
+        i18n::action_dialog_unknown_field(),
+        i18n::action_dialog_not_text_field(),
+        i18n::action_dialog_not_select_field(),
+        i18n::action_dialog_option_out_of_range(),
+        i18n::action_dialog_field_required(),
+        i18n::action_dialog_invalid_duration(),
+        i18n::action_dialog_invalid_selection(),
+        i18n::action_dialog_queued(),
+        i18n::action_dialog_skipped(),
+        i18n::action_dialog_action_failed(),
+        i18n::action_dialog_invalid_result(),
+        i18n::action_dialog_missing_result(),
+        i18n::action_dialog_action_not_found(),
     ];
     for value in strings {
         assert!(
@@ -106,7 +106,7 @@ fn module_page_strings_are_english() {
             "v1 UI string must be English: {value:?}"
         );
     }
-    assert_eq!(i18n::MODULES_RUN_AGENT, "Run agent");
+    assert_eq!(i18n::modules_run_agent(), "Run agent");
 }
 
 /// T73 / spec §12: ready, error, disabled and loading tabs render headlessly and differ.
@@ -145,19 +145,13 @@ fn module_view_renders_states_groups_actions_and_filters_headlessly() {
     assert!(filtered.items().is_empty());
 }
 
-fn start_daemon(
-    env: &SandboxEnv,
-    scenario: &str,
-) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
+fn start_daemon(env: &SandboxEnv) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
     let socket_path = env.socket_file();
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
         db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path(scenario).to_string_lossy().into_owned(),
-        ],
+        pi_bin: Some(console_binary_path().expect("fake-console binary")),
+        pi_extra_args: Vec::new(),
     };
     let handle = std::thread::spawn(move || hive_daemon::run(options));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -191,7 +185,7 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
 #[test]
 fn app_modules_tab_and_run_agent_flow() {
     let env = SandboxEnv::new();
-    let (socket_path, handle) = start_daemon(&env, "basic_run");
+    let (socket_path, handle) = start_daemon(&env);
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
@@ -275,13 +269,12 @@ fn app_modules_tab_and_run_agent_flow() {
 
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
+    let _ = app.update(Message::BeginAddProject);
+    let _ = app.update(Message::FolderPickerNavigate(project_path.clone()));
+    let _ = app.update(Message::FolderPickerConfirm);
     assert_eq!(app.selected_project(), Some(project_path.as_path()));
     assert!(
-        app.status().is_none() || app.status() == Some(hive_ui::i18n::MODULES_NO_ACTIVE_PROJECT),
+        app.status().is_none() || app.status() == Some(hive_ui::i18n::modules_no_active_project()),
         "projects.add failed: {:?}",
         app.status()
     );
@@ -300,16 +293,14 @@ fn app_modules_tab_and_run_agent_flow() {
     assert_eq!(sessions[0].project_path, project_path);
     let session_id = sessions[0].id.clone();
 
-    let settled = pump_until(&mut app, Duration::from_secs(10), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .is_some_and(|tab| tab.state.is_terminal())
+    let attached = pump_until(&mut app, Duration::from_secs(10), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
     });
     assert!(
-        settled,
-        "prompted session did not settle; status={:?}, tabs={:?}",
+        attached,
+        "agent session console did not attach; status={:?}, tabs={:?}",
         app.status(),
         app.session_tabs().tabs()
     );

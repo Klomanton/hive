@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Automated v1 demo scenario (spec §17.1): install sanity, project, session,
-# agent question, stop, history/resume, demo module action, pipeline, shell, bar.
+# console input, stop, history/resume, demo module action, console sessions, shell, bar.
 #
 # Every phase runs in its own hermetic temp sandbox (HIVE_* + HOME + XDG_*)
-# against a real hived, hive-cli and fake-pi. The IPC setup/assertions use an
+# against a real hived, hive-cli and fake-console. The IPC setup/assertions use an
 # embedded python3 JSONL unix-socket client (hive-cli has no create/abort/answer
 # commands). Pipeline and terminal checks run the existing focused cargo tests.
 # GUI window interactions (Iced window, desktop notifications, Omarchy bar
@@ -18,37 +18,33 @@ usage() {
 usage: scripts/demo-scenario.sh [options]
 
 Run the v1.0 demo scenario end-to-end in hermetic temporary sandboxes with
-fake-pi and print a PASS/FAIL line per step plus a final `RESULT: PASS|FAIL`.
+fake-console and print a PASS/FAIL line per step plus a final `RESULT: PASS|FAIL`.
 
 phases (spec §17.1, §3 UC-1..UC-9):
   1. install/binaries sanity: `hived --version` and `hive-cli --version`
-     print 0.1.0; `hive-cli doctor --json` in a fresh sandbox reports
+     print 0.2.0; `hive-cli doctor --json` in a fresh sandbox reports
      ok=true with 0 failed checks
-  2. daemon + project + session (UC-1/UC-2, scenario basic_run):
+  2. daemon + project + session (UC-1/UC-2, console fake-console):
      projects.add, sessions.create, sessions.created event,
-     session.state reaching done, session.message assistant text,
+     session.state reaching running, sessions.terminal banner snapshot,
      sessions.messages, `hive-cli sessions --json`, `hive-cli status --json`
      showing the daemon running, sessions.close
   3. bar/status (UC-8/§11): status.json in the sandbox state dir with
      daemon.pid, numeric counts (running/waiting/error/queued) and the
      session; `hive-cli focus <session_id>` writes the focus file
-  4. agent question (UC-4, scenario ask_user): session.ui_request and
-     waiting_user, sessions.ui_response with the confirm answer shape,
-     session returns to running and settles to done
+  4. console input (UC-4): sessions.input base64 bytes, echo appears in
+     sessions.terminal, ephemeral session.output event, sessions.abort
   5. stop (UC-2, scenario slow_stream): wait for running, sessions.abort,
      session.state stopped
-  6. history and resume (UC-7, scenario session_history): sessions.close,
-     sessions.list keeps the history row, sessions.resume brings it back
-     idle with the messages reloaded and no duplicate row
+  6. history and resume (UC-7): sessions.close, sessions.list keeps the
+     history row, sessions.resume brings it back running with no duplicate row
   7. demo module item -> action (UC-5): modules.list includes demo,
      modules.items returns 20 items, modules.item returns 3 actions,
      modules.act dry_run=true returns a preview/audit proposed without
      performing it, modules.act dry_run=false is done with an audit row,
      and demo-error fails gracefully
-  8. pipeline (UC-6): focused cargo tests
-     `cargo test -q -p hive-pi --test pipeline_inside`,
-     `cargo test -q -p hive-daemon --test orchestrator` and
-     `cargo test -q -p hive-ui --test pipeline_view`
+  8. console sessions (UC-2/UC-4): focused cargo test
+     `cargo test -q -p hive-daemon --test console_e2e`
   9. shell tab (UC-9): `cargo test -q -p hive-term --test terminal
      echo_pwd_prints_project_path`
  10. shutdown: daemons stopped with hive-cli down (daemon.shutdown), final
@@ -61,7 +57,7 @@ options:
 
 environment:
   HIVE_DEMO_NO_BUILD=1   do not run cargo build; require existing binaries
-  HIVE_BIN_DIR=<dir>     directory containing hived, hive-cli and fake-pi
+  HIVE_BIN_DIR=<dir>     directory containing hived, hive-cli and fake-console
                          (default: ${CARGO_TARGET_DIR:-target}/debug)
   CARGO_TARGET_DIR=<dir> cargo target directory used to locate debug binaries
 
@@ -71,7 +67,7 @@ requirements:
   a temporary directory); the cleanup trap kills leftover daemons and removes
   the temp directory; nothing is written outside the sandbox.
 
-scenarios: fake-pi fixtures basic_run, ask_user, slow_stream, session_history.
+scenarios: fake-console (scenario labels kept for fixture validation only).
 note: GUI window interactions (Iced window, desktop notifications, Omarchy bar
 rendering) remain a manual check (README/demo) because this script is headless.
 The final line is `RESULT: PASS` (exit 0) or `RESULT: FAIL` (exit 1).
@@ -104,8 +100,8 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ "${HIVE_DEMO_NO_BUILD:-0}" != "1" ] && [ -z "${HIVE_BIN_DIR:-}" ]; then
-    echo "== building hived, hive-cli and fake-pi =="
-    cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi
+    echo "== building hived, hive-cli and fake-console =="
+    cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console
 fi
 
 if [ -n "${HIVE_BIN_DIR:-}" ]; then
@@ -115,17 +111,17 @@ else
 fi
 if [ ! -d "$BIN_DIR" ]; then
     echo "demo-scenario: binary directory not found: $BIN_DIR" >&2
-    echo "demo-scenario: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi" >&2
+    echo "demo-scenario: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console" >&2
     exit 1
 fi
 BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
 HIVED_BIN="$BIN_DIR/hived"
 HIVE_CLI="$BIN_DIR/hive-cli"
-FAKE_PI_BIN="$BIN_DIR/fake-pi"
-for binary in "$HIVED_BIN" "$HIVE_CLI" "$FAKE_PI_BIN"; do
+FAKE_CONSOLE_BIN="$BIN_DIR/fake-console"
+for binary in "$HIVED_BIN" "$HIVE_CLI" "$FAKE_CONSOLE_BIN"; do
     if [ ! -x "$binary" ]; then
         echo "demo-scenario: missing executable $binary" >&2
-        echo "demo-scenario: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi" >&2
+        echo "demo-scenario: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console" >&2
         exit 1
     fi
 done
@@ -232,7 +228,7 @@ create_sandbox() {
     export XDG_STATE_HOME="$HOME/.local/state"
     export XDG_CACHE_HOME="$HOME/.cache"
     export XDG_RUNTIME_DIR="$root/run"
-    export FAKE_PI_SESSION_FILE="$root/data/fake-pi-session.jsonl"
+    export FAKE_PI_SESSION_FILE="$root/data/fake-console-session.jsonl"
 }
 
 write_config() {
@@ -248,8 +244,7 @@ write_config() {
         printf 'default_model = "fake/model"\n'
         printf 'default_thinking = "high"\n'
         printf '\n[pi]\n'
-        printf 'binary = "%s"\n' "$FAKE_PI_BIN"
-        printf 'extra_args = ["--scenario", "%s"]\n' "$scenario_file"
+        printf 'binary = "%s"\n' "$FAKE_CONSOLE_BIN"
         printf '\n[notifications]\n'
         printf 'enabled = false\n'
         printf '\n[bar]\n'
@@ -360,7 +355,7 @@ run_cargo_check() {
     local log="$CURRENT_PHASE_ROOT/cargo-test.log"
     env \
         -u HIVE_CONFIG_DIR -u HIVE_DATA_DIR -u HIVE_STATE_DIR -u HIVE_RUNTIME_DIR \
-        -u FAKE_PI_SESSION_FILE \
+        -u FAKE_CONSOLE_ARGV_FILE \
         -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR \
         HOME="$ORIG_HOME" \
         "$@" >"$log" 2>&1
@@ -378,6 +373,7 @@ run_cargo_check() {
 # Embedded python3 JSONL unix-socket client and phase drivers.
 # ---------------------------------------------------------------------------
 cat >"$DEMO_CLIENT" <<'PY'
+import base64
 import json
 import os
 import socket
@@ -464,7 +460,7 @@ class Client:
             "hello",
             {
                 "client": "demo-scenario.sh",
-                "version": "0.1.0",
+                "version": "0.2.0",
                 "protocol": PROTOCOL_VERSION,
             },
         )
@@ -494,6 +490,30 @@ def message_text(content):
                     parts.append(text)
         return "".join(parts)
     return ""
+
+
+def terminal_data(value):
+    if not isinstance(value, dict):
+        return b""
+    raw = value.get("data")
+    if not isinstance(raw, str):
+        return b""
+    try:
+        return base64.b64decode(raw)
+    except Exception:
+        return b""
+
+
+def wait_for_terminal_contains(client, session_id, needle, timeout=WAIT_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    last = b""
+    while time.monotonic() < deadline:
+        snapshot = client.request("sessions.terminal", {"session_id": session_id})
+        last = terminal_data(snapshot)
+        if needle.encode("utf-8") in last:
+            return snapshot, last
+        time.sleep(0.02)
+    return None, last
 
 
 def items_array(value):
@@ -584,6 +604,7 @@ def phase2(socket_path, project_dir, session_file):
                 "project": project_dir,
                 "model": "fake/model",
                 "thinking": "high",
+                "name": "demo console",
                 "initial_prompt": "Say hello",
             },
         )
@@ -596,10 +617,8 @@ def phase2(socket_path, project_dir, session_file):
 
         saw_created = False
         saw_running = False
-        saw_done = False
-        assistant_text = ""
         deadline = time.monotonic() + WAIT_TIMEOUT
-        while time.monotonic() < deadline and not saw_done:
+        while time.monotonic() < deadline and not (saw_created and saw_running):
             remaining = max(0.05, deadline - time.monotonic())
             try:
                 event = events.read_event(timeout=remaining)
@@ -612,39 +631,43 @@ def phase2(socket_path, project_dir, session_file):
                 if isinstance(session, dict) and session.get("id") == session_id:
                     saw_created = True
             elif name == "session.state" and isinstance(data, dict) and data.get("session_id") == session_id:
-                state = data.get("state")
-                if state == "running":
+                if data.get("state") == "running":
                     saw_running = True
-                if state == "done":
-                    saw_done = True
-            elif name == "session.message" and isinstance(data, dict) and data.get("session_id") == session_id:
-                message = data.get("message") or {}
-                if isinstance(message, dict):
-                    text = message_text(message.get("content"))
-                    if text:
-                        assistant_text = text
         check(saw_created, "sessions.created event received for the session")
         check(saw_running, "session.state event reached running")
-        check(saw_done, "session.state event reached done")
+
+        snapshot, data = wait_for_terminal_contains(control, session_id, "FAKE-CONSOLE READY")
         check(
-            "Hello, world" in assistant_text,
-            "session.message delivered assistant text 'Hello, world'",
-            "session.message assistant text was %r" % (assistant_text,),
+            snapshot is not None and snapshot.get("alive") is True,
+            "sessions.terminal returns the live console snapshot with fake-console banner",
+            "terminal snapshot = %r data=%r" % (snapshot, data[:200]),
         )
+        if snapshot is not None:
+            check(
+                snapshot.get("cols") == 200 and snapshot.get("rows") == 50,
+                "sessions.terminal reports default 200x50 console size",
+                "terminal size = %r x %r" % (snapshot.get("cols"), snapshot.get("rows")),
+            )
+            check(
+                b"\x1b[" in data,
+                "session.output / terminal data keeps raw ANSI bytes",
+                "terminal data has no ANSI escape: %r" % (data[:200],),
+            )
 
         messages = control.request("sessions.messages", {"session_id": session_id})
         message_list = messages.get("messages") if isinstance(messages, dict) else None
         check(
-            isinstance(message_list, list),
-            "sessions.messages returned a messages array (%d entries)"
-            % (len(message_list) if isinstance(message_list, list) else 0),
+            isinstance(message_list, list) and len(message_list) == 0,
+            "sessions.messages returns an empty array in console mode",
             "sessions.messages returned %r" % (messages,),
         )
 
         closed = control.request(
-            "sessions.close", {"session_id": session_id, "kill_process": False}
+            "sessions.close", {"session_id": session_id, "kill_process": True}
         )
-        check(closed == {}, "sessions.close closed the session cleanly", "sessions.close returned %r" % (closed,))
+        check(closed == {}, "sessions.close closed the console session cleanly", "sessions.close returned %r" % (closed,))
+        item = wait_for_state(control, session_id, "stopped")
+        check(item is not None, "closed console session reaches stopped")
     finally:
         control.close()
         events.close()
@@ -669,8 +692,8 @@ def phase3(socket_path, project_dir, session_file, status_file, daemon_pid_arg):
             check(False, "sessions.create returned a session id", "sessions.create returned %r" % (created,))
             return 1
         write_session_id(session_file, session_id)
-        item = wait_for_state(control, session_id, "done")
-        check(item is not None, "session reached done for bar status")
+        item = wait_for_state(control, session_id, "running")
+        check(item is not None, "session reached running for bar status")
 
         deadline = time.monotonic() + WAIT_TIMEOUT
         status = None
@@ -687,7 +710,7 @@ def phase3(socket_path, project_dir, session_file, status_file, daemon_pid_arg):
                     has_session = isinstance(sessions, list) and any(
                         isinstance(session, dict)
                         and session.get("id") == session_id
-                        and session.get("state") == "done"
+                        and session.get("state") == "running"
                         for session in sessions
                     )
                     if (
@@ -727,12 +750,12 @@ def phase3(socket_path, project_dir, session_file, status_file, daemon_pid_arg):
         found = any(
             isinstance(session, dict)
             and session.get("id") == session_id
-            and session.get("state") == "done"
+            and session.get("state") == "running"
             for session in sessions
         )
         check(
             found,
-            "status.json sessions includes the session in state done",
+            "status.json sessions includes the session in state running",
             "status.json sessions missing %s: %r" % (session_id, sessions),
         )
     finally:
@@ -761,85 +784,53 @@ def phase4(socket_path, project_dir, session_file):
             check(False, "sessions.create returned a session id", "sessions.create returned %r" % (created,))
             return 1
         write_session_id(session_file, session_id)
+        item = wait_for_state(control, session_id, "running")
+        check(item is not None, "console session reached running")
 
-        saw_waiting = False
-        request = None
-        deadline = time.monotonic() + WAIT_TIMEOUT
-        while time.monotonic() < deadline and request is None:
+        payload = base64.b64encode(b"hello\r").decode("ascii")
+        sent = control.request(
+            "sessions.input", {"session_id": session_id, "data": payload}
+        )
+        check(sent == {}, "sessions.input wrote base64 bytes to the console PTY")
+
+        snapshot, data = wait_for_terminal_contains(control, session_id, "echo:hello")
+        check(
+            snapshot is not None,
+            "console output contains echo:hello after sessions.input",
+            "terminal data = %r" % (data[-200:],),
+        )
+
+        saw_output_event = False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not saw_output_event:
             remaining = max(0.05, deadline - time.monotonic())
             try:
                 event = events.read_event(timeout=remaining)
             except (socket.timeout, TimeoutError):
                 break
-            name = event.get("event")
-            data = event.get("data") or {}
-            if not isinstance(data, dict) or data.get("session_id") != session_id:
+            if event.get("event") != "session.output":
                 continue
-            if name == "session.state" and data.get("state") == "waiting_user":
-                saw_waiting = True
-            if name == "session.ui_request":
-                candidate = data.get("request")
-                if isinstance(candidate, dict):
-                    request = candidate
-        check(saw_waiting, "session.state reached waiting_user")
-        check(
-            isinstance(request, dict)
-            and request.get("id") == "ui-1"
-            and request.get("method") == "confirm",
-            "session.ui_request received (confirm ui-1)",
-            "session.ui_request was %r" % (request,),
-        )
-        if not isinstance(request, dict) or request.get("id") != "ui-1":
-            return 1
-
-        answered = control.request(
-            "sessions.ui_response",
-            {
-                "session_id": session_id,
-                "request_id": "ui-1",
-                "answer": {"confirmed": False},
-            },
-        )
-        check(answered == {}, "sessions.ui_response accepted confirm answer")
-
-        saw_running_again = False
-        saw_done = False
-        deadline = time.monotonic() + WAIT_TIMEOUT
-        while time.monotonic() < deadline and not saw_done:
-            remaining = max(0.05, deadline - time.monotonic())
+            event_data = event.get("data") or {}
+            if not isinstance(event_data, dict) or event_data.get("session_id") != session_id:
+                continue
+            if event.get("seq") is not None:
+                continue
             try:
-                event = events.read_event(timeout=remaining)
-            except (socket.timeout, TimeoutError):
-                break
-            if event.get("event") != "session.state":
-                continue
-            data = event.get("data") or {}
-            if not isinstance(data, dict) or data.get("session_id") != session_id:
-                continue
-            state = data.get("state")
-            if state == "running":
-                saw_running_again = True
-            if state == "done":
-                saw_done = True
-        check(saw_running_again, "session returned to running after the answer")
-        check(saw_done, "session settled to done after the answer")
+                chunk = base64.b64decode(event_data.get("data", ""))
+            except Exception:
+                chunk = b""
+            if b"echo:hello" in chunk or b"FAKE-CONSOLE READY" in chunk:
+                saw_output_event = True
+        check(saw_output_event, "ephemeral session.output event delivered raw output")
 
-        listed = control.request("sessions.list", {"project": project_dir})
-        row = None
-        if isinstance(listed, list):
-            row = next(
-                (
-                    item
-                    for item in listed
-                    if isinstance(item, dict) and item.get("id") == session_id
-                ),
-                None,
-            )
+        aborted = control.request("sessions.abort", {"session_id": session_id})
         check(
-            row is not None and row.get("state") == "done",
-            "sessions.list reports the answered session as done",
-            "sessions.list row = %r" % (row,),
+            isinstance(aborted, dict) and aborted.get("state") == "stopped",
+            "sessions.abort stopped the console session",
+            "sessions.abort returned %r" % (aborted,),
         )
+        item = wait_for_state(control, session_id, "stopped")
+        check(item is not None, "sessions.list reports the aborted session as stopped")
     finally:
         control.close()
         events.close()
@@ -889,7 +880,10 @@ def phase5(socket_path, project_dir):
             return 1
 
         aborted = control.request("sessions.abort", {"session_id": session_id})
-        check(aborted == {}, "sessions.abort accepted for the running session")
+        check(
+            isinstance(aborted, dict) and aborted.get("state") == "stopped",
+            "sessions.abort accepted for the running session and returned stopped",
+        )
 
         item, _snapshot = snapshot_session(control, session_id)
         check(
@@ -941,26 +935,18 @@ def phase6(socket_path, project_dir, session_file):
             return 1
         write_session_id(session_file, session_id)
 
-        item = wait_for_state(control, session_id, "done")
-        check(item is not None, "history session reached done")
-
+        item = wait_for_state(control, session_id, "running")
+        check(item is not None, "history session reached running")
         messages = control.request("sessions.messages", {"session_id": session_id})
         loaded = messages.get("messages") if isinstance(messages, dict) else None
         check(
-            isinstance(loaded, list) and len(loaded) == 2,
-            "sessions.messages loaded 2 history messages",
+            isinstance(loaded, list) and len(loaded) == 0,
+            "sessions.messages returns empty messages in console mode",
             "sessions.messages returned %r" % (messages,),
         )
-        if isinstance(loaded, list) and len(loaded) == 2:
-            assistant = loaded[1].get("content") if isinstance(loaded[1], dict) else None
-            check(
-                message_text(assistant) == "Hi there",
-                "history messages contain the assistant reply 'Hi there'",
-                "history messages = %r" % (loaded,),
-            )
 
         closed = control.request(
-            "sessions.close", {"session_id": session_id, "kill_process": False}
+            "sessions.close", {"session_id": session_id, "kill_process": True}
         )
         check(closed == {}, "sessions.close kept the history row")
 
@@ -972,7 +958,7 @@ def phase6(socket_path, project_dir, session_file):
             if isinstance(row, dict) and row.get("id") == session_id
         ]
         check(
-            len(matching) == 1 and matching[0].get("state") == "done",
+            len(matching) == 1 and matching[0].get("state") == "stopped",
             "sessions.list still lists the closed session in history",
             "sessions.list = %r" % (listed,),
         )
@@ -983,8 +969,8 @@ def phase6(socket_path, project_dir, session_file):
             "sessions.resume returned the same session",
             "sessions.resume returned %r" % (resumed,),
         )
-        resumed_item = wait_for_state(control, session_id, "idle")
-        check(resumed_item is not None, "resumed session reached idle")
+        resumed_item = wait_for_state(control, session_id, "running")
+        check(resumed_item is not None, "resumed session reached running")
 
         listed = control.request("sessions.list", {})
         rows = listed if isinstance(listed, list) else []
@@ -1002,9 +988,10 @@ def phase6(socket_path, project_dir, session_file):
         reloaded = messages.get("messages") if isinstance(messages, dict) else None
         check(
             reloaded == loaded,
-            "sessions.messages reloaded the history after resume",
+            "sessions.messages stays empty after resume",
             "messages after resume = %r" % (messages,),
         )
+        control.request("sessions.close", {"session_id": session_id, "kill_process": True})
     finally:
         control.close()
     return 0 if failures == 0 else 1
@@ -1185,7 +1172,7 @@ def phase7(socket_path, project_dir, db_path):
         )
         snapshot = control.request("state.snapshot", {})
         check(
-            isinstance(snapshot, dict) and snapshot.get("daemon_version") == "0.1.0",
+            isinstance(snapshot, dict) and snapshot.get("daemon_version") == "0.2.0",
             "daemon still answers state.snapshot after module failure",
             "state.snapshot = %r" % (snapshot,),
         )
@@ -1257,8 +1244,8 @@ def check_sessions(json_path, session_id):
     )
     if row is not None:
         check(
-            row.get("state") == "done",
-            "hive-cli sessions --json shows the closed session state done",
+            row.get("state") == "stopped",
+            "hive-cli sessions --json shows the closed console session state stopped",
             "hive-cli sessions --json state = %r" % (row.get("state"),),
         )
     return 0 if failures == 0 else 1
@@ -1276,8 +1263,8 @@ def check_cli_status(json_path):
     check(
         isinstance(daemon, dict)
         and daemon.get("running") is True
-        and daemon.get("version") == "0.1.0",
-        "hive-cli status --json shows the daemon running with version 0.1.0",
+        and daemon.get("version") == "0.2.0",
+        "hive-cli status --json shows the daemon running with version 0.2.0",
         "hive-cli status --json daemon = %r" % (daemon,),
     )
     check(
@@ -1328,15 +1315,15 @@ phase_1() {
     echo
     echo "== Phase 1: install/binaries sanity =="
     local version
-    if version=$("$HIVED_BIN" --version 2>&1) && [ "$version" = "hived 0.1.0" ]; then
-        step_pass "hived --version prints hived 0.1.0"
+    if version=$("$HIVED_BIN" --version 2>&1) && [ "$version" = "hived 0.2.0" ]; then
+        step_pass "hived --version prints hived 0.2.0"
     else
-        step_fail "hived --version: expected 'hived 0.1.0', got '${version:-}'"
+        step_fail "hived --version: expected 'hived 0.2.0', got '${version:-}'"
     fi
-    if version=$("$HIVE_CLI" --version 2>&1) && [ "$version" = "hive-cli 0.1.0" ]; then
-        step_pass "hive-cli --version prints hive-cli 0.1.0"
+    if version=$("$HIVE_CLI" --version 2>&1) && [ "$version" = "hive-cli 0.2.0" ]; then
+        step_pass "hive-cli --version prints hive-cli 0.2.0"
     else
-        step_fail "hive-cli --version: expected 'hive-cli 0.1.0', got '${version:-}'"
+        step_fail "hive-cli --version: expected 'hive-cli 0.2.0', got '${version:-}'"
     fi
 
     create_sandbox p1-install
@@ -1472,10 +1459,10 @@ phase_3() {
 
 phase_4() {
     echo
-    echo "== Phase 4: agent question (UC-4, ask_user) =="
+    echo "== Phase 4: console input (UC-4, console fake-console) =="
     create_sandbox p4-question
     write_config ask_user || {
-        step_fail "cannot write sandbox config for agent question phase"
+        step_fail "cannot write sandbox config for console input phase"
         return 1
     }
     if ! start_daemon "phase 4"; then
@@ -1564,14 +1551,10 @@ phase_7() {
 
 phase_8() {
     echo
-    echo "== Phase 8: pipeline (UC-6) =="
-    create_sandbox p8-pipeline
-    run_cargo_check "pipeline inside pi (hive-pi pipeline_inside)" \
-        cargo test -q -p hive-pi --test pipeline_inside || true
-    run_cargo_check "pipeline orchestration (hive-daemon orchestrator)" \
-        cargo test -q -p hive-daemon --test orchestrator || true
-    run_cargo_check "pipeline UI view (hive-ui pipeline_view)" \
-        cargo test -q -p hive-ui --test pipeline_view || true
+    echo "== Phase 8: console sessions (UC-2/UC-4) =="
+    create_sandbox p8-console
+    run_cargo_check "console sessions (hive-daemon console_e2e)" \
+        cargo test -q -p hive-daemon --test console_e2e || true
     return 0
 }
 

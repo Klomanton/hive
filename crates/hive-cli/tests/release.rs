@@ -72,17 +72,70 @@ fn adr_directory_has_at_least_one_record() {
     );
 }
 
+/// Reads the workspace version from the `[workspace.package]` section of the repo `Cargo.toml`.
+fn workspace_version(cargo_toml: &str) -> String {
+    let mut in_workspace_package = false;
+    for line in cargo_toml.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_workspace_package = line == "[workspace.package]";
+            continue;
+        }
+        if !in_workspace_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("version") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                let value = value.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return value.to_string();
+                }
+            }
+        }
+    }
+    panic!("Cargo.toml must define `version` in [workspace.package]");
+}
+
 #[test]
 fn changelog_mentions_release_version_and_date() {
+    let version = workspace_version(&read_repo_file("Cargo.toml"));
     let changelog = read_repo_file("CHANGELOG.md");
+    let heading_prefix = format!("## [{version}] - ");
+    let date = changelog
+        .lines()
+        .filter_map(|line| line.strip_prefix(&heading_prefix))
+        .map(str::trim)
+        .next()
+        .unwrap_or_else(|| {
+            panic!("CHANGELOG must contain a dated release heading `## [{version}] - YYYY-MM-DD`")
+        });
     assert!(
-        changelog.contains("0.1.0") || changelog.contains("[Unreleased]"),
-        "CHANGELOG must mention version 0.1.0 or [Unreleased]"
+        is_iso_date(date),
+        "CHANGELOG release heading for {version} must use a YYYY-MM-DD date, got `{date}`"
     );
+    let link = format!("[{version}]: https://github.com/Klomanton/hive/releases/tag/v{version}");
     assert!(
-        changelog.contains("202") || changelog.contains("v0.1.0"),
-        "CHANGELOG must contain a date or tag"
+        changelog.lines().any(|line| line.trim() == link),
+        "CHANGELOG must contain the release link reference `{link}`"
     );
+}
+
+/// Returns true for a `YYYY-MM-DD` date with an in-range month and day.
+fn is_iso_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let month: u32 = date[5..7].parse().unwrap_or(0);
+    let day: u32 = date[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
 #[test]

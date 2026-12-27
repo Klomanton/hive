@@ -1,5 +1,10 @@
 # hive — план разработки
 
+> **Historical plan note:** this is the original v1 implementation plan. The RPC/chat/dialog/pipeline
+> items (T3, T12, T18, T19 and the `hive-pi` crate) were later removed in favor of console-only
+> sessions; see ADR 0014 and `docs/architecture.md` for the current design.
+
+
 Десктоп-воркспейс для агентов pi: проекты из `~/work`, сессии агентов (живут без окна), история,
 уведомления, статусы подписок, пайплайны planner → coder → reviewer, вкладка shell,
 чтение/запись в Nexus и Trello с подтверждением.

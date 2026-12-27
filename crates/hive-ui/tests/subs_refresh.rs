@@ -338,7 +338,7 @@ fn refresh_subs_error_shows_readable_status_without_panic() {
         "status must be one line: {status:?}"
     );
     assert!(
-        status.contains(hive_ui::i18n::REQUEST_FAILED),
+        status.contains(hive_ui::i18n::request_failed()),
         "unexpected status: {status:?}"
     );
     {

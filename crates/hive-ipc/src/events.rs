@@ -8,13 +8,9 @@ pub mod event_names {
     pub const SESSIONS_CREATED: &str = "sessions.created";
     pub const SESSIONS_UPDATED: &str = "sessions.updated";
     pub const SESSIONS_REMOVED: &str = "sessions.removed";
-    pub const SESSION_MESSAGE: &str = "session.message";
-    pub const SESSION_DELTA: &str = "session.delta";
-    pub const SESSION_TOOL: &str = "session.tool";
+    pub const SESSION_OUTPUT: &str = "session.output";
     pub const SESSION_STATE: &str = "session.state";
     pub const SESSION_QUEUE: &str = "session.queue";
-    pub const SESSION_STATS: &str = "session.stats";
-    pub const SESSION_UI_REQUEST: &str = "session.ui_request";
     pub const MODULES_ITEMS_UPDATED: &str = "modules.items_updated";
     pub const MODULES_STATE: &str = "modules.state";
     pub const SUBS_CHANGED: &str = "subs.changed";
@@ -25,13 +21,9 @@ pub mod event_names {
         SESSIONS_CREATED,
         SESSIONS_UPDATED,
         SESSIONS_REMOVED,
-        SESSION_MESSAGE,
-        SESSION_DELTA,
-        SESSION_TOOL,
+        SESSION_OUTPUT,
         SESSION_STATE,
         SESSION_QUEUE,
-        SESSION_STATS,
-        SESSION_UI_REQUEST,
         MODULES_ITEMS_UPDATED,
         MODULES_STATE,
         SUBS_CHANGED,

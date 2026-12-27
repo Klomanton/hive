@@ -9,6 +9,7 @@ description = "hive JSONL protocol between the daemon and its clients"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

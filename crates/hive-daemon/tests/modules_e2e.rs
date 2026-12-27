@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hive_daemon::DaemonError;
 use hive_ipc::{decode_line, encode_line, Request, Response, PROTOCOL_VERSION};
 use hive_store::{ModuleActionStatus, Store};
-use hive_testkit::{binary_path, repo_root, scenario_path, SandboxEnv};
+use hive_testkit::{console_binary_path, repo_root, SandboxEnv};
 use serde_json::{json, Value};
 
 struct TestConn {
@@ -96,11 +96,8 @@ fn start_daemon() -> (
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
         db_path: Some(db_path.clone()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path("basic_run").to_string_lossy().into_owned(),
-        ],
+        pi_bin: Some(console_binary_path().expect("fake-console binary")),
+        pi_extra_args: Vec::new(),
     };
 
     let handle = std::thread::spawn(move || hive_daemon::run(options));
@@ -389,7 +386,6 @@ fn kernel_does_not_branch_on_demo_module_id() {
     let root = repo_root();
     for relative in [
         "crates/hive-core/src",
-        "crates/hive-pi/src",
         "crates/hive-ipc/src",
         "crates/hive-store/src",
     ] {

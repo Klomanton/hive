@@ -1,5 +1,23 @@
 # hive — v1.1
 
+> **Note:** this v1.1 plan predates the console-only session mode (ADR 0014). References to
+> RPC/fake-pi, native chat UI/images and pipeline orchestration need to be re-scoped against the
+> current console architecture before starting these tasks.
+
+Re-scope against ADR 0014 before starting:
+
+- **T25 (doctor)** — doctor done; daemon-crash interrupted marking + resume recovery UI still
+  open.
+- **T26 (performance and memory)** — native chat history virtualization (`chat_virtual.rs`,
+  10 sessions × 500 messages) no longer exists in console mode; needs re-scoping.
+- **T27 (tests and CI)** — `scripts/soak.sh` and the acceptance scripts already exist (soak and CI
+  partially done).
+- **T30 and T34** — refer to `fake-pi` / `pi --mode rpc` sessions / chat image blocks — need
+  console equivalents.
+- **T31 (worktree lifecycle), T32, T33 (attachments service and preview UI)** — unaffected.
+- **T75–T77 (Nexus/Trello modules and their UI)** — unaffected.
+
+
 Продолжение `docs/plan.md` (v1 = M0–M6, задачи T1–T24). Нумерация задач продолжается.
 
 Решения владельца (14.12.2026):

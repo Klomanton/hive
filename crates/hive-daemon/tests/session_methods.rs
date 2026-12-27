@@ -1,168 +1,36 @@
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+//! Protocol and session method tests for the console daemon.
 
-use hive_daemon::DaemonError;
-use hive_ipc::{decode_line, encode_line, ErrorCode, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::{binary_path, scenario_path, SandboxEnv};
+mod common;
+
+use common::*;
+use hive_ipc::{decode_line, encode_line, ErrorCode, Request, Response};
+use hive_testkit::SandboxEnv;
 use serde_json::{json, Value};
-
-struct TestConn {
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
-    next_id: u64,
-}
-
-impl TestConn {
-    fn connect(socket_path: &Path) -> Self {
-        let stream = UnixStream::connect(socket_path).expect("connect to daemon socket");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("set write timeout");
-        let writer = stream.try_clone().expect("clone socket");
-        Self {
-            writer,
-            reader: BufReader::new(stream),
-            next_id: 0,
-        }
-    }
-
-    fn send_raw(&mut self, line: &str) {
-        self.writer
-            .write_all(line.as_bytes())
-            .expect("write raw line");
-        self.writer.flush().expect("flush raw line");
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Response {
-        self.next_id += 1;
-        let request = Request::new(format!("req-{}", self.next_id), method, params);
-        let line = encode_line(&request).expect("encode request");
-        self.send_raw(&line);
-        self.read_response()
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let response = self.call(method, params);
-        assert!(response.is_ok(), "`{method}` failed: {:?}", response.error);
-        response.result.unwrap_or(Value::Null)
-    }
-
-    fn hello(&mut self) -> Value {
-        self.call_ok(
-            "hello",
-            json!({
-                "client": "hive-session-methods-test",
-                "version": "0.1.0",
-                "protocol": PROTOCOL_VERSION,
-            }),
-        )
-    }
-
-    fn read_response(&mut self) -> Response {
-        loop {
-            let mut line = String::new();
-            let read = self
-                .reader
-                .read_line(&mut line)
-                .expect("read response line");
-            assert!(
-                read > 0,
-                "daemon closed the connection while a response was expected"
-            );
-            if line.trim().is_empty() {
-                continue;
-            }
-            return decode_line(&line).expect("decode response");
-        }
-    }
-}
-
-fn start_daemon() -> (SandboxEnv, PathBuf, JoinHandle<Result<(), DaemonError>>) {
-    let env = SandboxEnv::new();
-    let socket_path = env.socket_file();
-    let options = hive_daemon::DaemonOptions {
-        socket_path: Some(socket_path.clone()),
-        db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path("basic_run").to_string_lossy().into_owned(),
-        ],
-    };
-
-    let handle = std::thread::spawn(move || hive_daemon::run(options));
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        socket_path.exists(),
-        "hived did not create {}",
-        socket_path.display()
-    );
-    (env, socket_path, handle)
-}
-
-fn stop_daemon(mut conn: TestConn, handle: JoinHandle<Result<(), DaemonError>>) {
-    let request = Request::new("shutdown-1", "daemon.shutdown", json!({}));
-    let line = encode_line(&request).expect("encode shutdown");
-    conn.send_raw(&line);
-
-    // The daemon may close the connection before its async writer flushes the reply.
-    let mut response_line = String::new();
-    if let Ok(read) = conn.reader.read_line(&mut response_line) {
-        if read > 0 {
-            let response: Response = decode_line(&response_line).expect("decode shutdown response");
-            assert!(
-                response.is_ok(),
-                "daemon.shutdown failed: {:?}",
-                response.error
-            );
-        }
-    }
-
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-}
-
-fn assert_error(response: &Response, expected: ErrorCode) {
-    let error = response
-        .error
-        .as_ref()
-        .unwrap_or_else(|| panic!("expected error {expected}, got {response:?}"));
-    assert_eq!(error.code, expected, "unexpected error: {error:?}");
-}
 
 #[test]
 fn request_before_hello_is_rejected_and_hello_works() {
-    let (_env, socket_path, handle) = start_daemon();
-    let mut conn = TestConn::connect(&socket_path);
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = TestConn::connect(&runtime.socket_path);
 
     let response = conn.call("projects.list", json!({}));
-    assert_error(&response, ErrorCode::InvalidRequest);
+    let error = response.error.as_ref().expect("must require hello");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(response.id, "req-1");
 
-    let hello = conn.hello();
-    assert_eq!(hello["protocol"], PROTOCOL_VERSION);
+    let hello = conn.hello("session-methods-test");
+    assert_eq!(hello["protocol"], hive_ipc::PROTOCOL_VERSION);
 
     let projects = conn.call_ok("projects.list", json!({}));
     assert!(projects.is_array(), "projects.list = {projects}");
-
-    stop_daemon(conn, handle);
+    runtime.shutdown();
 }
 
 #[test]
 fn projects_add_list_remove() {
-    let (_env, socket_path, handle) = start_daemon();
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("projects-test");
 
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_string_lossy().into_owned();
@@ -196,15 +64,151 @@ fn projects_add_list_remove() {
         !items.iter().any(|item| item["path"] == project_path),
         "removed project still listed: {listed}"
     );
-
-    stop_daemon(conn, handle);
+    runtime.shutdown();
 }
 
 #[test]
-fn full_session_method_set_with_fake_pi() {
-    let (_env, socket_path, handle) = start_daemon();
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
+fn projects_remove_cascades_historical_sessions() {
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("projects-remove-history");
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_string_lossy().into_owned();
+
+    conn.call_ok("projects.add", json!({"path": project_path}));
+    let session_id = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &session_id, "running");
+    conn.call_ok("sessions.abort", json!({"session_id": session_id}));
+    wait_for_state(&mut conn, &session_id, "stopped");
+
+    assert_eq!(
+        conn.call_ok("projects.remove", json!({"path": project_path})),
+        json!({})
+    );
+    let projects = conn.call_ok("projects.list", json!({}));
+    assert!(
+        !projects
+            .as_array()
+            .expect("projects.list array")
+            .iter()
+            .any(|project| project["path"] == project_path),
+        "removed project still listed: {projects}"
+    );
+    let sessions = conn.call_ok("sessions.list", json!({"project": project_path}));
+    assert_eq!(
+        sessions,
+        json!([]),
+        "historical sessions of a removed project must be cascade-deleted"
+    );
+    runtime.shutdown();
+}
+
+#[test]
+fn projects_remove_rejects_live_session_with_conflict() {
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("projects-remove-live");
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_string_lossy().into_owned();
+
+    conn.call_ok("projects.add", json!({"path": project_path}));
+    let session_id = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &session_id, "running");
+
+    let response = conn.call("projects.remove", json!({"path": project_path}));
+    let error = response
+        .error
+        .as_ref()
+        .expect("live project removal must fail");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.contains("project has active sessions"),
+        "unexpected message: {}",
+        error.message
+    );
+
+    let projects = conn.call_ok("projects.list", json!({}));
+    assert!(
+        projects
+            .as_array()
+            .expect("projects.list array")
+            .iter()
+            .any(|project| project["path"] == project_path),
+        "conflicting removal must keep the project: {projects}"
+    );
+    let sessions = conn.call_ok("sessions.list", json!({"project": project_path}));
+    assert!(
+        sessions
+            .as_array()
+            .expect("sessions.list array")
+            .iter()
+            .any(|session| session["id"] == session_id.as_str()),
+        "conflicting removal must keep the live session: {sessions}"
+    );
+    conn.call_ok("sessions.abort", json!({"session_id": session_id}));
+    runtime.shutdown();
+}
+
+#[test]
+fn projects_remove_rejects_queued_session_with_conflict() {
+    let env = SandboxEnv::new();
+    write_config(&env, "[general]\nmax_concurrent_sessions = 1\n");
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("projects-remove-queued");
+    let live_project = tempfile::tempdir().expect("live project tempdir");
+    let live_path = live_project.path().to_string_lossy().into_owned();
+    let queued_project = tempfile::tempdir().expect("queued project tempdir");
+    let queued_path = queued_project.path().to_string_lossy().into_owned();
+
+    let live_id = create_session(&mut conn, &live_path, json!({}));
+    wait_for_state(&mut conn, &live_id, "running");
+    conn.call_ok("projects.add", json!({"path": queued_path}));
+    let queued_id = create_session(&mut conn, &queued_path, json!({}));
+    wait_for_state(&mut conn, &queued_id, "queued");
+
+    let response = conn.call("projects.remove", json!({"path": queued_path}));
+    let error = response
+        .error
+        .as_ref()
+        .expect("queued project removal must fail");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.contains("project has active sessions"),
+        "unexpected message: {}",
+        error.message
+    );
+
+    let projects = conn.call_ok("projects.list", json!({}));
+    assert!(
+        projects
+            .as_array()
+            .expect("projects.list array")
+            .iter()
+            .any(|project| project["path"] == queued_path),
+        "conflicting removal must keep the queued project: {projects}"
+    );
+    let sessions = conn.call_ok("sessions.list", json!({"project": queued_path}));
+    assert!(
+        sessions
+            .as_array()
+            .expect("sessions.list array")
+            .iter()
+            .any(|session| session["id"] == queued_id.as_str() && session["state"] == "queued"),
+        "conflicting removal must keep the queued session: {sessions}"
+    );
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": queued_id, "kill_process": false}),
+    );
+    conn.call_ok("sessions.abort", json!({"session_id": live_id}));
+    runtime.shutdown();
+}
+
+#[test]
+fn full_session_method_set_with_fake_console() {
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("session-methods-full");
 
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_string_lossy().into_owned();
@@ -228,55 +232,28 @@ fn full_session_method_set_with_fake_pi() {
     assert_eq!(created["model"], "fake/model");
     assert_eq!(created["thinking"], "high");
     assert_eq!(created["title"], "Initial title");
-    assert_eq!(created["state"], "idle");
-    assert_eq!(created["pi_session_id"], "fake-session-id");
+    assert_eq!(created["state"], "running");
+    assert_eq!(created["pi_session_id"], session_id.as_str());
+    assert!(created["pi_session_file"].is_null());
+    wait_for_banner(&mut conn, &session_id);
 
     let listed = conn.call_ok("sessions.list", json!({"project": project_path}));
     let items = listed.as_array().expect("sessions list array");
-    assert!(
-        items.iter().any(|item| item["id"] == session_id),
-        "created session missing from project filter: {listed}"
-    );
+    assert!(items.iter().any(|item| item["id"] == session_id));
     let other = conn.call_ok("sessions.list", json!({"project": other_path}));
+    assert_eq!(other.as_array().expect("sessions list array").len(), 0);
+
     assert_eq!(
-        other.as_array().expect("sessions list array").len(),
-        0,
-        "project filter must exclude other projects: {other}"
+        conn.call_ok(
+            "sessions.prompt",
+            json!({"session_id": session_id, "text": "Say hello"}),
+        ),
+        json!({})
     );
-
-    let prompt = conn.call_ok(
-        "sessions.prompt",
-        json!({"session_id": session_id, "text": "Say hello"}),
-    );
-    assert_eq!(prompt, json!({}));
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let state = loop {
-        let snapshot = conn.call_ok("state.snapshot", json!({}));
-        let sessions = snapshot["sessions"]
-            .as_array()
-            .expect("snapshot sessions array");
-        let summary = sessions
-            .iter()
-            .find(|item| item["id"] == session_id)
-            .expect("created session in snapshot");
-        let state = summary["state"].as_str().unwrap_or_default().to_owned();
-        if state == "done" {
-            break state;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "session did not reach done, last state {state}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(state, "done");
+    wait_for_terminal_output(&mut conn, &session_id, "echo:Say hello");
 
     let messages = conn.call_ok("sessions.messages", json!({"session_id": session_id}));
-    assert!(
-        messages["messages"].is_array(),
-        "sessions.messages = {messages}"
-    );
+    assert_eq!(messages, json!({"messages": []}));
 
     let updated = conn.call_ok(
         "sessions.set_model",
@@ -303,6 +280,7 @@ fn full_session_method_set_with_fake_pi() {
         ),
         json!({})
     );
+    wait_for_terminal_output(&mut conn, &session_id, "echo:steer now");
     assert_eq!(
         conn.call_ok(
             "sessions.follow_up",
@@ -310,10 +288,11 @@ fn full_session_method_set_with_fake_pi() {
         ),
         json!({})
     );
-    assert_eq!(
-        conn.call_ok("sessions.abort", json!({"session_id": session_id})),
-        json!({})
-    );
+    wait_for_terminal_output(&mut conn, &session_id, "echo:after that");
+
+    let aborted = conn.call_ok("sessions.abort", json!({"session_id": session_id}));
+    assert_eq!(aborted["state"], "stopped");
+    wait_for_state(&mut conn, &session_id, "stopped");
     assert_eq!(
         conn.call_ok(
             "sessions.close",
@@ -326,12 +305,9 @@ fn full_session_method_set_with_fake_pi() {
     let projects = snapshot["projects"]
         .as_array()
         .expect("snapshot projects array");
-    assert!(
-        projects
-            .iter()
-            .any(|project| { project["path"] == project_path && project["valid"] == true }),
-        "project missing from snapshot: {snapshot}"
-    );
+    assert!(projects
+        .iter()
+        .any(|project| project["path"] == project_path && project["valid"] == true));
     let sessions = snapshot["sessions"]
         .as_array()
         .expect("snapshot sessions array");
@@ -339,42 +315,55 @@ fn full_session_method_set_with_fake_pi() {
         .iter()
         .find(|item| item["id"] == session_id)
         .expect("session missing from snapshot");
-    assert_eq!(summary["state"], "done");
+    assert_eq!(summary["state"], "stopped");
     assert_eq!(summary["model"], "newprovider/newmodel");
     assert_eq!(summary["thinking"], "low");
     assert_eq!(summary["title"], "Renamed title");
 
     assert_eq!(conn.call_ok("notify.test", json!({})), json!({}));
-
-    stop_daemon(conn, handle);
+    runtime.shutdown();
 }
 
 #[test]
 fn unknown_method_keeps_connection_usable() {
-    let (_env, socket_path, handle) = start_daemon();
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("unknown-method");
 
     let response = conn.call("sessions.future_method", json!({}));
-    assert_error(&response, ErrorCode::UnknownMethod);
+    let error = response.error.as_ref().expect("unknown method error");
+    assert_eq!(error.code, ErrorCode::UnknownMethod);
+
+    let response = conn.call(
+        "sessions.ui_response",
+        json!({"session_id": "x", "request_id": "y", "answer": "z"}),
+    );
+    assert_eq!(
+        response.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::UnknownMethod),
+        "dialog ui_response method must be gone"
+    );
 
     let projects = conn.call_ok("projects.list", json!({}));
-    assert!(projects.is_array(), "projects.list = {projects}");
-
-    stop_daemon(conn, handle);
+    assert!(projects.is_array());
+    runtime.shutdown();
 }
 
 #[test]
 fn malformed_json_and_unimplemented_method_report_errors_and_keep_connection() {
-    let (_env, socket_path, handle) = start_daemon();
-    let mut conn = TestConn::connect(&socket_path);
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = TestConn::connect(&runtime.socket_path);
 
     conn.send_raw("{not json\n");
     let response = conn.read_response();
     assert_eq!(response.id, "", "malformed line has no usable id");
-    assert_error(&response, ErrorCode::InvalidRequest);
+    assert_eq!(
+        response.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::InvalidRequest)
+    );
 
-    conn.hello();
+    conn.hello("malformed-test");
 
     let response = conn.call("modules.act", json!({}));
     let error = response
@@ -392,7 +381,14 @@ fn malformed_json_and_unimplemented_method_report_errors_and_keep_connection() {
     assert_eq!(response.id, "req-2");
 
     let projects = conn.call_ok("projects.list", json!({}));
-    assert!(projects.is_array(), "projects.list = {projects}");
+    assert!(projects.is_array());
 
-    stop_daemon(conn, handle);
+    // Raw wire helpers still decode server responses.
+    let request = Request::new("wire-1", "projects.list", json!({}));
+    let line = encode_line(&request).expect("encode");
+    let decoded: Request = decode_line(&line).expect("decode");
+    assert_eq!(decoded, request);
+    let _: Response = decode_line(&encode_line(&Response::ok_empty("x")).unwrap()).unwrap();
+    let _: Value = projects;
+    runtime.shutdown();
 }

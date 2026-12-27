@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hive_core::Config;
 
@@ -22,6 +22,14 @@ pub struct ProjectList {
 }
 
 impl ProjectList {
+    /// Builds the project list from explicit entries, sorted and deduplicated by path.
+    pub fn from_entries(entries: impl IntoIterator<Item = ProjectEntry>) -> Self {
+        let mut entries: Vec<ProjectEntry> = entries.into_iter().collect();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries.dedup_by(|a, b| a.path == b.path);
+        Self { entries }
+    }
+
     /// Scans every root in `config.general.project_roots`.
     ///
     /// Leading `~` is expanded from `HOME` when present; a directory is a project when it
@@ -57,6 +65,11 @@ impl ProjectList {
         &self.entries
     }
 
+    /// True when a project with `path` is listed.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+
     /// Adds a project path; the entry is marked invalid when the directory does not exist.
     pub fn add(&mut self, path: impl Into<PathBuf>) {
         let path = path.into();
@@ -84,7 +97,7 @@ impl ProjectList {
     }
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" {
         if let Some(home) = env::var_os("HOME") {
             return PathBuf::from(home);

@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/hive-core",
     "crates/hive-store",
-    "crates/hive-pi",
     "crates/hive-ipc",
     "crates/hive-daemon",
     "crates/hive-cli",
@@ -15,14 +14,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
 hive-core = { path = "crates/hive-core" }
 hive-ipc = { path = "crates/hive-ipc" }
-hive-pi = { path = "crates/hive-pi" }
 hive-store = { path = "crates/hive-store" }
 hive-testkit = { path = "crates/hive-testkit" }
 hive-mod-api = { path = "crates/hive-mod-api" }
@@ -33,6 +31,10 @@ serde_json = "1"
 toml = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
+base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 libc = "0.2"
 tempfile = "3"
+
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

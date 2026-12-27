@@ -3,15 +3,19 @@ use std::time::{Duration, Instant};
 
 use hive_core::{Config, SessionState};
 use hive_daemon::DaemonError;
-use hive_testkit::{binary_path, scenario_path, SandboxEnv};
-use hive_ui::app::{App, Message};
+use hive_testkit::{console_binary_path, SandboxEnv, CONSOLE_BANNER};
+use hive_ui::app::{
+    App, Message, CONTEXT_PANEL_WIDTH, SESSION_HEADER_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT,
+    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, WORKSPACE_CHROME,
+};
 use hive_ui::client::DaemonClient;
+use hive_ui::console;
 use hive_ui::i18n;
 use hive_ui::sessions::StatusBadge;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 
-fn start_daemon(
-    scenario: &str,
-) -> (
+fn start_daemon() -> (
     SandboxEnv,
     std::path::PathBuf,
     JoinHandle<Result<(), DaemonError>>,
@@ -21,11 +25,8 @@ fn start_daemon(
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
         db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path(scenario).to_string_lossy().into_owned(),
-        ],
+        pi_bin: Some(console_binary_path().expect("fake-console binary")),
+        pi_extra_args: Vec::new(),
     };
 
     let handle = std::thread::spawn(move || hive_daemon::run(options));
@@ -56,9 +57,64 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
     }
 }
 
+fn pressed(key: Key, text: Option<&str>, modifiers: Modifiers) -> Message {
+    Message::Keyboard(KeyEvent::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: Physical::Code(Code::KeyA),
+        location: Location::Standard,
+        modifiers,
+        text: text.map(Into::into),
+        repeat: false,
+    })
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for character in text.chars() {
+        let text = character.to_string();
+        let _ = app.update(pressed(
+            Key::Character(text.clone().into()),
+            Some(&text),
+            Modifiers::empty(),
+        ));
+    }
+    let _ = app.update(pressed(Key::Named(Named::Enter), None, Modifiers::empty()));
+}
+
+fn connect_and_create(app: &mut App, project_path: &std::path::Path) -> String {
+    let _ = app.update(Message::BeginAddProject);
+    let _ = app.update(Message::FolderPickerNavigate(project_path.to_path_buf()));
+    let _ = app.update(Message::FolderPickerConfirm);
+    let _ = app.update(Message::NewSession);
+    let created = pump_until(app, Duration::from_secs(3), |app| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
+    });
+    assert!(
+        created,
+        "daemon session tab did not appear: {:?}",
+        app.session_tabs().tabs()
+    );
+    app.session_tabs()
+        .tabs()
+        .last()
+        .expect("created session tab")
+        .id
+        .clone()
+}
+
+fn shutdown_daemon(socket_path: &std::path::Path, handle: JoinHandle<Result<(), DaemonError>>) {
+    let mut client = DaemonClient::connect(socket_path).expect("connect for shutdown");
+    let _ = client.request("daemon.shutdown", serde_json::json!({}));
+    let result = handle.join().expect("daemon thread panicked");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+}
+
 #[test]
-fn app_creates_session_prompts_and_receives_daemon_events() {
-    let (env, socket_path, handle) = start_daemon("basic_run");
+fn app_creates_console_session_attaches_and_sends_keyboard_input() {
+    let (env, socket_path, handle) = start_daemon();
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
 
@@ -70,85 +126,49 @@ fn app_creates_session_prompts_and_receives_daemon_events() {
         "unexpected status after connecting: {:?}",
         app.status()
     );
+    assert_eq!(app.session_tabs().active(), None);
 
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
-    assert!(
-        app.status().is_none(),
-        "projects.add failed: {:?}",
-        app.status()
-    );
-    assert_eq!(app.selected_project(), Some(project_path.as_path()));
-
-    let _ = app.update(Message::NewSession);
-    let created = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
     });
     assert!(
-        created,
-        "daemon session tab did not appear: {:?}",
-        app.session_tabs().tabs()
-    );
-    let session_id = app
-        .session_tabs()
-        .tabs()
-        .last()
-        .expect("created session tab")
-        .id
-        .clone();
-    assert_ne!(session_id, "session-1");
-    assert!(
-        app.status().is_none(),
-        "sessions.create failed: {:?}",
-        app.status()
-    );
-
-    let _ = app.update(Message::ComposerChanged("Say hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
-    assert!(
-        app.status().is_none(),
-        "sessions.prompt failed: {:?}",
-        app.status()
-    );
-
-    let settled = pump_until(&mut app, Duration::from_secs(10), |app| {
-        let has_message = app.session_chat(&session_id).is_some_and(|chat| {
-            chat.messages()
-                .iter()
-                .any(|message| message.role == "assistant" && message.text == "Hello, world")
-        });
-        let tab_settled = app
-            .session_tabs()
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .is_some_and(|tab| tab.state.is_terminal());
-        has_message && tab_settled
-    });
-    assert!(
-        settled,
-        "assistant message or settled state did not arrive; status={:?}, tabs={:?}, chat={:?}",
+        attached,
+        "console did not attach with the banner; status={:?}, console={:?}",
         app.status(),
-        app.session_tabs().tabs(),
-        app.session_chat(&session_id)
-            .map(|chat| chat.messages().to_vec())
+        app.session_console(&session_id)
     );
+    assert!(app.status().is_none());
     let tab = app
         .session_tabs()
         .tabs()
         .iter()
         .find(|tab| tab.id == session_id)
         .expect("session tab still open");
-    assert_eq!(tab.state, SessionState::Done);
-    assert_eq!(tab.badge, StatusBadge::Done);
-    assert_ne!(tab.state, SessionState::Error);
+    assert_eq!(tab.badge, StatusBadge::Running);
+    assert_eq!(tab.state, SessionState::Running);
+
+    type_text(&mut app, "echo:from-ui");
+    assert!(
+        app.status().is_none(),
+        "sessions.input failed: {:?}",
+        app.status()
+    );
+    let echoed = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id)
+            .is_some_and(|console| console.screen_text().contains("echo:from-ui"))
+    });
+    assert!(
+        echoed,
+        "terminal did not echo keyboard input; screen={:?}, status={:?}",
+        app.session_console(&session_id).map(|c| c.screen_text()),
+        app.status()
+    );
 
     let _ = app.update(Message::RequestCloseTab(session_id.clone()));
+    let _ = app.update(Message::ConfirmCloseTab);
     assert!(
         !app.session_tabs()
             .tabs()
@@ -162,11 +182,7 @@ fn app_creates_session_prompts_and_receives_daemon_events() {
         app.status()
     );
     drop(app);
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    shutdown_daemon(&socket_path, handle);
     drop(env);
 }
 
@@ -182,7 +198,7 @@ fn app_without_daemon_opens_locally_with_status_line() {
     let mut app = App::new();
     let status = app.status().expect("daemon-unavailable status line");
     assert!(
-        status.contains(i18n::DAEMON_UNAVAILABLE),
+        status.contains(i18n::daemon_unavailable()),
         "unexpected status line: {status:?}"
     );
     assert!(
@@ -197,247 +213,131 @@ fn app_without_daemon_opens_locally_with_status_line() {
     let _ = app.update(Message::NewSession);
     assert_eq!(app.session_tabs().tabs().len(), 1);
     assert_eq!(app.session_tabs().tabs()[0].id, "session-1");
+    assert!(app.active_console().is_none());
+    let element = app.view();
+    let tree = iced::advanced::widget::Tree::new(&element);
+    assert!(1 + tree.children.len() > 0);
 }
 
 #[test]
-fn app_can_stop_during_daemon_run_and_not_after_settle() {
-    let (env, socket_path, handle) = start_daemon("slow_stream");
+fn window_resize_updates_console_parser_and_daemon_pty() {
+    let (env, socket_path, handle) = start_daemon();
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
     let mut app = App::with_socket(socket_path.clone(), config);
-    assert!(
-        app.status().is_none(),
-        "unexpected status: {:?}",
-        app.status()
-    );
-
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
-    let _ = app.update(Message::NewSession);
-    let created = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id)
+            .is_some_and(|console| console.attached)
     });
-    assert!(created, "daemon session tab did not appear");
-    let session_id = app
-        .session_tabs()
-        .tabs()
-        .last()
-        .expect("created session tab")
-        .id
-        .clone();
+    assert!(attached, "console did not attach");
 
-    let _ = app.update(Message::ComposerChanged("Say hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
-    assert!(
-        app.status().is_none(),
-        "sessions.prompt failed: {:?}",
-        app.status()
+    let size = iced::Size::new(1400.0, 900.0);
+    let _ = app.update(Message::WindowResized(size));
+    assert!(app.status().is_none(), "resize failed: {:?}", app.status());
+    let expected = console::grid_size(
+        1400.0 - SIDEBAR_WIDTH - CONTEXT_PANEL_WIDTH - WORKSPACE_CHROME,
+        900.0
+            - TOOLBAR_HEIGHT
+            - SESSION_HEADER_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - STATUS_BAR_HEIGHT
+            - WORKSPACE_CHROME,
     );
+    let console = app.session_console(&session_id).expect("console");
+    assert_eq!((console.cols, console.rows), expected);
 
-    let running = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_chat(&session_id)
-            .is_some_and(|chat| chat.can_stop())
-    });
-    assert!(
-        running,
-        "can_stop must become true while the daemon run is active; status={:?}, chat={:?}",
-        app.status(),
-        app.session_chat(&session_id)
-            .map(|chat| (chat.can_stop(), chat.streaming_text().to_owned()))
-    );
-
-    let settled = pump_until(&mut app, Duration::from_secs(10), |app| {
-        let tab_settled = app
-            .session_tabs()
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .is_some_and(|tab| tab.state.is_terminal());
-        let chat_settled = app
-            .session_chat(&session_id)
-            .is_some_and(|chat| !chat.can_stop() && chat.streaming_text().is_empty());
-        tab_settled && chat_settled
-    });
-    assert!(
-        settled,
-        "can_stop must become false after settle; status={:?}, tabs={:?}",
-        app.status(),
-        app.session_tabs().tabs()
-    );
+    let mut client = DaemonClient::connect(&socket_path).expect("connect for snapshot");
+    let snapshot = client
+        .sessions_terminal(&session_id, None, None)
+        .expect("terminal snapshot");
+    assert_eq!((snapshot.cols, snapshot.rows), expected);
 
     drop(app);
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    shutdown_daemon(&socket_path, handle);
     drop(env);
 }
 
-/// B: opening a daemon session from sessions.list populates its chat via sessions.messages.
 #[test]
-fn app_loads_daemon_session_messages_from_sessions_list() {
-    let (env, socket_path, handle) = start_daemon("session_history");
+fn resize_after_natural_exit_does_not_send_for_dead_console_or_set_error() {
+    let (env, socket_path, handle) = start_daemon();
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
-    config.pi.binary = "/nonexistent/pi".to_owned();
-
-    let mut first = App::with_socket(socket_path.clone(), config.clone());
-    assert!(
-        first.status().is_none(),
-        "unexpected status after connecting: {:?}",
-        first.status()
-    );
-    let _ = first.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = first.update(Message::SubmitProject);
-    let _ = first.update(Message::NewSession);
-    let created = pump_until(&mut first, Duration::from_secs(3), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
-    });
-    assert!(created, "daemon session tab did not appear");
-    let session_id = first
-        .session_tabs()
-        .tabs()
-        .last()
-        .expect("created session tab")
-        .id
-        .clone();
-    drop(first);
-
-    let second = App::with_socket(socket_path.clone(), config);
-    assert!(
-        second.status().is_none(),
-        "unexpected status after reconnect: {:?}",
-        second.status()
-    );
-    assert!(
-        second
-            .session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id == session_id),
-        "existing daemon session tab missing after reconnect: {:?}",
-        second.session_tabs().tabs()
-    );
-    let messages = second
-        .session_chat(&session_id)
-        .expect("chat for loaded daemon session")
-        .messages()
-        .to_vec();
-    assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "user" && message.text == "Hello"),
-        "sessions.messages history missing user Hello: {messages:?}"
-    );
-    assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "assistant" && message.text == "Hi there"),
-        "sessions.messages history missing assistant Hi there: {messages:?}"
-    );
-    drop(second);
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-    drop(env);
-}
-
-/// C: submitting with a daemon connected but no active session shows status and keeps input.
-#[test]
-fn submit_without_active_session_shows_status_and_keeps_input() {
-    let (env, socket_path, handle) = start_daemon("basic_run");
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
     let mut app = App::with_socket(socket_path.clone(), config);
-    assert!(app.session_tabs().tabs().is_empty());
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(
+        attached,
+        "console did not attach: status={:?}, console={:?}",
+        app.status(),
+        app.session_console(&session_id)
+    );
+    type_text(&mut app, "exit");
+    let exited = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && !console.alive && console.state == SessionState::Stopped
+        })
+    });
+    assert!(
+        exited,
+        "session did not exit: status={:?}, console={:?}",
+        app.status(),
+        app.session_console(&session_id)
+    );
+
+    let size = iced::Size::new(1400.0, 900.0);
+    let _ = app.update(Message::WindowResized(size));
     assert!(
         app.status().is_none(),
-        "unexpected status: {:?}",
+        "window resize after natural exit must not set status error: {:?}",
         app.status()
     );
+    let expected = console::grid_size(
+        1400.0 - SIDEBAR_WIDTH - CONTEXT_PANEL_WIDTH - WORKSPACE_CHROME,
+        900.0
+            - TOOLBAR_HEIGHT
+            - SESSION_HEADER_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - STATUS_BAR_HEIGHT
+            - WORKSPACE_CHROME,
+    );
+    let console = app.session_console(&session_id).expect("console");
+    assert_eq!((console.cols, console.rows), expected);
 
-    let _ = app.update(Message::ComposerChanged("Hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
-    let status = app
-        .status()
-        .expect("status line for missing active session");
-    assert!(
-        status.contains(i18n::NO_ACTIVE_SESSION),
-        "unexpected status: {status:?}"
-    );
-    assert!(
-        !status.contains('\n'),
-        "status must be one line: {status:?}"
-    );
-    assert_eq!(app.active_input(), Some("Hello"), "input must be kept");
-    assert!(
-        app.active_chat()
-            .is_some_and(|chat| chat.messages().is_empty()),
-        "must not append a local placeholder message"
-    );
-    assert!(app.session_tabs().tabs().is_empty());
     drop(app);
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    shutdown_daemon(&socket_path, handle);
     drop(env);
 }
 
-/// E: failing request retains ClientError details and renders the status toggle headlessly.
+/// Failing request retains ClientError details and renders the status toggle headlessly.
 #[test]
 fn failing_request_keeps_error_details_and_renders_headlessly() {
     use iced::advanced::widget::Tree;
 
-    let (env, socket_path, handle) = start_daemon("basic_run");
+    let (env, socket_path, handle) = start_daemon();
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
     let mut app = App::with_socket(socket_path.clone(), config);
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
+    let _session_id = connect_and_create(&mut app, &project_path);
+    shutdown_daemon(&socket_path, handle);
+
     let _ = app.update(Message::NewSession);
-    let created = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
-    });
-    assert!(created, "daemon session tab did not appear");
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-
-    let _ = app.update(Message::ComposerChanged("Hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
     let status = app.status().expect("failure status line");
     assert!(
-        status.contains(i18n::REQUEST_FAILED),
+        status.contains(i18n::request_failed()) || status.contains(i18n::daemon_unavailable()),
         "unexpected status: {status:?}"
     );
     assert!(

@@ -1,13 +1,12 @@
 //! History page rendering and app resume flow tests (T11, spec §3 UC-7).
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hive_core::{Config, SessionId, SessionState, SessionSummary};
 use hive_daemon::DaemonError;
-use hive_testkit::{binary_path, scenario_path, write_session_file, SandboxEnv, Scenario};
+use hive_testkit::{console_binary_path, SandboxEnv, CONSOLE_BANNER};
 use hive_ui::app::{App, AppPage, Message};
 use hive_ui::client::DaemonClient;
 use hive_ui::history::HistoryView;
@@ -37,19 +36,13 @@ fn session(id: &str, project: &str, state: SessionState, title: &str) -> Session
     }
 }
 
-fn start_daemon(
-    env: &SandboxEnv,
-    scenario: &str,
-) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
+fn start_daemon(env: &SandboxEnv) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
     let socket_path = env.socket_file();
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
         db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path(scenario).to_string_lossy().into_owned(),
-        ],
+        pi_bin: Some(console_binary_path().expect("fake-console binary")),
+        pi_extra_args: Vec::new(),
     };
     let handle = std::thread::spawn(move || hive_daemon::run(options));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -78,26 +71,11 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
     }
 }
 
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &Path) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match self.previous.take() {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
+fn shutdown(socket_path: &Path, handle: JoinHandle<Result<(), DaemonError>>) {
+    let mut client = DaemonClient::connect(socket_path).expect("connect for shutdown");
+    let _ = client.request("daemon.shutdown", serde_json::json!({}));
+    let result = handle.join().expect("daemon thread panicked");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
 }
 
 /// T11: the history page renders entries and its empty state headlessly.
@@ -113,7 +91,7 @@ fn history_page_renders_entries_and_empty_state() {
         ),
     ];
     let view = HistoryView::new(sessions);
-    let element = history_view::view(&view, Some(i18n::DAEMON_UNAVAILABLE));
+    let element = history_view::view(&view, Some(i18n::daemon_unavailable()));
     let tree = Tree::new(&element);
     assert!(count_nodes(&tree) > 0);
 
@@ -130,25 +108,13 @@ fn history_page_renders_entries_and_empty_state() {
     assert!(count_nodes(&tree) > 0);
 }
 
-/// T11 / UC-7: close a session in the app, find it in history and resume it with its messages.
+/// T11 / UC-7: close a session in the app, find it in history and resume it with a live console.
 #[test]
-fn app_history_resumes_closed_session_with_restored_messages() {
+fn app_history_resumes_closed_session_with_console() {
     let env = SandboxEnv::new();
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_path_buf();
-
-    let scenario = Scenario::load(scenario_path("session_history")).expect("load scenario");
-    let session_file = env.root().join("pi-session.jsonl");
-    write_session_file(
-        &session_file,
-        "pi-session-1",
-        &project_path.to_string_lossy(),
-        &scenario.messages,
-    )
-    .expect("write session file");
-    let _session_file_env = EnvVarGuard::set("FAKE_PI_SESSION_FILE", &session_file);
-
-    let (socket_path, handle) = start_daemon(&env, "session_history");
+    let (socket_path, handle) = start_daemon(&env);
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
@@ -159,10 +125,9 @@ fn app_history_resumes_closed_session_with_restored_messages() {
         app.status()
     );
 
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
+    let _ = app.update(Message::BeginAddProject);
+    let _ = app.update(Message::FolderPickerNavigate(project_path.clone()));
+    let _ = app.update(Message::FolderPickerConfirm);
     assert!(
         app.status().is_none(),
         "projects.add failed: {:?}",
@@ -188,36 +153,20 @@ fn app_history_resumes_closed_session_with_restored_messages() {
         .expect("created session tab")
         .id
         .clone();
-
-    let _ = app.update(Message::ComposerChanged("Say hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
-    assert!(
-        app.status().is_none(),
-        "sessions.prompt failed: {:?}",
-        app.status()
-    );
-    let settled = pump_until(&mut app, Duration::from_secs(10), |app| {
-        let has_reply = app.session_chat(&session_id).is_some_and(|chat| {
-            chat.messages()
-                .iter()
-                .any(|message| message.role == "assistant" && message.text == "Reply")
-        });
-        let tab_settled = app
-            .session_tabs()
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .is_some_and(|tab| tab.state.is_terminal());
-        has_reply && tab_settled
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
     });
     assert!(
-        settled,
-        "prompt reply did not arrive; status={:?}, tabs={:?}",
+        attached,
+        "console did not attach with the banner; status={:?}, console={:?}",
         app.status(),
-        app.session_tabs().tabs()
+        app.session_console(&session_id)
     );
 
     let _ = app.update(Message::RequestCloseTab(session_id.clone()));
+    let _ = app.update(Message::ConfirmCloseTab);
     assert!(
         !app.session_tabs()
             .tabs()
@@ -230,6 +179,12 @@ fn app_history_resumes_closed_session_with_restored_messages() {
         "sessions.close failed: {:?}",
         app.status()
     );
+    // Drain the daemon's `sessions.removed` notification before resuming the same session id.
+    let drain = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < drain {
+        let _ = app.update(Message::Tick);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let _ = app.update(Message::OpenHistory);
     assert_eq!(app.page(), AppPage::History);
@@ -258,30 +213,19 @@ fn app_history_resumes_closed_session_with_restored_messages() {
         "resumed session tab missing: {:?}",
         app.session_tabs().tabs()
     );
-    let messages = app
-        .session_chat(&session_id)
-        .expect("resumed chat")
-        .messages()
-        .to_vec();
+    let resumed = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
     assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "user" && message.text == "Hello"),
-        "restored messages missing user Hello: {messages:?}"
-    );
-    assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "assistant" && message.text == "Hi there"),
-        "restored messages missing assistant Hi there: {messages:?}"
+        resumed,
+        "resumed console did not attach; status={:?}, console={:?}",
+        app.status(),
+        app.session_console(&session_id)
     );
     drop(app);
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-    drop(env);
+    shutdown(&socket_path, handle);
 }
 
 /// T11 / spec §12: opening history without a daemon is safe and shows readable text.
@@ -300,7 +244,7 @@ fn opening_history_without_daemon_shows_status_line() {
 
     let status = app.status().expect("daemon-unavailable status line");
     assert!(
-        status.contains(i18n::DAEMON_UNAVAILABLE),
+        status.contains(i18n::daemon_unavailable()),
         "unexpected status line: {status:?}"
     );
     assert!(
@@ -313,107 +257,4 @@ fn opening_history_without_daemon_shows_status_line() {
     let element = app.view();
     let tree = Tree::new(&element);
     assert!(count_nodes(&tree) > 0);
-}
-
-#[test]
-fn opening_history_entry_with_deleted_session_file_opens_empty_chat_with_marker() {
-    let env = SandboxEnv::new();
-    let project_dir = tempfile::tempdir().expect("project tempdir");
-    let project_path = project_dir.path().to_path_buf();
-
-    let scenario = Scenario::load(scenario_path("session_history")).expect("load scenario");
-    let session_file = env.root().join("pi-session.jsonl");
-    write_session_file(
-        &session_file,
-        "pi-session-1",
-        &project_path.to_string_lossy(),
-        &scenario.messages,
-    )
-    .expect("write session file");
-    let _session_file_env = EnvVarGuard::set("FAKE_PI_SESSION_FILE", &session_file);
-
-    let (socket_path, handle) = start_daemon(&env, "session_history");
-
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
-    let mut app = App::with_socket(socket_path.clone(), config);
-    let _ = app.update(Message::ProjectInputChanged(
-        project_path.to_string_lossy().into_owned(),
-    ));
-    let _ = app.update(Message::SubmitProject);
-    let _ = app.update(Message::NewSession);
-    let created = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id != "session-1" && tab.id.contains('-'))
-    });
-    assert!(created, "daemon session tab did not appear");
-    let session_id = app
-        .session_tabs()
-        .tabs()
-        .last()
-        .expect("created session tab")
-        .id
-        .clone();
-
-    let _ = app.update(Message::ComposerChanged("Say hello".to_owned()));
-    let _ = app.update(Message::SendPrompt);
-    let replied = pump_until(&mut app, Duration::from_secs(10), |app| {
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .find(|tab| tab.id == session_id)
-            .is_some_and(|tab| tab.state.is_terminal())
-    });
-    assert!(replied, "session did not settle before closing");
-
-    let _ = app.update(Message::RequestCloseTab(session_id.clone()));
-    assert!(
-        !app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id == session_id),
-        "closing the tab must remove it"
-    );
-
-    std::fs::remove_file(&session_file).expect("delete pi session file");
-
-    let _ = app.update(Message::OpenHistory);
-    assert_eq!(app.page(), AppPage::History);
-    let _ = app.update(Message::OpenHistoryEntry(session_id.clone()));
-
-    assert_eq!(app.page(), AppPage::Workspace);
-    assert!(
-        app.session_tabs()
-            .tabs()
-            .iter()
-            .any(|tab| tab.id == session_id),
-        "resumed session tab must open even when history is unavailable: {:?}",
-        app.session_tabs().tabs()
-    );
-    let chat = app
-        .session_chat(&session_id)
-        .expect("chat for resumed session");
-    assert!(
-        chat.messages().is_empty(),
-        "chat must start empty: {:?}",
-        chat.messages()
-    );
-    let status = app.status().expect("history unavailable marker");
-    assert!(
-        status.contains(i18n::HISTORY_UNAVAILABLE),
-        "unexpected marker: {status:?}"
-    );
-    assert!(
-        !status.contains('\n'),
-        "marker must be one line: {status:?}"
-    );
-    drop(app);
-
-    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
-    let _ = client.request("daemon.shutdown", serde_json::json!({}));
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-    drop(env);
 }

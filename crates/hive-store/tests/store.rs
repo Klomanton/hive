@@ -94,6 +94,40 @@ fn projects_crud() {
 }
 
 #[test]
+fn remove_project_cascades_its_sessions_and_leaves_other_projects() {
+    let (_dir, store) = temp_store();
+    add_project(&store, "/home/user/work/hive");
+    add_project(&store, "/home/user/work/salistica");
+    let removed_session = session("s-1", "/home/user/work/hive", SessionState::Stopped);
+    let kept_session = session("s-2", "/home/user/work/salistica", SessionState::Done);
+    store.insert_session(&removed_session).expect("insert s-1");
+    store.insert_session(&kept_session).expect("insert s-2");
+
+    assert!(store
+        .remove_project("/home/user/work/hive")
+        .expect("remove project with sessions must not hit a foreign key error"));
+    assert!(store
+        .project("/home/user/work/hive")
+        .expect("get removed project")
+        .is_none());
+    assert!(store
+        .session(&removed_session.id)
+        .expect("get removed session")
+        .is_none());
+    assert!(store
+        .project("/home/user/work/salistica")
+        .expect("get kept project")
+        .is_some());
+    assert!(store
+        .session(&kept_session.id)
+        .expect("get kept session")
+        .is_some());
+    assert!(!store
+        .remove_project("/home/user/work/missing")
+        .expect("remove missing project"));
+}
+
+#[test]
 fn sessions_crud_and_filters() {
     let (_dir, store) = temp_store();
     add_project(&store, "/home/user/work/hive");

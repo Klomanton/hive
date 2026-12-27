@@ -17,13 +17,12 @@ use std::time::Duration;
 use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscription};
 use hive_core::SessionSummary;
 use hive_ipc::{
-    check_protocol, decode_line, encode_line, Event, HelloParams, HelloResult, IpcError, Request,
-    Response, SeqGuard, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO, METHOD_MODULES_ACT,
-    METHOD_MODULES_CONFIGURE, METHOD_MODULES_ITEM, METHOD_MODULES_ITEMS, METHOD_MODULES_LIST,
-    METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE, METHOD_SESSIONS_ABORT,
-    METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_LIST, METHOD_SESSIONS_MESSAGES,
-    METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL,
-    METHOD_SESSIONS_SET_THINKING, METHOD_SESSIONS_STEER, METHOD_SESSIONS_UI_RESPONSE,
+    check_protocol, decode_bytes, decode_line, encode_bytes, encode_line, Event, HelloParams,
+    HelloResult, IpcError, Request, Response, SeqGuard, METHOD_EVENTS_SUBSCRIBE, METHOD_HELLO,
+    METHOD_MODULES_ACT, METHOD_MODULES_CONFIGURE, METHOD_MODULES_ITEM, METHOD_MODULES_ITEMS,
+    METHOD_MODULES_LIST, METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE,
+    METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_INPUT, METHOD_SESSIONS_LIST,
+    METHOD_SESSIONS_RESIZE, METHOD_SESSIONS_RESUME, METHOD_SESSIONS_TERMINAL,
     METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
 };
 use hive_mod_api::Filter;
@@ -73,6 +72,30 @@ impl ClientError {
             Self::Json(err) => err.to_string(),
         }
     }
+}
+
+/// Snapshot of a session console returned by `sessions.terminal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSnapshot {
+    pub session_id: String,
+    pub state: String,
+    pub alive: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub seq: u64,
+    /// Raw replay ring bytes, decoded from the base64 payload.
+    pub data: Vec<u8>,
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalSnapshotWire {
+    session_id: String,
+    state: String,
+    alive: bool,
+    cols: u16,
+    rows: u16,
+    seq: u64,
+    data: String,
 }
 
 /// An item delivered by a daemon event subscription.
@@ -180,26 +203,35 @@ impl DaemonClient {
         Ok(serde_json::from_value(result)?)
     }
 
-    /// `sessions.create`: creates a session for `project_path`.
+    /// `sessions.create`: creates a console session for `project_path`.
     ///
-    /// `model` and `thinking` fall back to the daemon config defaults when `None`; `title` is
-    /// sent as the daemon's `name`; `initial_prompt` optionally starts a run immediately.
+    /// Non-empty `model`, `thinking` and `preset` values are sent trimmed; empty or whitespace
+    /// values are omitted so the daemon falls back to its own configuration defaults. `title` is
+    /// sent as the daemon's `name` and `initial_prompt` optionally starts pi with a prompt.
     pub fn sessions_create(
         &mut self,
         project_path: &Path,
         title: Option<&str>,
+        initial_prompt: Option<&str>,
         model: Option<&str>,
         thinking: Option<&str>,
-        initial_prompt: Option<&str>,
+        preset: Option<&str>,
     ) -> Result<SessionSummary, ClientError> {
+        let trimmed = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
         let result = self.request(
             METHOD_SESSIONS_CREATE,
             json!({
                 "project": project_path.to_string_lossy(),
                 "name": title,
-                "model": model,
-                "thinking": thinking,
                 "initial_prompt": initial_prompt,
+                "model": trimmed(model),
+                "thinking": trimmed(thinking),
+                "preset": trimmed(preset),
             }),
         )?;
         Ok(serde_json::from_value(result)?)
@@ -226,27 +258,6 @@ impl DaemonClient {
         Ok(serde_json::from_value(result)?)
     }
 
-    /// `sessions.prompt`: sends user text to a live session.
-    pub fn sessions_prompt(&mut self, session_id: &str, text: &str) -> Result<(), ClientError> {
-        self.request_unit(
-            METHOD_SESSIONS_PROMPT,
-            json!({ "session_id": session_id, "text": text }),
-        )
-    }
-
-    /// `sessions.steer`: queues steering text for a live session.
-    pub fn sessions_steer(&mut self, session_id: &str, text: &str) -> Result<(), ClientError> {
-        self.request_unit(
-            METHOD_SESSIONS_STEER,
-            json!({ "session_id": session_id, "text": text }),
-        )
-    }
-
-    /// `sessions.abort`: stops the current run in a live session.
-    pub fn sessions_abort(&mut self, session_id: &str) -> Result<(), ClientError> {
-        self.request_unit(METHOD_SESSIONS_ABORT, json!({ "session_id": session_id }))
-    }
-
     /// `sessions.close`: closes a session; `kill_process` sends SIGKILL instead of SIGTERM.
     pub fn sessions_close(
         &mut self,
@@ -259,54 +270,52 @@ impl DaemonClient {
         )
     }
 
-    /// `sessions.set_model`: switches the model of a live session.
-    pub fn sessions_set_model(
+    /// `sessions.terminal`: fetches the console replay snapshot and optional resize.
+    pub fn sessions_terminal(
         &mut self,
         session_id: &str,
-        model: &str,
-    ) -> Result<SessionSummary, ClientError> {
-        let result = self.request(
-            METHOD_SESSIONS_SET_MODEL,
-            json!({ "session_id": session_id, "model": model }),
-        )?;
-        Ok(serde_json::from_value(result)?)
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<TerminalSnapshot, ClientError> {
+        let mut params = json!({ "session_id": session_id });
+        if let Some(cols) = cols {
+            params["cols"] = json!(cols);
+        }
+        if let Some(rows) = rows {
+            params["rows"] = json!(rows);
+        }
+        let result = self.request(METHOD_SESSIONS_TERMINAL, params)?;
+        let wire: TerminalSnapshotWire = serde_json::from_value(result)?;
+        let data = decode_bytes(&wire.data).map_err(ClientError::Protocol)?;
+        Ok(TerminalSnapshot {
+            session_id: wire.session_id,
+            state: wire.state,
+            alive: wire.alive,
+            cols: wire.cols,
+            rows: wire.rows,
+            seq: wire.seq,
+            data,
+        })
     }
 
-    /// `sessions.set_thinking`: switches the thinking level of a live session.
-    pub fn sessions_set_thinking(
-        &mut self,
-        session_id: &str,
-        thinking: &str,
-    ) -> Result<SessionSummary, ClientError> {
-        let result = self.request(
-            METHOD_SESSIONS_SET_THINKING,
-            json!({ "session_id": session_id, "thinking": thinking }),
-        )?;
-        Ok(serde_json::from_value(result)?)
-    }
-
-    /// `sessions.ui_response`: answers a blocking extension UI dialog request.
-    pub fn sessions_ui_response(
-        &mut self,
-        session_id: &str,
-        request_id: &str,
-        answer: Value,
-    ) -> Result<(), ClientError> {
+    /// `sessions.input`: writes raw terminal bytes (base64 encoded on the wire) to a session.
+    pub fn sessions_input(&mut self, session_id: &str, data: &[u8]) -> Result<(), ClientError> {
         self.request_unit(
-            METHOD_SESSIONS_UI_RESPONSE,
-            json!({
-                "session_id": session_id,
-                "request_id": request_id,
-                "answer": answer,
-            }),
+            METHOD_SESSIONS_INPUT,
+            json!({ "session_id": session_id, "data": encode_bytes(data) }),
         )
     }
 
-    /// `sessions.messages`: returns the messages payload for the UI.
-    pub fn sessions_messages(&mut self, session_id: &str) -> Result<Value, ClientError> {
-        self.request(
-            METHOD_SESSIONS_MESSAGES,
-            json!({ "session_id": session_id }),
+    /// `sessions.resize`: resizes a live session console.
+    pub fn sessions_resize(
+        &mut self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ClientError> {
+        self.request_unit(
+            METHOD_SESSIONS_RESIZE,
+            json!({ "session_id": session_id, "cols": cols, "rows": rows }),
         )
     }
 
@@ -402,6 +411,25 @@ impl DaemonClient {
     /// The subscription uses its own connection, so the synchronous request methods of this
     /// client stay usable while events are consumed from the returned [`EventSubscription`].
     pub fn subscribe(&mut self, since: Option<u64>) -> Result<EventSubscription, ClientError> {
+        self.subscribe_inner(since, None)
+    }
+
+    /// Subscribes to daemon events and sets `wake` whenever a `ClientEvent` is queued.
+    ///
+    /// The wake flag lets an event-driven UI tick know that the receiver needs draining.
+    pub fn subscribe_with_wake(
+        &mut self,
+        since: Option<u64>,
+        wake: Arc<AtomicBool>,
+    ) -> Result<EventSubscription, ClientError> {
+        self.subscribe_inner(since, Some(wake))
+    }
+
+    fn subscribe_inner(
+        &mut self,
+        since: Option<u64>,
+        wake: Option<Arc<AtomicBool>>,
+    ) -> Result<EventSubscription, ClientError> {
         let mut conn = Connection::connect(&self.socket)?;
         conn.hello()?;
         let params = match since {
@@ -422,7 +450,7 @@ impl DaemonClient {
         };
         let handle = thread::Builder::new()
             .name("hive-ui-events".to_owned())
-            .spawn(move || event_reader_loop(reader, sender, thread_stop, guard))
+            .spawn(move || event_reader_loop(reader, sender, thread_stop, guard, wake))
             .map_err(ClientError::Io)?;
         Ok(EventSubscription {
             receiver,
@@ -442,7 +470,13 @@ fn event_reader_loop(
     sender: mpsc::Sender<ClientEvent>,
     stop: Arc<AtomicBool>,
     mut guard: SeqGuard,
+    wake: Option<Arc<AtomicBool>>,
 ) {
+    let notify = |wake: &Option<Arc<AtomicBool>>| {
+        if let Some(wake) = wake {
+            wake.store(true, Ordering::Release);
+        }
+    };
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -452,6 +486,7 @@ fn event_reader_loop(
             Ok(0) => {
                 if !stop.load(Ordering::Relaxed) {
                     let _ = sender.send(ClientEvent::Closed);
+                    notify(&wake);
                 }
                 return;
             }
@@ -459,6 +494,7 @@ fn event_reader_loop(
             Err(_) => {
                 if !stop.load(Ordering::Relaxed) {
                     let _ = sender.send(ClientEvent::Closed);
+                    notify(&wake);
                 }
                 return;
             }
@@ -470,18 +506,21 @@ fn event_reader_loop(
             Ok(event) => event,
             Err(_) => {
                 let _ = sender.send(ClientEvent::ResyncRequired);
+                notify(&wake);
                 return;
             }
         };
         if let Some(seq) = event.seq {
             if guard.accept(seq).is_err() {
                 let _ = sender.send(ClientEvent::ResyncRequired);
+                notify(&wake);
                 return;
             }
         }
         if sender.send(ClientEvent::SessionEvent { event }).is_err() {
             return;
         }
+        notify(&wake);
     }
 }
 

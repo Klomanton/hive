@@ -1,6 +1,6 @@
 # ADR 0001: Integrate pi over RPC, not through a PTY
 
-- **Status:** Accepted (v1.0)
+- **Status:** Superseded by ADR 0014 (console-only sessions; originally accepted in v1.0)
 
 ## Context
 

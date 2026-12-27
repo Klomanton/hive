@@ -161,20 +161,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-/// Starts a daemon configured to spawn fake-pi with the `basic_run` scenario. Returns `None`
+/// Starts a daemon configured to spawn fake-console for console sessions. Returns `None`
 /// when the helper binaries are not built next to the CLI, matching the existing skip pattern.
 fn start_fake_pi_daemon(sandbox: &Sandbox) -> Option<()> {
     let hived = hived_binary()?;
-    let fake_pi = hive_testkit::binary_path().ok()?;
-    let scenario = hive_testkit::scenario_path("basic_run");
+    let fake_console = hive_testkit::console_binary_path().ok()?;
     std::fs::create_dir_all(&sandbox.config).expect("create config dir");
     std::fs::write(
         sandbox.config.join("config.toml"),
-        format!(
-            "[pi]\nbinary = \"{}\"\nextra_args = [\"--scenario\", \"{}\"]\n",
-            fake_pi.display(),
-            scenario.display()
-        ),
+        format!("[pi]\nbinary = \"{}\"\n", fake_console.display()),
     )
     .expect("write config");
 
@@ -356,7 +351,7 @@ fn sessions_and_projects_json_reflect_daemon_data() {
         .iter()
         .find(|item| item["id"] == session_id)
         .expect("created session is listed");
-    assert_eq!(entry["state"], "idle");
+    assert_eq!(entry["state"], "running");
     assert_eq!(entry["project_path"], project_path);
     assert_eq!(entry["model"], "fake/model");
     assert_eq!(entry["thinking"], "high");

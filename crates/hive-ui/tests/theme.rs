@@ -89,7 +89,7 @@ fn load_from_explicit_palette_path_reads_omarchy_palette_and_falls_back() {
     let missing = dir.path().join("missing.toml");
     let fallback = ThemeState::load_from(&missing);
     assert_eq!(fallback.appearance(), Appearance::Dark);
-    assert_eq!(fallback.palette(), Palette::DARK);
+    assert_eq!(fallback.palette(), ThemeState::local().palette());
     assert!(load_omarchy_palette(&missing).is_none());
 
     let colors = dir.path().join("colors.toml");

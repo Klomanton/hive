@@ -1,6 +1,6 @@
 # ADR 0012: Pipeline orchestration modes and fix rounds
 
-- **Status:** Accepted (v1.0, M5/T18–T19)
+- **Status:** Superseded by ADR 0014 (stepper and hive-side orchestration removed)
 
 ## Context
 

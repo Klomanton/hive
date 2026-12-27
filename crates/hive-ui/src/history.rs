@@ -5,9 +5,6 @@ use std::path::Path;
 
 use hive_core::{SessionState, SessionSummary};
 
-/// Empty-state text shown when no history entries match the current filters.
-const EMPTY_TEXT: &str = crate::i18n::HISTORY_EMPTY;
-
 /// View model of the history page.
 #[derive(Debug, Clone, Default)]
 pub struct HistoryView {
@@ -79,9 +76,9 @@ impl HistoryView {
             .find(|session| session.id.as_str() == session_id)
     }
 
-    /// English empty-state message shown when no history entries match.
+    /// Localized empty-state message shown when no history entries match.
     pub fn empty_text(&self) -> &'static str {
-        EMPTY_TEXT
+        crate::i18n::history_empty()
     }
 
     fn refresh(&mut self) {

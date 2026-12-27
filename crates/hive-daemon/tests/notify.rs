@@ -16,9 +16,6 @@ fn event(session_id: &str, state: SessionState) -> NotifyEvent {
         project: "salistica".to_owned(),
         title: Some("Фикс ПВЗ".to_owned()),
         state,
-        orchestrated: false,
-        orchestration_id: None,
-        launched_from_ui: false,
     }
 }
 
@@ -109,9 +106,9 @@ fn dedup_does_not_suppress_different_state_or_session() {
         .on_state_change(&event("s1", SessionState::WaitingUser), 1_000)
         .is_some());
 
-    let mut done = event("s1", SessionState::Done);
-    done.launched_from_ui = true;
-    assert!(notifier.on_state_change(&done, 1_001).is_some());
+    assert!(notifier
+        .on_state_change(&event("s1", SessionState::Done), 1_001)
+        .is_some());
 
     assert!(notifier
         .on_state_change(&event("s2", SessionState::WaitingUser), 1_002)
@@ -170,9 +167,9 @@ fn disabled_notifications_emit_nothing() {
     assert!(notifier
         .on_state_change(&event("s1", SessionState::WaitingUser), 1_000)
         .is_none());
-    let mut done = event("s1", SessionState::Done);
-    done.launched_from_ui = true;
-    assert!(notifier.on_state_change(&done, 1_001).is_none());
+    assert!(notifier
+        .on_state_change(&event("s1", SessionState::Done), 1_001)
+        .is_none());
 }
 
 /// Spec §11: states not listed in config.on are ignored.
@@ -222,45 +219,31 @@ fn default_config_on_includes_waiting_done_error() {
     assert!(notifier
         .on_state_change(&event("s1", SessionState::WaitingUser), 1_000)
         .is_some());
-    let mut done = event("s2", SessionState::Done);
-    done.launched_from_ui = true;
-    assert!(notifier.on_state_change(&done, 1_000).is_some());
+    assert!(notifier
+        .on_state_change(&event("s2", SessionState::Done), 1_000)
+        .is_some());
     assert!(notifier
         .on_state_change(&event("s3", SessionState::Error), 1_000)
         .is_some());
 }
 
-/// Spec §11: pipeline step `done` events with the same orchestration id collapse into one.
+/// Console mode: `done` and `stopped` notify when listed in `config.on`.
 #[test]
-fn orchestrated_done_aggregates_to_one_notification() {
+fn done_and_stopped_notify_when_configured() {
     let mut notifier = default_notifier();
-
-    let mut step1 = event("s-step-1", SessionState::Done);
-    step1.orchestrated = true;
-    step1.orchestration_id = Some("run-1".to_owned());
-    let mut step2 = event("s-step-2", SessionState::Done);
-    step2.orchestrated = true;
-    step2.orchestration_id = Some("run-1".to_owned());
-
-    assert!(notifier.on_state_change(&step1, 1_000).is_some());
-    assert!(notifier.on_state_change(&step2, 1_001).is_none());
-
-    notifier.finish_orchestration("run-1");
-    assert!(notifier.on_state_change(&step2, 1_002).is_some());
-}
-
-/// Spec §11: `done` notifies only for UI-launched sessions; non-orchestrated steps stay quiet.
-#[test]
-fn non_orchestrated_done_requires_ui_launch() {
-    let mut notifier = default_notifier();
-
     assert!(notifier
-        .on_state_change(&event("s-pipeline", SessionState::Done), 1_000)
-        .is_none());
-
-    let mut ui_launched = event("s-ui", SessionState::Done);
-    ui_launched.launched_from_ui = true;
-    assert!(notifier.on_state_change(&ui_launched, 1_001).is_some());
+        .on_state_change(&event("s-done", SessionState::Done), 1_000)
+        .is_some());
+    let mut stopped_notifier = Notifier::new(Notifications {
+        on: vec!["stopped".to_owned(), "error".to_owned()],
+        ..Default::default()
+    });
+    assert!(stopped_notifier
+        .on_state_change(&event("s-stop", SessionState::Stopped), 1_001)
+        .is_some());
+    assert!(stopped_notifier
+        .on_state_change(&event("s-err", SessionState::Error), 1_002)
+        .is_some());
 }
 
 /// Spec §11: status.json has the exact schema, types and snake_case states.

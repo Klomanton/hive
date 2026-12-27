@@ -13,8 +13,13 @@ path = "src/lib.rs"
 name = "fake-pi"
 path = "src/bin/fake-pi.rs"
 
+[[bin]]
+name = "fake-console"
+path = "src/bin/fake-console.rs"
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+libc = { workspace = true }

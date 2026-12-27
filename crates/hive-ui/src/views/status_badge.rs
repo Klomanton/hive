@@ -1,54 +1,59 @@
 //! Status badge widget for session lists and tabs (spec §7).
 
 use iced::widget::{container, text};
-use iced::{Color, Element};
+use iced::{Color, Element, Theme};
 
 use crate::app::Message;
 use crate::i18n;
 use crate::sessions::StatusBadge;
+use crate::style;
 
 /// English label shown for a status badge.
 pub fn label(badge: StatusBadge) -> &'static str {
     match badge {
-        StatusBadge::Created => i18n::STATUS_CREATED,
-        StatusBadge::Queued => i18n::STATUS_QUEUED,
-        StatusBadge::Starting => i18n::STATUS_STARTING,
-        StatusBadge::Idle => i18n::STATUS_IDLE,
-        StatusBadge::Running => i18n::STATUS_RUNNING,
-        StatusBadge::WaitingUser => i18n::STATUS_WAITING_USER,
-        StatusBadge::Compacting => i18n::STATUS_COMPACTING,
-        StatusBadge::Done => i18n::STATUS_DONE,
-        StatusBadge::Error => i18n::STATUS_ERROR,
-        StatusBadge::Stopped => i18n::STATUS_STOPPED,
-        StatusBadge::Interrupted => i18n::STATUS_INTERRUPTED,
+        StatusBadge::Created => i18n::status_created(),
+        StatusBadge::Queued => i18n::status_queued(),
+        StatusBadge::Starting => i18n::status_starting(),
+        StatusBadge::Idle => i18n::status_idle(),
+        StatusBadge::Running => i18n::status_running(),
+        StatusBadge::WaitingUser => i18n::status_waiting_user(),
+        StatusBadge::Compacting => i18n::status_compacting(),
+        StatusBadge::Done => i18n::status_done(),
+        StatusBadge::Error => i18n::status_error(),
+        StatusBadge::Stopped => i18n::status_stopped(),
+        StatusBadge::Interrupted => i18n::status_interrupted(),
     }
 }
 
-/// Background color associated with a status badge.
-pub fn color(badge: StatusBadge) -> Color {
+/// Semantic status color for `badge` resolved from the active theme tokens.
+pub fn color_for(theme: &Theme, badge: StatusBadge) -> Color {
+    let t = style::tokens(theme);
     match badge {
-        StatusBadge::Created => Color::from_rgb8(0x6b, 0x72, 0x80),
-        StatusBadge::Queued => Color::from_rgb8(0x25, 0x63, 0xeb),
-        StatusBadge::Starting => Color::from_rgb8(0x08, 0x91, 0xb2),
-        StatusBadge::Idle => Color::from_rgb8(0x47, 0x55, 0x69),
-        StatusBadge::Running => Color::from_rgb8(0x16, 0xa3, 0x4a),
-        StatusBadge::WaitingUser => Color::from_rgb8(0xd9, 0x77, 0x06),
-        StatusBadge::Compacting => Color::from_rgb8(0x7c, 0x3a, 0xed),
-        StatusBadge::Done => Color::from_rgb8(0x0d, 0x94, 0x88),
-        StatusBadge::Error => Color::from_rgb8(0xdc, 0x26, 0x26),
-        StatusBadge::Stopped => Color::from_rgb8(0x57, 0x5f, 0x6b),
-        StatusBadge::Interrupted => Color::from_rgb8(0xea, 0x58, 0x0c),
+        StatusBadge::Created | StatusBadge::Idle | StatusBadge::Stopped => t.disabled,
+        StatusBadge::Queued | StatusBadge::Starting => t.info,
+        StatusBadge::Running => t.warning,
+        StatusBadge::WaitingUser => t.info,
+        StatusBadge::Compacting => t.violet,
+        StatusBadge::Done => t.success,
+        StatusBadge::Error => t.danger,
+        StatusBadge::Interrupted => t.primary,
     }
 }
 
-/// Renders a compact colored badge with its English status label.
+/// Status pill style using the theme-resolved semantic badge color.
+pub fn pill(badge: StatusBadge) -> impl Fn(&Theme) -> container::Style + 'static {
+    move |theme| style::status_pill(color_for(theme, badge))(theme)
+}
+
+/// Circular status dot style using the theme-resolved semantic badge color.
+pub fn dot(badge: StatusBadge) -> impl Fn(&Theme) -> container::Style + 'static {
+    move |theme| style::dot(color_for(theme, badge))(theme)
+}
+
+/// Renders a compact colored badge with its localized status label.
 pub fn view<'a>(badge: StatusBadge) -> Element<'a, Message> {
-    container(text(label(badge)).size(11))
-        .padding([1, 6])
-        .style(move |_theme| {
-            container::Style::default()
-                .background(color(badge))
-                .color(Color::WHITE)
-        })
+    container(text(label(badge)).size(style::TEXT_MIN))
+        .padding([2.0, 6.0])
+        .style(pill(badge))
         .into()
 }

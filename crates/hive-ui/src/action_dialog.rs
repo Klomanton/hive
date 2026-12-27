@@ -100,7 +100,7 @@ impl ActionDialog {
             .fields
             .iter_mut()
             .find(|field| field.spec.id == field_id)
-            .ok_or_else(|| format!("{}: {field_id}", i18n::ACTION_DIALOG_UNKNOWN_FIELD))?;
+            .ok_or_else(|| format!("{}: {field_id}", i18n::action_dialog_unknown_field()))?;
         match field.spec.kind {
             FieldKind::Text | FieldKind::Duration => {
                 field.text = value.into();
@@ -108,7 +108,7 @@ impl ActionDialog {
             }
             FieldKind::Select { .. } => Err(format!(
                 "{}: {field_id}",
-                i18n::ACTION_DIALOG_NOT_TEXT_FIELD
+                i18n::action_dialog_not_text_field()
             )),
         }
     }
@@ -120,13 +120,13 @@ impl ActionDialog {
             .fields
             .iter_mut()
             .find(|field| field.spec.id == field_id)
-            .ok_or_else(|| format!("{}: {field_id}", i18n::ACTION_DIALOG_UNKNOWN_FIELD))?;
+            .ok_or_else(|| format!("{}: {field_id}", i18n::action_dialog_unknown_field()))?;
         match &field.spec.kind {
             FieldKind::Select { options } => {
                 if index >= options.len() {
                     return Err(format!(
                         "{}: {field_id} ({index})",
-                        i18n::ACTION_DIALOG_OPTION_OUT_OF_RANGE
+                        i18n::action_dialog_option_out_of_range()
                     ));
                 }
                 field.selected = Some(index);
@@ -134,7 +134,7 @@ impl ActionDialog {
             }
             FieldKind::Text | FieldKind::Duration => Err(format!(
                 "{}: {field_id}",
-                i18n::ACTION_DIALOG_NOT_SELECT_FIELD
+                i18n::action_dialog_not_select_field()
             )),
         }
     }
@@ -146,14 +146,14 @@ impl ActionDialog {
             match &field.spec.kind {
                 FieldKind::Text => {
                     if field.spec.required && field.text.trim().is_empty() {
-                        return Err(format!("{}: {id}", i18n::ACTION_DIALOG_FIELD_REQUIRED));
+                        return Err(format!("{}: {id}", i18n::action_dialog_field_required()));
                     }
                 }
                 FieldKind::Duration => {
                     let text = field.text.trim();
                     if text.is_empty() {
                         if field.spec.required {
-                            return Err(format!("{}: {id}", i18n::ACTION_DIALOG_FIELD_REQUIRED));
+                            return Err(format!("{}: {id}", i18n::action_dialog_field_required()));
                         }
                     } else {
                         parse_duration_minutes(text).map_err(|reason| format!("{reason}: {id}"))?;
@@ -162,10 +162,13 @@ impl ActionDialog {
                 FieldKind::Select { options } => {
                     if let Some(index) = field.selected {
                         if index >= options.len() {
-                            return Err(format!("{}: {id}", i18n::ACTION_DIALOG_INVALID_SELECTION));
+                            return Err(format!(
+                                "{}: {id}",
+                                i18n::action_dialog_invalid_selection()
+                            ));
                         }
                     } else if field.spec.required {
-                        return Err(format!("{}: {id}", i18n::ACTION_DIALOG_FIELD_REQUIRED));
+                        return Err(format!("{}: {id}", i18n::action_dialog_field_required()));
                     }
                 }
             }
@@ -198,7 +201,7 @@ impl ActionDialog {
                 FieldKind::Select { options } => {
                     if let Some(index) = field.selected {
                         let option = options.get(index).ok_or_else(|| {
-                            format!("{}: {id}", i18n::ACTION_DIALOG_INVALID_SELECTION)
+                            format!("{}: {id}", i18n::action_dialog_invalid_selection())
                         })?;
                         payload.insert(id.to_owned(), Value::String(option.clone()));
                     }
@@ -218,7 +221,7 @@ impl ActionDialog {
                 | ActionDialogState::Failed(_)
                 | ActionDialogState::Submitting
         ) {
-            return Err(i18n::ACTION_DIALOG_INVALID_PAYLOAD.to_owned());
+            return Err(i18n::action_dialog_invalid_payload().to_owned());
         }
         let payload = self.payload_preview()?;
         self.preview = Some(payload.clone());
@@ -278,15 +281,15 @@ fn parse_duration_minutes(text: &str) -> Result<u64, String> {
     if trimmed.is_empty() {
         return Err(format!(
             "{}: {trimmed}",
-            i18n::ACTION_DIALOG_INVALID_DURATION
+            i18n::action_dialog_invalid_duration()
         ));
     }
     if trimmed.chars().all(|character| character.is_ascii_digit()) {
         let minutes: u64 = trimmed
             .parse()
-            .map_err(|_| i18n::ACTION_DIALOG_INVALID_DURATION.to_owned())?;
+            .map_err(|_| i18n::action_dialog_invalid_duration().to_owned())?;
         if minutes == 0 {
-            return Err(i18n::ACTION_DIALOG_INVALID_DURATION.to_owned());
+            return Err(i18n::action_dialog_invalid_duration().to_owned());
         }
         return Ok(minutes);
     }
@@ -299,31 +302,31 @@ fn parse_duration_minutes(text: &str) -> Result<u64, String> {
             .find(|character: char| !character.is_ascii_digit())
             .unwrap_or(rest.len());
         if digits_end == 0 {
-            return Err(i18n::ACTION_DIALOG_INVALID_DURATION.to_owned());
+            return Err(i18n::action_dialog_invalid_duration().to_owned());
         }
         let number: u64 = rest[..digits_end]
             .parse()
-            .map_err(|_| i18n::ACTION_DIALOG_INVALID_DURATION.to_owned())?;
+            .map_err(|_| i18n::action_dialog_invalid_duration().to_owned())?;
         rest = &rest[digits_end..];
         let mut chars = rest.chars();
         let Some(unit) = chars.next() else {
-            return Err(i18n::ACTION_DIALOG_INVALID_DURATION.to_owned());
+            return Err(i18n::action_dialog_invalid_duration().to_owned());
         };
         rest = chars.as_str();
         let minutes = match unit {
             'h' => number
                 .checked_mul(60)
-                .ok_or_else(|| i18n::ACTION_DIALOG_INVALID_DURATION.to_owned())?,
+                .ok_or_else(|| i18n::action_dialog_invalid_duration().to_owned())?,
             'm' => number,
-            _ => return Err(i18n::ACTION_DIALOG_INVALID_DURATION.to_owned()),
+            _ => return Err(i18n::action_dialog_invalid_duration().to_owned()),
         };
         total = total
             .checked_add(minutes)
-            .ok_or_else(|| i18n::ACTION_DIALOG_INVALID_DURATION.to_owned())?;
+            .ok_or_else(|| i18n::action_dialog_invalid_duration().to_owned())?;
         tokens += 1;
     }
     if tokens == 0 || total == 0 {
-        return Err(i18n::ACTION_DIALOG_INVALID_DURATION.to_owned());
+        return Err(i18n::action_dialog_invalid_duration().to_owned());
     }
     Ok(total)
 }

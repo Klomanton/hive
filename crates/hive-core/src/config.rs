@@ -3,7 +3,8 @@
 //! Secrets are never stored in the config: any key that names a token, password, secret or key and
 //! carries a value is rejected before the config is deserialized.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -30,7 +31,10 @@ pub struct General {
     pub max_concurrent_sessions: u32,
     pub default_model: String,
     pub default_thinking: String,
+    pub default_preset: String,
     pub ui_policy: UiPolicy,
+    pub language: Language,
+    pub theme_preset: ThemePreset,
 }
 
 impl Default for General {
@@ -40,7 +44,10 @@ impl Default for General {
             max_concurrent_sessions: 3,
             default_model: "qwen-token-plan-individual/deepseek-v4.1-flash-1017".to_owned(),
             default_thinking: "high".to_owned(),
+            default_preset: String::new(),
             ui_policy: UiPolicy::Ask,
+            language: Language::En,
+            theme_preset: ThemePreset::Calm,
         }
     }
 }
@@ -51,6 +58,25 @@ pub enum UiPolicy {
     #[default]
     Ask,
     AutoTrustSafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    En,
+    Ru,
+}
+
+/// Built-in GUI color theme preset selected in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreset {
+    /// Calm graphite with the Orca accent (default).
+    #[default]
+    Calm,
+    /// Dark neon "Orca Neon" variant of the same layout.
+    Neon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -250,6 +276,12 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot write config {path}: {source}")]
+    Write {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid config TOML: {0}")]
     Toml(TomlError),
     #[error("secret key `{key}` must not carry a value; hive does not store secrets")]
@@ -326,6 +358,58 @@ impl Config {
         reject_secrets(&value)?;
         let config: Config = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         Ok(config)
+    }
+
+    /// Serializes the whole config as pretty TOML and writes it atomically.
+    ///
+    /// Missing parent directories are created, the text is written to a temporary file in the
+    /// same directory and the temporary file is renamed over `path`. The temporary file is
+    /// removed if writing or renaming fails.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        let display_path = path.display().to_string();
+        let text = toml::to_string_pretty(self).map_err(|error| ConfigError::Write {
+            path: display_path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        })?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                    path: display_path.clone(),
+                    source,
+                })?;
+            }
+        }
+        let temp_path = temp_path_for(path);
+        std::fs::write(&temp_path, text.as_bytes()).map_err(|source| {
+            let _ = std::fs::remove_file(&temp_path);
+            ConfigError::Write {
+                path: display_path.clone(),
+                source,
+            }
+        })?;
+        std::fs::rename(&temp_path, path).map_err(|source| {
+            let _ = std::fs::remove_file(&temp_path);
+            ConfigError::Write {
+                path: display_path.clone(),
+                source,
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let temp_name = format!(".{file_name}.{}.{sequence}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
     }
 }
 

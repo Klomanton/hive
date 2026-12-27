@@ -59,17 +59,17 @@ pub enum SessionState {
     Created,
     /// Waiting for the concurrency limit.
     Queued,
-    /// Process started, RPC not answered yet.
+    /// Process started, first running transition not confirmed yet.
     Starting,
     /// Process alive, no run in progress.
     Idle,
-    /// A run is in progress (`agent_start` seen).
+    /// Process alive and working (running).
     Running,
-    /// An extension UI request is waiting for the user.
+    /// Waiting for the user (legacy RPC state, not emitted by console sessions).
     WaitingUser,
-    /// Context compaction in progress (a flag on top of the previous state).
+    /// Context compaction in progress (legacy RPC state, not emitted by console sessions).
     Compacting,
-    /// Run finished successfully (`agent_settled`).
+    /// Run finished successfully (legacy RPC state, not emitted by console sessions).
     Done,
     /// Provider error, non-zero exit, aborted by the provider.
     Error,
@@ -96,7 +96,7 @@ impl SessionState {
         }
     }
 
-    /// Terminal states never move back to `running` without a new prompt or a resume.
+    /// Terminal states never move back to `running` without a resume.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,

@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>hive — варианты дизайна GUI</title>
+<style>
+  :root { --sans: "Adwaita Sans", "Noto Sans", sans-serif; --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background:#000; font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+  section.art { position: relative; width: 1440px; height: 900px; overflow: hidden; }
+  section.art:not(:target) { display: none; }
+  .win { position:absolute; inset:0; display:flex; flex-direction:column; }
+  .ico { width:16px; height:16px; display:inline-block; vertical-align:-3px; stroke: currentColor; fill:none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .row { display:flex; align-items:center; }
+  .grow { flex:1; }
+  .mono { font-family: var(--mono); }
+  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; line-height:18px; }
+  .kbd { font-family: var(--mono); font-size:11px; padding:1px 5px; border-radius:4px; border:1px solid; }
+
+  /* ---------- shared terminal content ---------- */
+  .term { font-family: var(--mono); font-size:13px; line-height:20px; padding:16px 20px; white-space:pre-wrap; }
+  .term .g { color:#6f7684; } .term .b { font-weight:700; }
+  .prompt { font-weight:700; }
+
+  /* =============== A. CALM DEVELOPER TOOL =============== */
+  #a { background:#0b0c10; color:#f5f6f8; }
+  #a .topbar { height:46px; background:#0f1014; border-bottom:1px solid #24262d; padding:0 12px; gap:10px; }
+  #a .brand { font-weight:700; font-size:14px; letter-spacing:.2px; display:flex; gap:8px; align-items:center; width:268px; }
+  #a .brandmark { width:20px; height:20px; border-radius:6px; background:#ff2e63; display:grid; place-items:center; color:#1c0210; font-size:12px; font-weight:800; }
+  #a .navtab { padding:5px 10px; border-radius:6px; font-size:13px; color:#b8bcc7; }
+  #a .navtab.on { background:#1c1f26; color:#f5f6f8; font-weight:600; }
+  #a .iconbtn { width:30px; height:30px; border-radius:6px; display:grid; place-items:center; color:#868b99; }
+  #a .body { display:flex; flex:1; min-height:0; }
+  #a .side { width:280px; background:#0f1014; border-right:1px solid #24262d; display:flex; flex-direction:column; }
+  #a .sidehead { padding:12px 12px 8px; display:flex; align-items:center; justify-content:space-between; }
+  #a .sidehead h3 { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:#868b99; font-weight:600; }
+  #a .search { margin:0 12px 10px; height:32px; border:1px solid #24262d; border-radius:6px; background:#0b0c10; display:flex; align-items:center; gap:8px; padding:0 10px; color:#868b99; font-size:13px; }
+  #a .proj { padding:8px 12px 4px; display:flex; align-items:center; gap:8px; font-size:13px; font-weight:600; color:#f5f6f8; }
+  #a .proj .cnt { margin-left:auto; font-size:11px; color:#868b99; font-weight:500; }
+  #a .srow { margin:1px 8px; padding:7px 10px 7px 12px; border-radius:6px; display:flex; gap:10px; align-items:flex-start; position:relative; }
+  #a .srow.on { background:#1c1f26; }
+  #a .srow.on::before { content:""; position:absolute; left:0; top:8px; bottom:8px; width:3px; border-radius:2px; background:#ff2e63; }
+  #a .srow .t { font-size:13px; font-weight:500; color:#f5f6f8; }
+  #a .srow .m { font-size:10px; color:#868b99; margin-top:2px; }
+  #a .srow .pill { margin-left:auto; font-size:10px; padding:1px 6px; }
+  #a .sidefoot { margin-top:auto; border-top:1px solid #24262d; padding:8px; }
+  #a .sidefoot .srow { margin:0; }
+  #a .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #a .shead { height:50px; border-bottom:1px solid #24262d; padding:0 16px; display:flex; align-items:center; gap:12px; }
+  #a .shead h2 { font-size:15px; font-weight:600; }
+  #a .shead .meta { font-size:12px; color:#868b99; }
+  #a .termcard { flex:1; margin:12px; border:1px solid #24262d; border-radius:8px; background:#0d0e13; overflow:hidden; }
+  #a .statusbar { height:28px; background:#0f1014; border-top:1px solid #24262d; padding:0 12px; display:flex; align-items:center; gap:16px; font-size:11px; color:#868b99; }
+  #a .kbd { border-color:#33363f; color:#b8bcc7; background:#16181d; }
+
+  /* =============== B. AGENT COCKPIT =============== */
+  #b { background:#0d0e12; color:#f2f4f8; }
+  #b .topbar { height:48px; background:#121419; border-bottom:1px solid #23262e; padding:0 12px; gap:8px; }
+  #b .brand { font-weight:700; font-size:14px; display:flex; align-items:center; gap:8px; }
+  #b .brandmark { width:22px; height:22px; border-radius:6px; background:#ff2e63; display:grid; place-items:center; color:#1c0210; font-weight:800; font-size:12px; }
+  #b .crumbs { font-size:13px; color:#a2a8b6; margin-left:8px; }
+  #b .body { display:flex; flex:1; min-height:0; }
+  #b .side { width:264px; background:#101217; border-right:1px solid #23262e; display:flex; flex-direction:column; }
+  #b .sidehead { padding:12px; display:flex; align-items:center; justify-content:space-between; }
+  #b .sidehead h3 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:#8a90a0; font-weight:600; }
+  #b .search { margin:0 12px 10px; height:32px; border:1px solid #23262e; border-radius:6px; background:#0c0d11; display:flex; align-items:center; gap:8px; padding:0 10px; color:#8a90a0; font-size:13px; }
+  #b .proj { padding:8px 12px 6px; font-size:12px; font-weight:600; color:#a2a8b6; display:flex; gap:8px; align-items:center; }
+  #b .card { margin:4px 8px; padding:9px 10px; border:1px solid #23262e; border-radius:8px; background:#14161c; }
+  #b .card.on { border-color:#ff2e63; background:#1a1218; }
+  #b .card .t { font-size:13px; font-weight:600; display:flex; align-items:center; gap:8px; }
+  #b .card .m { font-size:11px; color:#8a90a0; margin-top:4px; display:flex; gap:8px; align-items:center; }
+  #b .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #b .shead { height:54px; border-bottom:1px solid #23262e; padding:0 16px; display:flex; align-items:center; gap:10px; background:#111318; }
+  #b .shead h2 { font-size:15px; font-weight:600; }
+  #b .shead .meta { font-size:12px; color:#8a90a0; }
+  #b .shead .btn { height:30px; padding:0 10px; border-radius:6px; border:1px solid #2b2f39; font-size:12px; color:#d5d9e2; display:inline-flex; align-items:center; gap:6px; background:#161922; }
+  #b .tabs { height:38px; border-bottom:1px solid #23262e; display:flex; align-items:flex-end; gap:2px; padding:0 12px; background:#111318; }
+  #b .tab { padding:8px 12px; font-size:12px; color:#8a90a0; border-bottom:2px solid transparent; }
+  #b .tab.on { color:#f2f4f8; border-color:#ff2e63; font-weight:600; }
+  #b .termcard { flex:1; margin:12px; border:1px solid #23262e; border-radius:10px; background:#0b0c10; overflow:hidden; }
+  #b .right { width:312px; background:#101217; border-left:1px solid #23262e; padding:12px; display:flex; flex-direction:column; gap:10px; }
+  #b .panel { border:1px solid #23262e; border-radius:8px; background:#14161c; padding:10px 12px; }
+  #b .panel h4 { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:#8a90a0; font-weight:600; margin-bottom:8px; }
+  #b .kv { display:flex; justify-content:space-between; font-size:12px; padding:3px 0; }
+  #b .kv span:first-child { color:#8a90a0; }
+  #b .act { display:flex; align-items:center; gap:8px; padding:7px 8px; border-radius:6px; font-size:12px; color:#d5d9e2; }
+  #b .act:hover { background:#1c1f28; }
+  #b .statusbar { height:28px; background:#101217; border-top:1px solid #23262e; padding:0 12px; display:flex; align-items:center; gap:16px; font-size:11px; color:#8a90a0; }
+
+  /* =============== C. NATIVE / GHOSTTY MINIMAL =============== */
+  #c { background:#11131a; color:#e6e9ef; font-family: var(--mono); }
+  #c .topstrip { height:34px; background:#0d0f15; border-bottom:1px solid #1e212b; display:flex; align-items:center; padding:0 14px; gap:14px; font-size:12px; color:#8b93a7; }
+  #c .topstrip .active { color:#7aa2f7; }
+  #c .body { display:flex; flex:1; min-height:0; }
+  #c .side { width:226px; background:#0d0f15; border-right:1px solid #1e212b; padding:10px 8px; font-size:12px; }
+  #c .side .lbl { color:#57607a; font-size:10px; letter-spacing:.1em; text-transform:uppercase; padding:6px 8px 4px; }
+  #c .side .item { padding:6px 8px; border-radius:4px; color:#aab2c5; display:flex; gap:8px; align-items:center; }
+  #c .side .item.on { background:#1a1e2b; color:#e6e9ef; }
+  #c .side .item .st { margin-left:auto; font-size:10px; color:#e0af68; }
+  #c .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #c .term { flex:1; padding:18px 22px; }
+  #c .bottom { height:30px; background:#0d0f15; border-top:1px solid #1e212b; display:flex; align-items:center; padding:0 14px; gap:14px; font-size:11px; color:#6b7387; }
+  #c .palette { position:absolute; left:50%; top:330px; transform:translateX(-50%); width:560px; background:#161923; border:1px solid #2a3042; border-radius:10px; box-shadow:0 24px 60px rgba(0,0,0,.55); overflow:hidden; font-family:var(--mono); }
+  #c .palette .q { padding:12px 14px; font-size:13px; color:#e6e9ef; border-bottom:1px solid #232838; display:flex; gap:8px; }
+  #c .palette .q .ch { color:#7aa2f7; }
+  #c .palette .it { padding:8px 14px; font-size:12px; color:#aab2c5; display:flex; gap:10px; }
+  #c .palette .it.on { background:#1e2436; color:#e6e9ef; }
+  #c .palette .it .k { margin-left:auto; color:#57607a; }
+  #c .hint { position:absolute; right:16px; bottom:44px; font-size:11px; color:#57607a; font-family:var(--mono); }
+
+  /* =============== D. ORCA 2.0 =============== */
+  #d { background:#0b0910; color:#f2eef5; }
+  #d .topbar { height:46px; background:#120e18; border-bottom:1px solid #2a1b2f; padding:0 12px; gap:10px; }
+  #d .brand { font-family:var(--mono); font-weight:700; font-size:13px; letter-spacing:.06em; display:flex; align-items:center; gap:8px; width:268px; color:#f2eef5; }
+  #d .brandmark { width:20px; height:20px; border-radius:5px; background:#ff0055; box-shadow:0 0 12px rgba(255,0,85,.55); display:grid; place-items:center; color:#1a0009; font-weight:800; font-size:11px; font-family:var(--mono); }
+  #d .navtab { padding:5px 10px; border-radius:4px; font-size:12px; color:#b9a7b0; font-family:var(--mono); }
+  #d .navtab.on { background:#231322; color:#f2eef5; box-shadow:inset 0 -2px 0 #ff0055; }
+  #d .iconbtn { width:30px; height:30px; border-radius:5px; display:grid; place-items:center; color:#7f6b76; }
+  #d .body { display:flex; flex:1; min-height:0; }
+  #d .side { width:272px; background:#0e0b13; border-right:1px solid #2a1b2f; display:flex; flex-direction:column; }
+  #d .sidehead { padding:12px 12px 8px; display:flex; align-items:center; justify-content:space-between; }
+  #d .sidehead h3 { font-family:var(--mono); font-size:11px; letter-spacing:.12em; text-transform:uppercase; color:#7f6b76; font-weight:600; }
+  #d .search { margin:0 12px 10px; height:32px; border:1px solid #2a1b2f; border-radius:5px; background:#0b0910; display:flex; align-items:center; gap:8px; padding:0 10px; color:#7f6b76; font-size:12px; }
+  #d .proj { padding:8px 12px 4px; display:flex; align-items:center; gap:8px; font-family:var(--mono); font-size:12px; font-weight:600; color:#f2eef5; }
+  #d .srow { margin:1px 8px; padding:7px 10px 7px 12px; border-radius:5px; display:flex; gap:8px; align-items:center; position:relative; }
+  #d .srow.on { background:#1c1022; box-shadow:inset 2px 0 0 #ff0055; }
+  #d .srow .t { font-size:12px; font-weight:500; }
+  #d .srow .m { font-size:10px; color:#7f6b76; font-family:var(--mono); margin-top:2px; }
+  #d .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #d .shead { height:48px; border-bottom:1px solid #2a1b2f; padding:0 16px; display:flex; align-items:center; gap:12px; background:#0f0b15; }
+  #d .shead h2 { font-size:14px; font-weight:600; font-family:var(--mono); }
+  #d .shead .meta { font-family:var(--mono); font-size:11px; color:#7f6b76; }
+  #d .termcard { flex:1; margin:12px; border:1px solid #2a1b2f; border-radius:8px; background:#0a0810; overflow:hidden; box-shadow:0 0 0 1px rgba(255,0,85,.05), 0 8px 30px rgba(0,0,0,.35); }
+  #d .statusbar { height:28px; background:#120e18; border-top:1px solid #2a1b2f; padding:0 12px; display:flex; align-items:center; gap:16px; font-size:11px; color:#7f6b76; font-family:var(--mono); }
+  #d .kbd { border-color:#3a2440; color:#b9a7b0; background:#1c1022; }
+</style>
+</head>
+<body>
+
+<!-- ============================================================ A -->
+<section class="art" id="a">
+  <div class="win">
+    <div class="topbar row">
+      <div class="brand"><span class="brandmark">h</span> hive</div>
+      <div class="row grow" style="gap:4px">
+        <div class="navtab on">Сессии</div>
+        <div class="navtab">История</div>
+        <div class="navtab">Источники</div>
+        <div class="navtab">Подписки</div>
+        <div class="navtab">Терминал</div>
+      </div>
+      <div class="row" style="gap:4px">
+        <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/><path d="M12 7v5l3 2"/></svg></div>
+        <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+      </div>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="sidehead"><h3>Проекты</h3><div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></div></div>
+        <div class="search"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Поиск проекта…<span class="grow"></span><span class="kbd" style="font-size:10px">Ctrl+P</span></div>
+        <div class="proj"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> hive <span class="cnt">2 сессии</span></div>
+        <div class="srow on">
+          <span class="dot" style="background:#ffb020;margin-top:5px"></span>
+          <div><div class="t">Сессия 2</div><div class="m">выполняется · 12 мин</div></div>
+          <span class="pill" style="background:rgba(255,176,32,.14);color:#ffb020">running</span>
+        </div>
+        <div class="srow">
+          <span class="dot" style="background:#4da3ff;margin-top:5px"></span>
+          <div><div class="t">Сессия 1</div><div class="m">ждёт ответа · 3 мин</div></div>
+          <span class="pill" style="background:rgba(77,163,255,.14);color:#4da3ff">waiting</span>
+        </div>
+        <div class="proj" style="margin-top:8px"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> salistica <span class="cnt">0</span></div>
+        <div class="sidefoot">
+          <div class="srow"><svg class="ico" viewBox="0 0 24 24" style="color:#868b99"><path d="M12 3a9 9 0 1 0 9 9c0-.5 0-1-.1-1.4A7 7 0 0 1 12 3z"/></svg><div class="t" style="font-weight:400;color:#b8bcc7">Светлая тема</div></div>
+        </div>
+      </div>
+      <div class="main">
+        <div class="shead">
+          <h2>Сессия 2</h2>
+          <span class="pill" style="background:rgba(255,176,32,.14);color:#ffb020">● выполняется</span>
+          <span class="meta">opencode-go · deepseek-v4.1-flash</span>
+          <span class="grow"></span>
+          <span class="meta mono">12:04</span>
+          <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M9 4v16"/></svg></div>
+          <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></div>
+        </div>
+        <div class="termcard">
+          <div class="term" style="color:#d7dae2">
+<span class="prompt" style="color:#ff2e63">❯</span> <span class="b">pi</span> <span class="g">--preset planner</span>
+<span class="g">╭──────────────────────────────────────────────────────────╮</span>
+<span class="g">│</span>  <span class="b">pi</span> · личный агент для разработки                      <span class="g">│</span>
+<span class="g">│</span>  <span class="g">проект:</span> ~/work/hive                                  <span class="g">│</span>
+<span class="g">│</span>  <span class="g">модель:</span> opencode-go / deepseek-v4.1-flash            <span class="g">│</span>
+<span class="g">╰──────────────────────────────────────────────────────────╯</span>
+
+<span class="b">›</span> посмотри задачу T38 и предложи план
+<span class="g">· думает…</span>
+          </div>
+        </div>
+        <div class="statusbar">
+          <span class="row" style="gap:6px"><span class="kbd">Ctrl+K</span> Команды</span>
+          <span class="row" style="gap:6px"><span class="kbd">Ctrl+N</span> Новая сессия</span>
+          <span class="row" style="gap:6px"><span class="kbd">Ctrl+P</span> Проекты</span>
+          <span class="grow"></span>
+          <span class="row" style="gap:6px"><span class="dot" style="background:#00e676"></span> hived запущен</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ B -->
+<section class="art" id="b">
+  <div class="win">
+    <div class="topbar row">
+      <div class="brand"><span class="brandmark">h</span> hive</div>
+      <div class="crumbs">hive / Сессия 2</div>
+      <span class="grow"></span>
+      <div class="row" style="gap:4px">
+        <div class="iconbtn" style="width:30px;height:30px;display:grid;place-items:center;color:#8a90a0"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></div>
+        <div class="iconbtn" style="width:30px;height:30px;display:grid;place-items:center;color:#8a90a0"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+      </div>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="sidehead"><h3>Проекты и сессии</h3><span style="color:#8a90a0"><svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></div>
+        <div class="search"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Найти сессию…</div>
+        <div class="proj"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> hive <span style="margin-left:auto;color:#8a90a0;font-size:11px">2 / 4</span></div>
+        <div class="card on">
+          <div class="t"><span class="dot" style="background:#ffb020"></span> Сессия 2 <span class="pill" style="background:rgba(255,176,32,.14);color:#ffb020;margin-left:auto">выполняется</span></div>
+          <div class="m">12 мин · opencode-go</div>
+        </div>
+        <div class="card">
+          <div class="t"><span class="dot" style="background:#4da3ff"></span> Сессия 1 <span class="pill" style="background:rgba(77,163,255,.14);color:#4da3ff;margin-left:auto">ждёт ввода</span></div>
+          <div class="m">3 мин · opencode-go</div>
+        </div>
+        <div class="proj" style="margin-top:10px"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> salistica <span style="margin-left:auto;color:#8a90a0;font-size:11px">0 / 1</span></div>
+        <div class="card" style="border-style:dashed;background:transparent;color:#8a90a0;font-size:12px;display:flex;gap:8px;align-items:center"><svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Новая сессия</div>
+      </div>
+      <div class="main">
+        <div class="shead">
+          <h2>Сессия 2</h2>
+          <span class="pill" style="background:rgba(255,176,32,.14);color:#ffb020">● выполняется</span>
+          <span class="meta">12 мин · opencode-go / deepseek-v4.1-flash</span>
+          <span class="grow"></span>
+          <span class="btn"><svg class="ico" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg> Пауза</span>
+          <span class="btn"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
+        </div>
+        <div class="tabs">
+          <div class="tab on">Консоль pi</div>
+          <div class="tab">Дифф <span style="color:#00e676">+12</span> <span style="color:#ff4d5e">−3</span></div>
+          <div class="tab">Лог событий</div>
+        </div>
+        <div class="termcard">
+          <div class="term" style="color:#d7dae2">
+<span class="prompt" style="color:#ff2e63">❯</span> <span class="b">pi</span> <span class="g">--preset planner</span>
+<span class="g">╭──────────────────────────────────────────────────────────╮</span>
+<span class="g">│</span>  <span class="b">pi</span> · личный агент для разработки                      <span class="g">│</span>
+<span class="g">│</span>  <span class="g">проект:</span> ~/work/hive                                  <span class="g">│</span>
+<span class="g">│</span>  <span class="g">модель:</span> opencode-go / deepseek-v4.1-flash            <span class="g">│</span>
+<span class="g">╰──────────────────────────────────────────────────────────╯</span>
+
+<span class="b">›</span> посмотри задачу T38 и предложи план
+<span class="g">· думает…  <tokens: 12.4k></span>
+          </div>
+        </div>
+        <div class="statusbar">
+          <span>Ctrl+K команды</span><span>Ctrl+N новая сессия</span><span>Ctrl+P проекты</span><span>Ctrl+/ подсказки</span>
+          <span class="grow"></span><span><span class="dot" style="background:#00e676"></span> hived запущен</span>
+        </div>
+      </div>
+      <div class="right">
+        <div class="panel">
+          <h4>Контекст сессии</h4>
+          <div class="kv"><span>Статус</span><span style="color:#ffb020">выполняется</span></div>
+          <div class="kv"><span>Модель</span><span class="mono" style="font-size:11px">deepseek-v4.1-flash</span></div>
+          <div class="kv"><span>Подписка</span><span>opencode-go</span></div>
+          <div class="kv"><span>Идёт</span><span>12 мин</span></div>
+          <div class="kv"><span>Каталог</span><span class="mono" style="font-size:11px">~/work/hive</span></div>
+        </div>
+        <div class="panel">
+          <h4>Рабочее дерево</h4>
+          <div class="kv"><span>Ветка</span><span class="mono" style="font-size:11px">hive/ui-design</span></div>
+          <div class="kv"><span>Изменения</span><span><span style="color:#00e676">+12</span> <span style="color:#ff4d5e">−3</span> · 2 файла</span></div>
+          <div class="act" style="margin-top:6px;border:1px solid #2b2f39"><svg class="ico" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg> Открыть дифф</div>
+        </div>
+        <div class="panel">
+          <h4>Действия</h4>
+          <div class="act"><svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Новая сессия в этом проекте</div>
+          <div class="act"><svg class="ico" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M9 4v16"/></svg> Открыть терминал</div>
+          <div class="act"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg> Закрыть сессию</div>
+        </div>
+        <div class="panel" style="border-style:dashed;background:transparent">
+          <h4>Источник: demo</h4>
+          <div style="font-size:12px;color:#8a90a0">2 элемента · обновлено 1 мин назад</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ C -->
+<section class="art" id="c">
+  <div class="win">
+    <div class="topstrip">
+      <span class="active">1 sessions</span><span>2 history</span><span>3 sources</span><span>4 subs</span><span>5 terminal</span>
+      <span class="grow"></span><span>hived ●</span>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="lbl">projects</div>
+        <div class="item"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> hive</div>
+        <div class="item on" style="padding-left:20px"><span class="dot" style="background:#e0af68"></span> Сессия 2 <span class="st">run</span></div>
+        <div class="item" style="padding-left:20px"><span class="dot" style="background:#7aa2f7"></span> Сессия 1 <span class="st" style="color:#7aa2f7">wait</span></div>
+        <div class="item"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> salistica</div>
+        <div class="lbl" style="margin-top:14px">actions</div>
+        <div class="item">+ новая сессия <span style="margin-left:auto;color:#57607a">^N</span></div>
+        <div class="item">⌕ проекты <span style="margin-left:auto;color:#57607a">^P</span></div>
+      </div>
+      <div class="main">
+        <div class="term">
+<span class="g"># ~/work/hive · сессия 2 · opencode-go/deepseek-v4.1-flash</span>
+
+<span style="color:#7aa2f7">❯</span> <span class="b">pi</span> <span class="g">--preset planner</span>
+<span class="g">╭──────────────────────────────────────────────────────────╮</span>
+<span class="g">│</span>  pi · личный агент для разработки                        <span class="g">│</span>
+<span class="g">│</span>  проект: ~/work/hive                                    <span class="g">│</span>
+<span class="g">╰──────────────────────────────────────────────────────────╯</span>
+
+<span class="b">›</span> посмотри задачу T38 и предложи план
+<span class="g">· думает…</span>
+        </div>
+        <div class="bottom">
+          <span>hive</span><span>сессия 2</span><span>12 мин</span>
+          <span class="grow"></span><span>^K палитра команд · ^/ горячие клавиши</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="palette">
+    <div class="q"><span class="ch">❯</span> сессия</div>
+    <div class="it on"><span>+</span> Новая сессия <span class="k">Ctrl+N</span></div>
+    <div class="it"><span>▸</span> Перейти к Сессия 2 <span class="k">Ctrl+1</span></div>
+    <div class="it"><span>▸</span> Перейти к Сессия 1 <span class="k">Ctrl+2</span></div>
+    <div class="it"><span>▸</span> Закрыть вкладку <span class="k">Ctrl+W</span></div>
+    <div class="it"><span>▸</span> Открыть историю <span class="k">Ctrl+H</span></div>
+  </div>
+  <div class="hint">вар. C · monospace-native, chrome прячется</div>
+</section>
+
+<!-- ============================================================ D -->
+<section class="art" id="d">
+  <div class="win">
+    <div class="topbar row">
+      <div class="brand"><span class="brandmark">H</span> HIVE <span style="color:#ff0055;font-size:9px;letter-spacing:.18em;margin-left:2px">// CYBER</span></div>
+      <div class="row grow" style="gap:4px">
+        <div class="navtab on">СЕССИИ</div>
+        <div class="navtab">ИСТОРИЯ</div>
+        <div class="navtab">ИСТОЧНИКИ</div>
+        <div class="navtab">ПОДПИСКИ</div>
+        <div class="navtab">ТЕРМИНАЛ</div>
+      </div>
+      <div class="row" style="gap:4px">
+        <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9"/><path d="M12 7v5l3 2"/></svg></div>
+        <div class="iconbtn"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+      </div>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="sidehead"><h3>Проекты</h3><span style="color:#7f6b76"><svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></div>
+        <div class="search"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Поиск проекта…<span class="grow"></span><span class="kbd" style="font-size:10px">^P</span></div>
+        <div class="proj"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> hive <span style="margin-left:auto;color:#7f6b76;font-size:11px">2 сессии</span></div>
+        <div class="srow on"><span class="dot" style="background:#ff0055"></span><div><div class="t">Сессия 2</div><div class="m">running · 12 мин</div></div></div>
+        <div class="srow"><span class="dot" style="background:#00ffc8"></span><div><div class="t">Сессия 1</div><div class="m">waiting · 3 мин</div></div></div>
+        <div class="proj" style="margin-top:8px"><svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> salistica <span style="margin-left:auto;color:#7f6b76;font-size:11px">0</span></div>
+      </div>
+      <div class="main">
+        <div class="shead">
+          <h2>СЕССИЯ 2</h2>
+          <span class="pill" style="background:rgba(255,0,85,.16);color:#ff4d7d">● RUNNING</span>
+          <span class="meta">opencode-go / deepseek-v4.1-flash</span>
+          <span class="grow"></span>
+          <span class="meta">12:04</span>
+        </div>
+        <div class="termcard">
+          <div class="term" style="color:#e9e2ee">
+<span class="prompt" style="color:#ff0055">❯</span> <span class="b">pi</span> <span style="color:#7f6b76">--preset planner</span>
+<span style="color:#7f6b76">╭──────────────────────────────────────────────────────────╮</span>
+<span style="color:#7f6b76">│</span>  <span class="b">pi</span> · личный агент для разработки                      <span style="color:#7f6b76">│</span>
+<span style="color:#7f6b76">│</span>  <span style="color:#7f6b76">проект:</span> ~/work/hive                                  <span style="color:#7f6b76">│</span>
+<span style="color:#7f6b76">│</span>  <span style="color:#7f6b76">модель:</span> opencode-go / deepseek-v4.1-flash            <span style="color:#7f6b76">│</span>
+<span style="color:#7f6b76">╰──────────────────────────────────────────────────────────╯</span>
+
+<span class="b" style="color:#00ffc8">›</span> посмотри задачу T38 и предложи план
+<span style="color:#7f6b76">· думает…</span>
+          </div>
+        </div>
+        <div class="statusbar">
+          <span><span class="kbd">^K</span> команды</span><span><span class="kbd">^N</span> новая сессия</span><span><span class="kbd">^P</span> проекты</span>
+          <span class="grow"></span><span><span class="dot" style="background:#00e676"></span> hived запущен</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>

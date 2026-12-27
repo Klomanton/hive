@@ -1,6 +1,6 @@
 # ADR 0003: Terminal is only for the manual shell tab
 
-- **Status:** Accepted (v1.0; terminal backend superseded in part by ADR 0010)
+- **Status:** Superseded in part by ADR 0014 (agent sessions render in a console tab); terminal backend superseded in part by ADR 0010
 
 ## Context
 

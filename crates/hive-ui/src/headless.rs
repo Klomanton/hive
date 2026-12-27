@@ -13,15 +13,15 @@ use crate::i18n;
 pub enum Action {
     NewSession,
     ProjectPalette,
+    CommandPalette,
+    ShortcutsHelp,
     NextTab,
     CloseTab,
     CloseDialog,
-    SendPrompt,
-    Stop,
 }
 
 /// A normalized key press: control modifier plus a lowercase key name
-/// (`"n"`, `"p"`, `"tab"`, `"w"`, `"esc"`, `"enter"`, `"."`).
+/// (`"n"`, `"p"`, `"tab"`, `"w"`, `"esc"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCombo {
     pub ctrl: bool,
@@ -34,11 +34,11 @@ pub fn shortcut_for(key: &KeyCombo) -> Option<Action> {
     match (key.ctrl, name.as_str()) {
         (true, "n") => Some(Action::NewSession),
         (true, "p") => Some(Action::ProjectPalette),
+        (true, "k") => Some(Action::CommandPalette),
+        (true, "/") => Some(Action::ShortcutsHelp),
         (true, "tab") => Some(Action::NextTab),
         (true, "w") => Some(Action::CloseTab),
         (false, "esc") => Some(Action::CloseDialog),
-        (true, "enter") => Some(Action::SendPrompt),
-        (true, ".") => Some(Action::Stop),
         _ => None,
     }
 }
@@ -97,10 +97,10 @@ impl EmptyState {
     /// Single-line English message shown for this empty state.
     pub fn text(self) -> &'static str {
         match self {
-            Self::NoProjects => i18n::EMPTY_NO_PROJECTS,
-            Self::NoSessions => i18n::EMPTY_NO_SESSIONS,
-            Self::NoPi => i18n::EMPTY_NO_PI,
-            Self::NoModules => i18n::EMPTY_NO_MODULES,
+            Self::NoProjects => i18n::empty_no_projects(),
+            Self::NoSessions => i18n::empty_no_sessions(),
+            Self::NoPi => i18n::empty_no_pi(),
+            Self::NoModules => i18n::empty_no_modules(),
         }
     }
 }

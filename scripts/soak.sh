@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Soak run: 2 hours (or --fast: 300 s), 8 sessions with fake-pi, memory per spec §13.
+# Soak run: 2 hours (or --fast: 300 s), 8 console sessions with fake-console, memory per spec §13.
 #
-# Starts a private `hived` in a temporary sandbox, creates fake-pi sessions over the
+# Starts a private `hived` in a temporary sandbox, creates fake-console sessions over the
 # JSONL unix-socket protocol, keeps prompting them so they produce events, polls
 # `state.snapshot` for completions/errors and samples the daemon RSS from /proc.
 # See docs/plan-v1.1.md T27 and docs/spec-v1.md §13/§15.
@@ -13,8 +13,8 @@ usage() {
     cat <<'EOF'
 usage: scripts/soak.sh [options]
 
-Run a soak test against a real hived with fake-pi: creates sessions, keeps
-prompting them until the deadline and checks that the daemon stays responsive
+Run a soak test against a real hived with fake-console: creates console sessions,
+keeps prompting them until the deadline and checks that the daemon stays responsive
 and its peak RSS stays within the spec §13 limit (300 MB).
 
 options:
@@ -22,12 +22,12 @@ options:
       --fast         short local run: 300 seconds (5 minutes), T27 acceptance
       --seconds N    custom duration in seconds (default: 7200, 2 hours)
       --sessions N   number of concurrent sessions (default: 8)
-      --scenario NAME  fake-pi scenario from crates/hive-testkit/fixtures/scenarios
+      --scenario NAME  scenario label from crates/hive-testkit/fixtures/scenarios
                        (default: slow_stream; alternative: basic_run)
 
 environment:
   HIVE_SOAK_NO_BUILD=1   do not run cargo build; require existing binaries
-  HIVE_BIN_DIR=<dir>     directory containing hived, hive-cli and fake-pi
+  HIVE_BIN_DIR=<dir>     directory containing hived, hive-cli and fake-console
                          (default: ${CARGO_TARGET_DIR:-target}/debug)
   CARGO_TARGET_DIR=<dir> cargo target directory used to locate debug binaries
 
@@ -111,8 +111,8 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ "${HIVE_SOAK_NO_BUILD:-0}" != "1" ] && [ -z "${HIVE_BIN_DIR:-}" ]; then
-    echo "== building hived, hive-cli and fake-pi =="
-    cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi
+    echo "== building hived, hive-cli and fake-console =="
+    cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console
 fi
 
 if [ -n "${HIVE_BIN_DIR:-}" ]; then
@@ -122,17 +122,17 @@ else
 fi
 if [ ! -d "$BIN_DIR" ]; then
     echo "soak: binary directory not found: $BIN_DIR" >&2
-    echo "soak: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi" >&2
+    echo "soak: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console" >&2
     exit 1
 fi
 BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
 HIVED_BIN="$BIN_DIR/hived"
 HIVE_CLI="$BIN_DIR/hive-cli"
-FAKE_PI_BIN="$BIN_DIR/fake-pi"
-for binary in "$HIVED_BIN" "$HIVE_CLI" "$FAKE_PI_BIN"; do
+FAKE_CONSOLE_BIN="$BIN_DIR/fake-console"
+for binary in "$HIVED_BIN" "$HIVE_CLI" "$FAKE_CONSOLE_BIN"; do
     if [ ! -x "$binary" ]; then
         echo "soak: missing executable $binary" >&2
-        echo "soak: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-pi" >&2
+        echo "soak: build with: cargo build -p hive-daemon -p hive-cli -p hive-testkit --bin hived --bin hive-cli --bin fake-console" >&2
         exit 1
     fi
 done
@@ -186,8 +186,7 @@ mkdir -p \
     printf 'default_model = "fake/model"\n'
     printf 'default_thinking = "high"\n'
     printf '\n[pi]\n'
-    printf 'binary = "%s"\n' "$FAKE_PI_BIN"
-    printf 'extra_args = ["--scenario", "%s"]\n' "$SCENARIO_FILE"
+    printf 'binary = "%s"\n' "$FAKE_CONSOLE_BIN"
     printf '\n[notifications]\n'
     printf 'enabled = false\n'
     printf '\n[bar]\n'
@@ -204,7 +203,6 @@ export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_STATE_HOME="$HOME/.local/state"
 export XDG_CACHE_HOME="$HOME/.cache"
 export XDG_RUNTIME_DIR="$RUN_DIR"
-export FAKE_PI_SESSION_FILE="$SANDBOX/data/fake-pi-session.jsonl"
 
 "$HIVED_BIN" --socket "$SOCKET" --db "$DB_FILE" >"$SANDBOX/hived.out" 2>&1 &
 HIVED_PID=$!
@@ -376,7 +374,7 @@ try:
     client = Client(SOCKET_PATH)
     hello = client.request(
         "hello",
-        {"client": "soak.sh", "version": "0.1.0", "protocol": PROTOCOL_VERSION},
+        {"client": "soak.sh", "version": "0.2.0", "protocol": PROTOCOL_VERSION},
         REQUEST_TIMEOUT,
     )
     if not isinstance(hello, dict) or hello.get("protocol") != PROTOCOL_MAJOR:
@@ -479,7 +477,7 @@ try:
             for session_id in sessions:
                 entry = by_id.get(session_id)
                 state = entry.get("state") if entry else None
-                if state in ("done", "idle") and session_id not in in_flight:
+                if state == "running":
                     try:
                         client.request(
                             "sessions.prompt",
@@ -487,6 +485,7 @@ try:
                             REQUEST_TIMEOUT,
                         )
                         responses += 1
+                        completed_runs += 1
                         in_flight.add(session_id)
                     except Exception as exc:
                         fail("sessions.prompt failed for session %s: %s" % (session_id, exc))

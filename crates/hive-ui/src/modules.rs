@@ -263,16 +263,16 @@ impl ModuleTab {
     /// shown.
     pub fn empty_text(&self) -> Option<String> {
         match &self.state {
-            ModuleTabState::Loading => Some(i18n::MODULES_LOADING.to_owned()),
-            ModuleTabState::Disabled => Some(i18n::MODULES_DISABLED.to_owned()),
+            ModuleTabState::Loading => Some(i18n::modules_loading().to_owned()),
+            ModuleTabState::Disabled => Some(i18n::modules_disabled().to_owned()),
             ModuleTabState::Error(reason) => {
-                Some(format!("{}: {reason}", i18n::MODULES_FAILED_PREFIX))
+                Some(format!("{}: {reason}", i18n::modules_failed_prefix()))
             }
             ModuleTabState::Ready(items) => {
                 if items.is_empty() {
-                    Some(i18n::MODULES_NO_ITEMS.to_owned())
+                    Some(i18n::modules_no_items().to_owned())
                 } else if self.items().is_empty() {
-                    Some(i18n::MODULES_NO_MATCH.to_owned())
+                    Some(i18n::modules_no_match().to_owned())
                 } else {
                     None
                 }

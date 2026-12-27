@@ -36,17 +36,17 @@ fn git_repo(root: &Path, name: &str) -> std::path::PathBuf {
 #[test]
 fn terminal_page_strings_are_english() {
     let strings = [
-        i18n::TERMINAL_BUTTON,
-        i18n::TERMINAL_TITLE,
-        i18n::TERMINAL_BACK,
-        i18n::TERMINAL_OPEN,
-        i18n::TERMINAL_CLOSE,
-        i18n::TERMINAL_INPUT_PLACEHOLDER,
-        i18n::TERMINAL_SEND,
-        i18n::TERMINAL_EMPTY,
-        i18n::TERMINAL_NO_ACTIVE_PROJECT,
-        i18n::TERMINAL_PANE_UNAVAILABLE,
-        i18n::TERMINAL_INPUT_FAILED,
+        i18n::terminal_button(),
+        i18n::terminal_title(),
+        i18n::terminal_back(),
+        i18n::terminal_open(),
+        i18n::terminal_close(),
+        i18n::terminal_input_placeholder(),
+        i18n::terminal_send(),
+        i18n::terminal_empty(),
+        i18n::terminal_no_active_project(),
+        i18n::terminal_pane_unavailable(),
+        i18n::terminal_input_failed(),
     ];
     for value in strings {
         assert!(
@@ -84,7 +84,7 @@ fn terminal_page_empty_state_renders_headlessly() {
 
     let _ = app.update(Message::TerminalOpenTab);
     assert_eq!(app.terminal_tabs().tab_count(), 0);
-    assert_eq!(app.status(), Some(i18n::TERMINAL_NO_ACTIVE_PROJECT));
+    assert_eq!(app.status(), Some(i18n::terminal_no_active_project()));
 
     let _ = app.update(Message::CloseTerminal);
     assert_eq!(app.page(), AppPage::Workspace);

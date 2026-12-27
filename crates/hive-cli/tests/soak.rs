@@ -56,7 +56,7 @@ fn soak_help_lists_key_options_and_defaults() {
         "--seconds",
         "--sessions",
         "--scenario",
-        "fake-pi",
+        "fake-console",
         "slow_stream",
         "basic_run",
         "7200",
@@ -75,7 +75,7 @@ fn soak_help_lists_key_options_and_defaults() {
 fn soak_script_mentions_fake_pi_memory_limit_and_fast_mode() {
     let script = std::fs::read_to_string(soak_script()).expect("read scripts/soak.sh");
     for needle in [
-        "fake-pi",
+        "fake-console",
         "RSS",
         "300",
         "--fast",
@@ -99,7 +99,7 @@ fn short_soak_smoke_passes_when_helper_binaries_are_built() {
         eprintln!("skipping soak smoke: cannot locate binary directory");
         return;
     };
-    for binary in ["hived", "fake-pi"] {
+    for binary in ["hived", "fake-console"] {
         if !bin_dir.join(binary).is_file() {
             eprintln!(
                 "skipping soak smoke: {} is not built next to hive-cli",

@@ -1,4 +1,4 @@
-use hive_core::config::{General, PipelineMode, UiPolicy};
+use hive_core::config::{General, Language, PipelineMode, ThemePreset, UiPolicy};
 use hive_core::Config;
 
 #[test]
@@ -11,7 +11,10 @@ fn defaults_match_spec_8_3() {
         "qwen-token-plan-individual/deepseek-v4.1-flash-1017"
     );
     assert_eq!(config.general.default_thinking, "high");
+    assert_eq!(config.general.default_preset, "");
     assert_eq!(config.general.ui_policy, UiPolicy::Ask);
+    assert_eq!(config.general.language, Language::En);
+    assert_eq!(config.general.theme_preset, ThemePreset::Calm);
     assert_eq!(config.pi.binary, "pi");
     assert!(config.pi.extra_args.is_empty());
     assert!(config.notifications.enabled);
@@ -177,4 +180,173 @@ fn toml_errors_redact_values_and_report_position() {
         wrong_type_message.contains("expected u32"),
         "message = {wrong_type_message}"
     );
+}
+
+#[test]
+fn parses_default_preset_and_defaults_to_empty() {
+    assert_eq!(Config::default().general.default_preset, "");
+    let config = Config::parse(
+        r#"
+[general]
+default_preset = "planner"
+default_model = "prov/model"
+default_thinking = "low"
+"#,
+    )
+    .expect("config with default_preset parses");
+    assert_eq!(config.general.default_preset, "planner");
+    assert_eq!(config.general.default_model, "prov/model");
+    assert_eq!(config.general.default_thinking, "low");
+}
+
+#[test]
+fn parses_language() {
+    let config = Config::parse(
+        r#"
+[general]
+language = "ru"
+"#,
+    )
+    .expect("language config parses");
+    assert_eq!(config.general.language, Language::Ru);
+
+    let english = Config::parse(
+        r#"
+[general]
+language = "en"
+"#,
+    )
+    .expect("english language config parses");
+    assert_eq!(english.general.language, Language::En);
+}
+
+#[test]
+fn parses_theme_preset_and_defaults_to_calm() {
+    assert_eq!(Config::default().general.theme_preset, ThemePreset::Calm);
+
+    let partial = Config::parse(
+        r#"
+[general]
+max_concurrent_sessions = 4
+"#,
+    )
+    .expect("partial config without theme_preset parses");
+    assert_eq!(partial.general.theme_preset, ThemePreset::Calm);
+
+    let neon = Config::parse(
+        r#"
+[general]
+theme_preset = "neon"
+"#,
+    )
+    .expect("neon theme_preset parses");
+    assert_eq!(neon.general.theme_preset, ThemePreset::Neon);
+
+    let calm = Config::parse(
+        r#"
+[general]
+theme_preset = "calm"
+"#,
+    )
+    .expect("calm theme_preset parses");
+    assert_eq!(calm.general.theme_preset, ThemePreset::Calm);
+}
+
+#[test]
+fn theme_preset_save_round_trips_calm_and_neon() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for (preset, expected) in [
+        (ThemePreset::Calm, "theme_preset = \"calm\""),
+        (ThemePreset::Neon, "theme_preset = \"neon\""),
+    ] {
+        let mut config = Config::default();
+        config.general.theme_preset = preset;
+        config.save(&path).expect("config saves");
+        let saved = std::fs::read_to_string(&path).expect("saved config readable");
+        assert!(saved.contains(expected), "saved config = {saved}");
+        let loaded = Config::load(&path).expect("saved config loads");
+        assert_eq!(loaded.general.theme_preset, preset);
+        assert_eq!(loaded, config);
+    }
+}
+
+#[test]
+fn rejects_invalid_theme_preset() {
+    let err = Config::parse(
+        r#"
+[general]
+theme_preset = "cyber"
+"#,
+    )
+    .expect_err("unknown theme_preset must fail");
+    assert!(err.to_string().contains("invalid config TOML"));
+}
+
+#[test]
+fn rejects_invalid_language() {
+    let err = Config::parse(
+        r#"
+[general]
+language = "de"
+"#,
+    )
+    .expect_err("unknown language must fail");
+    assert!(err.to_string().contains("invalid config TOML"));
+}
+
+#[test]
+fn save_creates_parent_directories_and_round_trips() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("config.toml");
+    let mut config = Config::default();
+    config.general.language = Language::Ru;
+    config.general.default_model = "provider/model-ru".to_owned();
+    config.general.default_preset = "planner".to_owned();
+    config.general.max_concurrent_sessions = 7;
+    config.pipelines.default_mode = PipelineMode::Hive;
+
+    config.save(&path).expect("config saves");
+    assert!(path.exists(), "save must create missing parent directories");
+    let saved = std::fs::read_to_string(&path).expect("saved config readable");
+    assert!(
+        saved.contains("language = \"ru\""),
+        "saved config = {saved}"
+    );
+    assert!(
+        saved.contains("default_preset = \"planner\""),
+        "saved config = {saved}"
+    );
+    let leftovers = std::fs::read_dir(path.parent().expect("parent"))
+        .expect("read parent")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "temporary file must be gone: {leftovers:?}"
+    );
+
+    let loaded = Config::load(&path).expect("saved config loads");
+    assert_eq!(loaded.general.language, Language::Ru);
+    assert_eq!(loaded.general.default_model, "provider/model-ru");
+    assert_eq!(loaded.general.default_preset, "planner");
+    assert_eq!(loaded, config);
+}
+
+#[test]
+fn save_overwrites_existing_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let mut first = Config::default();
+    first.general.language = Language::Ru;
+    first.save(&path).expect("first save");
+    let mut second = Config::default();
+    second.general.language = Language::En;
+    second.general.default_preset = "planner".to_owned();
+    second.save(&path).expect("second save");
+    let loaded = Config::load(&path).expect("config loads");
+    assert_eq!(loaded.general.language, Language::En);
+    assert_eq!(loaded.general.default_preset, "planner");
 }

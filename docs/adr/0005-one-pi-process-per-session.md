@@ -1,6 +1,6 @@
 # ADR 0005: One pi process per session
 
-- **Status:** Accepted (v1.0)
+- **Status:** Accepted (v1.0); spawn mode (`--mode rpc`) superseded by ADR 0014
 
 ## Context
 

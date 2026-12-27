@@ -5,6 +5,109 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+Release of the v1.0 milestone with console-only sessions; supersedes the RPC/native-chat
+architecture of 0.1.0. Agent sessions are now console-only — every session is an interactive `pi`
+TUI in a PTY owned by `hived` (ADR 0014) — together with the Calm / Orca Neon GUI redesign (waves
+U1–U4), a Russian/English UI and the Settings window. The earlier RPC and native-chat architecture
+of 0.1.0 was removed.
+
+### Added
+
+- **Settings window**: the topbar Settings button opens a modal with the interface
+  language (English/Русский), Theme (Calm / Orca Neon), default model and default preset. Language,
+  Theme, default model and default preset are selected from searchable dropdowns; the model and
+  preset lists are fed by pi's `models-store.json` and `presets.json` from the configured agent
+  directory, the current value is kept as an option when absent from the catalog, and the preset
+  dropdown includes "No preset" ("Без пресета"). Saving validates the model, writes the values to
+  `~/.config/hive/config.toml` under `[general]` (`language`, `theme_preset`, `default_model`,
+  `default_preset`) atomically, switches the UI language and theme immediately and applies the
+  defaults to new sessions via `sessions.create` without restarting the daemon.
+- **Localized UI with runtime language switch**: every UI string in `hive-ui/src/i18n.rs` is now
+  a function returning English or Russian according to the global language state
+  (`language()`/`set_language()`), with Russian translations for all messages; the config gains
+  `language = "en" | "ru"` in `[general]` (default `"en"`).
+- **Atomic config save**: `Config::save` serializes the whole config as pretty TOML, creates
+  missing parent directories, writes a temporary file in the same directory and renames it into
+  place (removing the temporary file on error).
+
+### Changed
+
+- **GUI redesign (waves U1–U4)**: calm graphite design system with the single Orca accent
+  (`#ff0055`), Orca cyan links/focus, 14/13/12 typography scale and Lucide icons; redesigned
+  topbar with section tabs, searchable 280 px sidebar with project groups and session rows, 50 px
+  session header, collapsible 312 px right-hand session context panel (auto-hidden below 1100 px)
+  and 28 px status bar with shortcut chips. Added the Ctrl+K command palette (actions, projects,
+  open sessions), Ctrl+/ keyboard shortcuts overlay, reusable empty-state cards with primary
+  actions on Workspace/History/Sources/Terminal/Subscriptions, and restyled every page and dialog
+  with tokens only. Shadows are limited to dialogs/overlays (with the vendored `iced_tiny_skia`
+  shadow-clip fix). Settings now has a Theme row with two presets, Calm and Orca Neon, persisted as
+  `theme_preset = "calm" | "neon"` in `[general]` (default `"calm"`) and applied immediately on
+  save; the console keeps its own Orca terminal palette.
+
+- **Searchable dropdowns everywhere**: every dropdown/select in the UI (Settings language, Theme,
+  default model and default preset; History project and state filters) now opens a reusable searchable
+  select overlay (`hive-ui/src/select.rs`, `hive-ui/src/views/select.rs`) instead of a plain
+  `pick_list`: type-to-filter search over option labels and values, Enter picks the first match,
+  and Esc/Cancel close only the select (leaving the settings modal open). This is the standard
+  component for any future dropdown/list selection.
+- **Daemon-backed project list**: the GUI now loads its project list from the daemon store
+  (`state.snapshot`/`projects.list`) instead of rescanning `project_roots` on every start; scanning
+  remains only as the offline/local fallback, so added and removed projects persist across restarts.
+- **Live-only startup restore**: on startup the GUI restores as open tabs/sidebar rows only
+  sessions that are still live (or already open); historical sessions stay only on the History page.
+- **Interactive folder picker for adding projects**: the "Add project" button now opens an overlay
+  folder browser instead of the manual path text form. Click subfolders to enter them, use Up to
+  return to the parent, see a `(git)` marker on repositories, type a path and press Enter to jump
+  to it, confirm with "Add this folder", and cancel with Esc.
+- **Console-only agent sessions**: every session is now an interactive `pi` TUI running in a PTY
+  owned by `hived` (`hive-term::RawPty`, forkpty with winsize before exec, 512 KiB output ring,
+  `SIGTERM`→`SIGKILL` process-group cleanup). The GUI attaches via `sessions.terminal`, feeds
+  live output from ephemeral `session.output` events into a `vt100` canvas, and forwards keys and
+  resizes with `sessions.input`/`sessions.resize`. Model, thinking and preset come from
+  `[general] default_model/default_thinking/default_preset` and `pi.extra_args`.
+- **Orca terminal palette**: the console always uses the Orca terminal profile (background
+  `#101116`, foreground `#00a2ff`, cursor `#9dff00`, ANSI cyberpunk-scarlet palette) independent
+  of the app light/dark theme, and clears the full pane with the terminal background before
+  drawing cells.
+- **Testkit**: added `fake-console` (PTY stand-in with ANSI banner and line protocol) for daemon,
+  CLI and GUI console tests; `fake-pi` remains for legacy testkit scenario tests.
+
+### Removed
+
+- `hive-pi` crate, `pi --mode rpc` integration, native markdown chat/timeline and streaming
+  renderer, extension UI prompt dialogs and `sessions.ui_response`, model/thinking pickers,
+  pipeline stepper/verdict UI, hive-side orchestration (`hive-core::orchestrator`,
+  `hive-daemon::orchestrator_task`), plus their tests and fixtures.
+
+### Fixed
+
+- Removing a project with stored sessions failed with a SQLite foreign-key error and the project
+  reappeared on restart; project removal now cascade-deletes the project's stored sessions and is
+  rejected with a `Conflict` error while the project still has live or queued sessions.
+- UI no longer rebuilds/redraws the window 20 times a second while idle — the 50 ms daemon poll
+  now emits a tick only when daemon events or background request results arrive (and once a
+  second while reconnecting to `hived`), eliminating idle CPU burn and window flicker.
+- Dialogs and overlays no longer darken to near-black and lose their header/background after
+  hovering rows or scrolling: a vendored `iced_tiny_skia` patch (`[patch.crates-io]` →
+  `vendor/iced_tiny_skia`) clips quad shadows to the damage/clip mask instead of stamping them
+  unclipped on every partial redraw.
+
+### Known limitations
+
+See [README.md](README.md#known-limitations) for the full v1.0 scope notes, including:
+
+- subscriptions are display-only (no automatic switching);
+- the 24 h quota-error log may be empty because the console supervisor does not parse provider
+  output, so auto-classification of provider quota errors from stream events is gone since ADR
+  0014;
+- attachments and images are not shown by hive (they stay inside pi's TUI);
+- no worktree or branch support (planned for v1.1);
+- Nexus/Trello modules are v1.1 (only the demo module ships);
+- custom `colors.toml` theme files are not loaded — only the built-in Calm / Orca Neon presets;
+- Linux/Wayland single-user only.
+
 ## [0.1.0] - 2026-12-23
 
 First v1.0 release of the hive desktop workspace for pi agents (Linux/Wayland, MIT).
@@ -57,4 +160,5 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.2.0]: https://github.com/Klomanton/hive/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Klomanton/hive/releases/tag/v0.1.0

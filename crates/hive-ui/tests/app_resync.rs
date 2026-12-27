@@ -1,5 +1,4 @@
-//! Connect/reconnect and seq-gap resync flow: snapshot refresh and resubscribe with `since`
-//! (spec §6).
+//! Connect/reconnect and seq-gap resync flow with console re-attachment via `sessions.terminal`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -11,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hive_core::{Config, SessionState};
+use hive_ipc::encode_bytes;
 use hive_ui::app::{App, Message};
 use hive_ui::i18n;
 use serde_json::{json, Value};
@@ -19,21 +19,21 @@ use tempfile::TempDir;
 struct FakeState {
     snapshot_seqs: Vec<u64>,
     snapshot_calls: usize,
-    messages: Vec<Value>,
-    message_batches: Vec<Vec<Value>>,
-    message_calls: usize,
     ring: Vec<Value>,
+    terminal_responses: Vec<Value>,
+    terminal_calls: usize,
+    ephemeral: Vec<Value>,
 }
 
 impl FakeState {
-    fn new(snapshot_seqs: Vec<u64>, messages: Vec<Value>, ring: Vec<Value>) -> Self {
+    fn new(snapshot_seqs: Vec<u64>, terminal_responses: Vec<Value>, ring: Vec<Value>) -> Self {
         Self {
             snapshot_seqs,
             snapshot_calls: 0,
-            messages,
-            message_batches: Vec::new(),
-            message_calls: 0,
             ring,
+            terminal_responses,
+            terminal_calls: 0,
+            ephemeral: Vec::new(),
         }
     }
 
@@ -45,15 +45,15 @@ impl FakeState {
         self.snapshot_seqs[index]
     }
 
-    fn next_messages(&mut self) -> Vec<Value> {
-        if self.message_batches.is_empty() {
-            return self.messages.clone();
-        }
+    fn next_terminal(&mut self) -> Value {
         let index = self
-            .message_calls
-            .min(self.message_batches.len().saturating_sub(1));
-        self.message_calls += 1;
-        self.message_batches[index].clone()
+            .terminal_calls
+            .min(self.terminal_responses.len().saturating_sub(1));
+        self.terminal_calls += 1;
+        self.terminal_responses
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| terminal_response(0, true, 80, 24, ""))
     }
 }
 
@@ -127,6 +127,10 @@ impl FakeDaemon {
         lock(&self.subscribe_since).clone()
     }
 
+    fn terminal_calls(&self) -> usize {
+        lock(&self.state).terminal_calls
+    }
+
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.drop_subscriptions();
@@ -166,26 +170,34 @@ fn session_summary(state: &str) -> Value {
     })
 }
 
-fn message(role: &str, text: &str) -> Value {
-    json!({"role": role, "content": text})
-}
-
-fn timestamped_message(role: &str, text: &str, timestamp: u64) -> Value {
-    json!({"role": role, "content": text, "timestamp": timestamp})
-}
-
-fn message_event(seq: u64, role: &str, text: &str) -> Value {
-    message_event_with(seq, message(role, text))
-}
-
-fn message_event_with(seq: u64, message: Value) -> Value {
+fn terminal_response(seq: u64, alive: bool, cols: u16, rows: u16, text: &str) -> Value {
     json!({
-        "event": "session.message",
+        "session_id": "s-1",
+        "state": "running",
+        "alive": alive,
+        "cols": cols,
+        "rows": rows,
+        "seq": seq,
+        "data": encode_bytes(text.as_bytes())
+    })
+}
+
+fn state_event(seq: u64, state: &str) -> Value {
+    json!({
+        "event": "session.state",
+        "data": {"session_id": "s-1", "state": state},
+        "seq": seq
+    })
+}
+
+fn output_event(seq: u64, text: &str) -> Value {
+    json!({
+        "event": "session.output",
         "data": {
             "session_id": "s-1",
-            "message": message
-        },
-        "seq": seq
+            "seq": seq,
+            "data": encode_bytes(text.as_bytes())
+        }
     })
 }
 
@@ -241,9 +253,9 @@ fn handle_connection(
                 json!({"protocol": 1, "daemon_version": "test"}),
             ),
             "sessions.list" => send_response(&mut stream, &id, json!([session_summary("idle")])),
-            "sessions.messages" => {
-                let messages = lock(&state).next_messages();
-                send_response(&mut stream, &id, json!({"messages": messages}));
+            "sessions.terminal" => {
+                let response = lock(&state).next_terminal();
+                send_response(&mut stream, &id, response);
             }
             "state.snapshot" => {
                 let seq = lock(&state).next_snapshot_seq();
@@ -266,19 +278,26 @@ fn handle_connection(
                 if let Ok(clone) = stream.try_clone() {
                     lock(&subscriptions).push(clone);
                 }
-                let replay: Vec<Value> = lock(&state)
-                    .ring
-                    .iter()
-                    .filter(|event| match since {
-                        None => true,
-                        Some(seq) => event
-                            .get("seq")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|event_seq| event_seq > seq),
-                    })
-                    .cloned()
-                    .collect();
+                let (replay, ephemeral): (Vec<Value>, Vec<Value>) = {
+                    let state = lock(&state);
+                    let replay = state
+                        .ring
+                        .iter()
+                        .filter(|event| match since {
+                            None => true,
+                            Some(seq) => event
+                                .get("seq")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|event_seq| event_seq > seq),
+                        })
+                        .cloned()
+                        .collect();
+                    (replay, state.ephemeral.clone())
+                };
                 for event in replay {
+                    send_event(&mut stream, &event);
+                }
+                for event in ephemeral {
                     send_event(&mut stream, &event);
                 }
             }
@@ -301,35 +320,21 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
     }
 }
 
-fn settle(app: &mut App, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        let _ = app.update(Message::Tick);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn chat_texts(app: &App) -> Vec<&str> {
-    app.session_chat("s-1")
-        .map(|chat| {
-            chat.messages()
-                .iter()
-                .map(|message| message.text.as_str())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[test]
-fn resync_resubscribes_from_snapshot_seq_without_duplicate_messages() {
-    let daemon = FakeDaemon::start(FakeState::new(
-        vec![2, 4],
+fn initial_connect_attaches_active_console_and_feeds_output_events() {
+    let mut state = FakeState::new(
+        vec![2],
+        vec![terminal_response(
+            2,
+            true,
+            80,
+            24,
+            "\x1b[32mREADY\x1b[0m\r\n",
+        )],
         Vec::new(),
-        vec![
-            message_event(3, "assistant", "Hello"),
-            message_event(5, "assistant", "World"),
-        ],
-    ));
+    );
+    state.ephemeral = vec![output_event(3, "line-two\r\n")];
+    let mut daemon = FakeDaemon::start(state);
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
     let mut app = App::with_socket(daemon.socket.clone(), config);
@@ -339,42 +344,34 @@ fn resync_resubscribes_from_snapshot_seq_without_duplicate_messages() {
         app.session_tabs().tabs()
     );
 
-    let done = pump_until(&mut app, Duration::from_secs(3), |app| {
-        app.session_chat("s-1").is_some_and(|chat| {
-            chat.messages()
-                .iter()
-                .any(|message| message.text == "World")
-        })
+    let ready = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_console("s-1")
+            .is_some_and(|console| console.screen_text().contains("READY"))
     });
     assert!(
-        done,
-        "resync did not deliver the post-gap event; status={:?}, messages={:?}",
+        ready,
+        "replay snapshot was not attached; status={:?}, console={:?}",
         app.status(),
-        app.session_chat("s-1").map(|chat| chat.messages().to_vec())
+        app.session_console("s-1")
     );
-
-    let texts = chat_texts(&app);
-    assert_eq!(texts, vec!["Hello", "World"], "texts = {texts:?}");
-
+    let fed = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_console("s-1")
+            .is_some_and(|console| console.screen_text().contains("line-two"))
+    });
     assert!(
-        app.status().is_none(),
-        "resync must not report the daemon as unavailable: {:?}",
-        app.status()
+        fed,
+        "session.output event did not feed the parser; status={:?}, screen={:?}",
+        app.status(),
+        app.session_console("s-1")
+            .map(|console| console.screen_text())
     );
-    assert!(
-        app.status()
-            .is_none_or(|status| !status.contains(i18n::DAEMON_UNAVAILABLE)),
-        "false daemon-unavailable status: {:?}",
-        app.status()
-    );
-
-    let since = daemon.subscribe_since();
-    assert_eq!(
-        since,
-        vec![Some(2), Some(4)],
-        "subscriptions must pass explicit snapshot seqs: {since:?}"
-    );
-
+    let console = app.session_console("s-1").expect("console");
+    assert!(console.attached);
+    assert!(console.alive);
+    assert_eq!(console.last_seq, 3);
+    assert_eq!(daemon.subscribe_since(), vec![Some(2)]);
+    assert_eq!(daemon.terminal_calls(), 1);
+    assert!(app.status().is_none());
     let tab = app
         .session_tabs()
         .tabs()
@@ -382,7 +379,55 @@ fn resync_resubscribes_from_snapshot_seq_without_duplicate_messages() {
         .find(|tab| tab.id == "s-1")
         .expect("s-1 tab");
     assert_eq!(tab.state, SessionState::Running);
-    assert!(app.session_chat("s-1").expect("chat for s-1").can_stop());
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn resync_resubscribes_from_snapshot_seq_and_reattaches_console() {
+    let daemon = FakeDaemon::start(FakeState::new(
+        vec![2, 4],
+        vec![
+            terminal_response(2, true, 80, 24, "\x1b[32mFIRST\x1b[0m\r\n"),
+            terminal_response(5, true, 80, 24, "\x1b[32mRECOVERED\x1b[0m\r\n"),
+        ],
+        vec![
+            state_event(3, "running"),
+            // Missing seq 4 forces the client to refetch the snapshot and resubscribe.
+            state_event(5, "running"),
+        ],
+    ));
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+    let recovered = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_console("s-1")
+            .is_some_and(|console| console.screen_text().contains("RECOVERED"))
+    });
+    assert!(
+        recovered,
+        "resync did not re-attach the console replay; status={:?}, screen={:?}",
+        app.status(),
+        app.session_console("s-1")
+            .map(|console| console.screen_text())
+    );
+    assert!(
+        app.status().is_none(),
+        "resync must not report the daemon as unavailable: {:?}",
+        app.status()
+    );
+    assert_eq!(
+        daemon.subscribe_since(),
+        vec![Some(2), Some(4)],
+        "subscriptions must pass explicit snapshot seqs"
+    );
+    assert_eq!(
+        daemon.terminal_calls(),
+        2,
+        "resync must refetch the console"
+    );
+    assert!(app.session_console("s-1").is_some_and(|c| c.attached));
 
     drop(app);
     let mut daemon = daemon;
@@ -390,195 +435,80 @@ fn resync_resubscribes_from_snapshot_seq_without_duplicate_messages() {
 }
 
 #[test]
-fn reconnect_reloads_messages_and_subscribes_after_snapshot_seq() {
+fn reconnect_reattaches_console_and_subscribes_after_snapshot_seq() {
     let mut daemon = FakeDaemon::start(FakeState::new(
-        vec![2],
-        vec![message("user", "Hello"), message("assistant", "Hi")],
+        vec![1, 2],
         vec![
-            message_event(1, "user", "Hello"),
-            message_event(2, "assistant", "Hi"),
+            terminal_response(1, true, 80, 24, "\x1b[32mOLD\x1b[0m\r\n"),
+            terminal_response(3, true, 80, 24, "\x1b[32mNEW\x1b[0m\r\n"),
         ],
+        Vec::new(),
     ));
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
     let mut app = App::with_socket(daemon.socket.clone(), config);
     assert!(
         app.status().is_none(),
-        "unexpected status after connecting: {:?}",
+        "unexpected status: {:?}",
         app.status()
     );
-
     let initial = pump_until(&mut app, Duration::from_secs(2), |app| {
-        chat_texts(app) == vec!["Hello", "Hi"]
+        app.session_console("s-1")
+            .is_some_and(|console| console.screen_text().contains("OLD"))
     });
-    assert!(initial, "initial messages missing: {:?}", chat_texts(&app));
-    settle(&mut app, Duration::from_millis(150));
-    assert_eq!(
-        chat_texts(&app),
-        vec!["Hello", "Hi"],
-        "ring replay must not duplicate loaded history"
-    );
-    assert_eq!(daemon.subscribe_since(), vec![Some(2)]);
+    assert!(initial, "initial console replay missing");
+    assert_eq!(daemon.subscribe_since(), vec![Some(1)]);
 
     daemon.drop_subscriptions();
     let closed = pump_until(&mut app, Duration::from_secs(2), |app| {
         app.status()
-            .is_some_and(|status| status.contains(i18n::DAEMON_UNAVAILABLE))
+            .is_some_and(|status| status.contains(i18n::daemon_unavailable()))
     });
     assert!(
         closed,
         "connection loss was not reported; status={:?}",
         app.status()
     );
+    assert!(
+        app.session_console("s-1")
+            .is_some_and(|console| !console.attached),
+        "console must detach when the connection is lost"
+    );
 
     daemon.update(|state| {
-        state.snapshot_seqs = vec![3];
-        state.messages.push(message("assistant", "While away"));
-        state.ring.push(message_event(3, "assistant", "While away"));
+        state.snapshot_seqs = vec![2];
+        state.ephemeral = vec![output_event(4, "LIVE\r\n")];
     });
 
     let reconnected = pump_until(&mut app, Duration::from_secs(4), |app| {
-        chat_texts(app) == vec!["Hello", "Hi", "While away"]
+        app.session_console("s-1").is_some_and(|console| {
+            console.attached
+                && console.screen_text().contains("NEW")
+                && console.screen_text().contains("LIVE")
+        })
     });
     assert!(
         reconnected,
-        "reconnect did not refresh messages exactly once; status={:?}, messages={:?}",
+        "reconnect did not reattach the console; status={:?}, screen={:?}",
         app.status(),
-        chat_texts(&app)
-    );
-    settle(&mut app, Duration::from_millis(150));
-    assert_eq!(
-        chat_texts(&app),
-        vec!["Hello", "Hi", "While away"],
-        "reconnect must keep exactly one copy of each message"
+        app.session_console("s-1")
+            .map(|console| console.screen_text())
     );
     assert!(
         app.status().is_none(),
         "unexpected status after reconnect: {:?}",
         app.status()
     );
-
     let since = daemon.subscribe_since();
     assert_eq!(
         since,
-        vec![Some(2), Some(3)],
+        vec![Some(1), Some(2)],
         "reconnect must subscribe with since = Some(snapshot seq): {since:?}"
     );
     assert!(
         since.iter().all(Option::is_some),
         "subscriptions must never start from since=None: {since:?}"
     );
-
-    drop(app);
-    daemon.shutdown();
-}
-
-#[test]
-fn reconnect_preserves_chat_when_sessions_messages_is_empty() {
-    let mut daemon = FakeDaemon::start(FakeState::new(
-        vec![1, 2],
-        vec![message("user", "Hello"), message("assistant", "Hi")],
-        Vec::new(),
-    ));
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
-    let mut app = App::with_socket(daemon.socket.clone(), config);
-    let initial = pump_until(&mut app, Duration::from_secs(2), |app| {
-        chat_texts(app) == vec!["Hello", "Hi"]
-    });
-    assert!(initial, "initial history missing: {:?}", chat_texts(&app));
-    assert_eq!(daemon.subscribe_since(), vec![Some(1)]);
-
-    daemon.drop_subscriptions();
-    let closed = pump_until(&mut app, Duration::from_secs(2), |app| {
-        app.status()
-            .is_some_and(|status| status.contains(i18n::DAEMON_UNAVAILABLE))
-    });
-    assert!(closed, "connection loss was not reported");
-
-    // A finished/closed session has no live pi process, so the daemon returns no messages.
-    daemon.update(|state| {
-        state.snapshot_seqs = vec![2];
-        state.messages = Vec::new();
-    });
-
-    let reconnected = pump_until(&mut app, Duration::from_secs(4), |app| {
-        app.status().is_none() && daemon.subscribe_since().len() >= 2
-    });
-    assert!(
-        reconnected,
-        "reconnect did not complete; status={:?}",
-        app.status()
-    );
-    settle(&mut app, Duration::from_millis(150));
-    assert_eq!(
-        chat_texts(&app),
-        vec!["Hello", "Hi"],
-        "empty sessions.messages must not wipe displayed chat on reconnect"
-    );
-    assert_eq!(daemon.subscribe_since(), vec![Some(1), Some(2)]);
-
-    drop(app);
-    daemon.shutdown();
-}
-
-#[test]
-fn replayed_message_also_present_in_fetched_history_is_not_duplicated() {
-    let echoed = timestamped_message("assistant", "Echo", 1_700_000_000_000);
-    let mut daemon = FakeDaemon::start(FakeState::new(
-        vec![2],
-        vec![echoed.clone()],
-        vec![message_event_with(3, echoed)],
-    ));
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
-    let mut app = App::with_socket(daemon.socket.clone(), config);
-
-    let loaded = pump_until(&mut app, Duration::from_secs(2), |app| {
-        chat_texts(app) == vec!["Echo"]
-    });
-    assert!(loaded, "fetched history missing: {:?}", chat_texts(&app));
-    settle(&mut app, Duration::from_millis(200));
-    assert_eq!(daemon.subscribe_since(), vec![Some(2)]);
-    assert_eq!(
-        chat_texts(&app),
-        vec!["Echo"],
-        "event with seq > snapshot seq also present in fetched history must commit once"
-    );
-
-    drop(app);
-    daemon.shutdown();
-}
-
-#[test]
-fn resync_reloads_history_messages_dropped_from_the_ring() {
-    let before = message("assistant", "Before gap");
-    let recovered = message("assistant", "Recovered");
-    let after = message("assistant", "After gap");
-    let mut state = FakeState::new(
-        vec![2, 4],
-        Vec::new(),
-        vec![
-            message_event_with(3, before.clone()),
-            message_event_with(5, after),
-        ],
-    );
-    state.message_batches = vec![vec![before.clone()], vec![before, recovered]];
-    let mut daemon = FakeDaemon::start(state);
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
-    let mut app = App::with_socket(daemon.socket.clone(), config);
-
-    let done = pump_until(&mut app, Duration::from_secs(3), |app| {
-        chat_texts(app) == vec!["Before gap", "Recovered", "After gap"]
-    });
-    assert!(
-        done,
-        "resync did not reload history dropped from the ring; status={:?}, messages={:?}",
-        app.status(),
-        chat_texts(&app)
-    );
-    assert_eq!(daemon.subscribe_since(), vec![Some(2), Some(4)]);
 
     drop(app);
     daemon.shutdown();

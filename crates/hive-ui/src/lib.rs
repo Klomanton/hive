@@ -2,16 +2,20 @@
 
 pub mod action_dialog;
 pub mod app;
-pub mod chat;
 pub mod client;
+pub mod command_palette;
+pub mod console;
+pub mod folder_picker;
 pub mod headless;
 pub mod history;
 pub mod i18n;
+pub mod icons;
 pub mod modules;
-pub mod pipeline;
 pub mod projects;
-pub mod prompt_dialog;
+pub mod select;
 pub mod sessions;
+pub mod settings;
+pub mod style;
 pub mod subs;
 pub mod terminal;
 pub mod theme;

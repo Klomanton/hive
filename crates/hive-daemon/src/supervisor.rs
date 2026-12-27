@@ -1,60 +1,162 @@
-//! Supervisor of `pi --mode rpc` processes: one process per session, JSONL pipes, correlation of
-//! command responses and forwarding of session events to the daemon actor, see spec §4, §5.
+//! Console session supervisor: one interactive `pi` TUI process per session inside a PTY.
+//!
+//! The daemon owns the `RawPty`, keeps a 512 KiB output ring for late-joining clients and
+//! forwards raw PTY chunks to the actor as `Update::Output`. There is no RPC framing: input is
+//! written straight to the PTY and output is streamed as raw bytes.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::process::ChildStdin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
 
-use hive_core::config::UiPolicy;
 use hive_core::{SessionId, SessionState};
-use hive_pi::ui::{ExtensionUiRequest, ExtensionUiResponse};
-use hive_pi::ui_bridge::{SubmitOutcome, UiBridge};
-use hive_pi::{parse_record, Command, Event, FrameReader, PiError, Record, SpawnOptions};
-use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use hive_term::{RawExit, RawPty, TerminalError};
+use tokio::sync::mpsc;
 
-/// How many stderr lines are kept for the error details of a session (spec §5.5).
-pub const STDERR_TAIL_LINES: usize = 50;
+/// Capacity of the per-session output ring buffer (512 KiB).
+pub const OUTPUT_RING_CAP: usize = 512 * 1024;
+/// Default PTY dimensions for console sessions.
+pub const DEFAULT_COLS: u16 = 200;
+pub const DEFAULT_ROWS: u16 = 50;
+/// Bounds for client-requested terminal sizes.
+pub const MIN_COLS: u16 = 1;
+pub const MAX_COLS: u16 = 500;
+pub const MIN_ROWS: u16 = 1;
+pub const MAX_ROWS: u16 = 200;
+/// Raw read chunk size for the PTY reader thread.
+const READ_CHUNK: usize = 8192;
 
-/// Updates sent by the pi reader/waiter threads to the daemon actor.
+/// Updates sent by the console reader thread to the daemon actor.
 #[derive(Debug)]
 pub enum Update {
-    PiEvent {
+    Output {
         session_id: SessionId,
         pid: u32,
-        event: Event,
-    },
-    UiRequest {
-        session_id: SessionId,
-        pid: u32,
-        request: ExtensionUiRequest,
+        seq: u64,
+        data: Vec<u8>,
     },
     Exited {
         session_id: SessionId,
         pid: u32,
         code: Option<i32>,
-        stderr_tail: Vec<String>,
+        signal: Option<i32>,
     },
 }
 
-/// One live pi process owned by the daemon.
-#[derive(Debug)]
-pub struct Session {
-    id: SessionId,
-    pid: u32,
-    stdin: Mutex<Option<ChildStdin>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, PiError>>>>,
-    next_id: AtomicU64,
-    state: Mutex<hive_core::SessionState>,
-    last_error: Mutex<Option<String>>,
-    ui_bridge: Mutex<UiBridge>,
+/// Parameters for spawning one console `pi` session.
+#[derive(Debug, Clone)]
+pub struct ConsoleSpawn {
+    pub binary: PathBuf,
+    pub cwd: PathBuf,
+    pub session_id: SessionId,
+    pub session_file: Option<PathBuf>,
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub preset: Option<String>,
+    pub session_dir: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub initial_prompt: Option<String>,
 }
 
-impl Session {
+impl ConsoleSpawn {
+    /// Builds the `pi` console command line (never `--mode rpc`).
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        match self.session_file.as_ref().filter(|path| path.exists()) {
+            Some(file) => {
+                args.push("--session".to_owned());
+                args.push(file.to_string_lossy().into_owned());
+            }
+            None => {
+                args.push("--session-id".to_owned());
+                args.push(self.session_id.as_str().to_owned());
+            }
+        }
+        if let Some(name) = self.name.as_deref() {
+            args.push("--name".to_owned());
+            args.push(name.to_owned());
+        }
+        if let Some(model) = self.model.as_deref().filter(|value| !value.is_empty()) {
+            args.push("--model".to_owned());
+            args.push(model.to_owned());
+        }
+        if let Some(thinking) = self.thinking.as_deref().filter(|value| !value.is_empty()) {
+            args.push("--thinking".to_owned());
+            args.push(thinking.to_owned());
+        }
+        if let Some(preset) = self.preset.as_deref().filter(|value| !value.is_empty()) {
+            args.push("--preset".to_owned());
+            args.push(preset.to_owned());
+        }
+        if let Some(dir) = &self.session_dir {
+            args.push("--session-dir".to_owned());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        args.extend(self.extra_args.iter().cloned());
+        if let Some(prompt) = self
+            .initial_prompt
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            args.push("--".to_owned());
+            args.push(prompt.to_owned());
+        }
+        args
+    }
+}
+
+/// Output ring and dimensions protected by one lock so snapshots are consistent with `seq`.
+#[derive(Debug)]
+struct OutputState {
+    seq: u64,
+    ring: VecDeque<u8>,
+    cols: u16,
+    rows: u16,
+}
+
+impl OutputState {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            seq: 0,
+            ring: VecDeque::new(),
+            cols,
+            rows,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> u64 {
+        self.ring.extend(chunk.iter().copied());
+        if self.ring.len() > OUTPUT_RING_CAP {
+            let excess = self.ring.len() - OUTPUT_RING_CAP;
+            self.ring.drain(..excess);
+        }
+        self.seq += 1;
+        self.seq
+    }
+
+    fn snapshot(&self) -> (u64, Vec<u8>, u16, u16) {
+        (
+            self.seq,
+            self.ring.iter().copied().collect(),
+            self.cols,
+            self.rows,
+        )
+    }
+}
+
+/// One live console `pi` process owned by the daemon.
+#[derive(Debug)]
+pub struct ConsoleSession {
+    id: SessionId,
+    pid: u32,
+    pty: RawPty,
+    state: Mutex<SessionState>,
+    last_error: Mutex<Option<String>>,
+    output: Mutex<OutputState>,
+}
+
+impl ConsoleSession {
     pub fn id(&self) -> &SessionId {
         &self.id
     }
@@ -63,12 +165,12 @@ impl Session {
         self.pid
     }
 
-    pub fn state(&self) -> hive_core::SessionState {
+    pub fn state(&self) -> SessionState {
         *lock(&self.state)
     }
 
     /// Stores the new state, returning `true` when it has changed.
-    pub fn set_state(&self, next: hive_core::SessionState) -> bool {
+    pub fn set_state(&self, next: SessionState) -> bool {
         let mut current = lock(&self.state);
         if *current == next {
             false
@@ -79,31 +181,13 @@ impl Session {
     }
 
     /// Compare-and-set: moves `current` to `next` only when the state is still `current`.
-    ///
-    /// Returns `true` when the transition happened; a no-op (`current == next`) returns `false`.
-    pub fn set_state_if(
-        &self,
-        current: hive_core::SessionState,
-        next: hive_core::SessionState,
-    ) -> bool {
+    pub fn set_state_if(&self, current: SessionState, next: SessionState) -> bool {
         let mut state = lock(&self.state);
         if *state != current || current == next {
             return false;
         }
         *state = next;
         true
-    }
-
-    /// Atomically returns a `waiting_user` session to `running` when no dialog remains queued.
-    pub fn set_running_if_ui_idle(&self) -> bool {
-        let bridge = lock(&self.ui_bridge);
-        if bridge.pending_len() != 0 {
-            return false;
-        }
-        self.set_state_if(
-            hive_core::SessionState::WaitingUser,
-            hive_core::SessionState::Running,
-        )
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -114,203 +198,184 @@ impl Session {
         *lock(&self.last_error) = error;
     }
 
-    /// Submits an extension UI request; returns its outcome and, for a queued dialog, the
-    /// absolute deadline in milliseconds derived from the request `timeout`.
-    pub fn submit_ui_request(
-        &self,
-        request: ExtensionUiRequest,
-        now_ms: u64,
-        policy: UiPolicy,
-    ) -> (SubmitOutcome, Option<u64>) {
-        let deadline_ms = if request.is_blocking() {
-            request
-                .timeout_ms()
-                .map(|timeout| now_ms.saturating_add(timeout))
-        } else {
-            None
-        };
-        let outcome = lock(&self.ui_bridge).submit(request, now_ms, policy);
-        let deadline_ms = if outcome == SubmitOutcome::Dialog {
-            deadline_ms
-        } else {
-            None
-        };
-        (outcome, deadline_ms)
+    /// Writes raw bytes to the console PTY.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), TerminalError> {
+        self.pty.write(bytes)
     }
 
-    /// Removes a pending dialog from the UI queue; `false` when it is unknown or already gone.
-    pub fn answer_ui_request(&self, request_id: &str, response: ExtensionUiResponse) -> bool {
-        lock(&self.ui_bridge).answer(request_id, response)
-    }
-
-    /// Expires queued dialogs whose deadline passed and returns the `cancelled` responses.
-    pub fn expire_ui_requests(&self, now_ms: u64) -> Vec<ExtensionUiResponse> {
-        lock(&self.ui_bridge).expire(now_ms)
-    }
-
-    pub fn ui_pending_len(&self) -> usize {
-        lock(&self.ui_bridge).pending_len()
-    }
-
-    pub fn ui_state(&self, base: SessionState) -> SessionState {
-        lock(&self.ui_bridge).state(base)
-    }
-
-    /// Sends one command, waits for the response with the same `id` and returns its `data`.
-    pub async fn request(&self, command: Command, timeout: Duration) -> Result<Value, PiError> {
-        let mut value = serde_json::to_value(&command)?;
-        let id = format!("hive-{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
-        value
-            .as_object_mut()
-            .ok_or_else(|| PiError::Protocol("command is not a JSON object".to_owned()))?
-            .insert("id".to_owned(), Value::String(id.clone()));
-        let line = serde_json::to_string(&value)?;
-        let (sender, receiver) = oneshot::channel();
-        lock(&self.pending).insert(id.clone(), sender);
-        if let Err(err) = self.write_line(&line) {
-            lock(&self.pending).remove(&id);
-            return Err(err);
-        }
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(PiError::NotRunning),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(PiError::Timeout)
-            }
-        }
-    }
-
-    /// Answers an extension UI request (no command response is expected).
-    pub fn respond_ui(&self, response: &ExtensionUiResponse) -> Result<(), PiError> {
-        let line = serde_json::to_string(response)?;
-        self.write_line(&line)
-    }
-
-    /// Sends a signal to the whole process group of this session.
-    pub fn signal_group(&self, signal: i32) {
-        let pid = self.pid as i32;
-        // SAFETY: `kill(-pid, signal)` only addresses the process group created at spawn time.
-        unsafe {
-            libc::kill(-pid, signal);
-        }
-    }
-
-    fn write_line(&self, line: &str) -> Result<(), PiError> {
-        let mut guard = lock(&self.stdin);
-        let stdin = guard.as_mut().ok_or(PiError::NotRunning)?;
-        stdin.write_all(line.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
+    /// Clamps and applies a PTY resize, recording the new dimensions.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        let cols = cols.clamp(MIN_COLS, MAX_COLS);
+        let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
+        self.pty.resize(cols, rows)?;
+        let mut output = lock(&self.output);
+        output.cols = cols;
+        output.rows = rows;
         Ok(())
+    }
+
+    /// Returns `(out_seq, ring_bytes, cols, rows, alive)` for terminal snapshots.
+    pub fn snapshot(&self) -> (u64, Vec<u8>, u16, u16, bool) {
+        let output = lock(&self.output);
+        let alive = self.pty.is_alive();
+        let (seq, data, cols, rows) = output.snapshot();
+        (seq, data, cols, rows, alive)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.pty.is_alive()
+    }
+
+    /// Sends a signal to the console process group/session.
+    pub fn signal_group(&self, signal: i32) {
+        self.pty.signal_group(signal);
+    }
+
+    /// Terminates surviving process-group/session members after the leader exited.
+    pub fn terminate_remaining(&self, grace: std::time::Duration) {
+        self.pty.terminate_remaining(grace);
+    }
+
+    /// Terminates and reaps the console child process group.
+    pub fn kill(&self) -> Result<(), TerminalError> {
+        self.pty.kill()
+    }
+
+    fn push_output(&self, chunk: &[u8]) -> u64 {
+        lock(&self.output).push(chunk)
     }
 }
 
-/// Spawns `pi --mode rpc` and starts its reader, stderr and waiter threads.
-pub fn start(
-    id: SessionId,
-    options: &SpawnOptions,
-    updates: mpsc::UnboundedSender<Update>,
-) -> Result<Arc<Session>, PiError> {
-    let mut process = hive_pi::spawn(options)?;
-    let pid = process.id();
-    let stdin = process.take_stdin().ok_or(PiError::NotRunning)?;
-    let stdout = process.take_stdout().ok_or(PiError::NotRunning)?;
-    let stderr = process.take_stderr().ok_or(PiError::NotRunning)?;
-
-    let session = Arc::new(Session {
-        id: id.clone(),
+/// Spawns a console `pi` process without starting its I/O threads yet.
+///
+/// The caller must register the returned session before calling [`start_io`], so an immediate
+/// exit can never race ahead of the live-session map insertion.
+pub fn start(spec: ConsoleSpawn) -> Result<Arc<ConsoleSession>, TerminalError> {
+    let args = spec.args();
+    let env = [
+        ("TERM".to_owned(), "xterm-256color".to_owned()),
+        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+    ];
+    let binary = spec.binary.to_string_lossy().into_owned();
+    let pty = RawPty::spawn(&spec.cwd, &binary, &args, &env, DEFAULT_COLS, DEFAULT_ROWS)?;
+    let pid = pty.pid();
+    let session = Arc::new(ConsoleSession {
+        id: spec.session_id,
         pid,
-        stdin: Mutex::new(Some(stdin)),
-        pending: Mutex::new(HashMap::new()),
-        next_id: AtomicU64::new(0),
-        state: Mutex::new(hive_core::SessionState::Starting),
+        pty,
+        state: Mutex::new(SessionState::Starting),
         last_error: Mutex::new(None),
-        ui_bridge: Mutex::new(UiBridge::new()),
+        output: Mutex::new(OutputState::new(DEFAULT_COLS, DEFAULT_ROWS)),
     });
+    Ok(session)
+}
 
-    // Reader thread: responses resolve pending requests, events go to the daemon actor.
-    let reader_id = id.clone();
-    let reader_pid = pid;
-    let reader_session = Arc::clone(&session);
-    let reader_updates = updates.clone();
+/// Starts the PTY reader thread and the dedicated leader waiter thread for `session`.
+///
+/// The reader ends on EOF/EIO; the waiter blocks until the session leader exits, sends exactly
+/// one `Update::Exited`, and lets the daemon reap/kill trailing session members.
+pub fn start_io(
+    session: &Arc<ConsoleSession>,
+    updates: mpsc::UnboundedSender<Update>,
+) -> Result<(), TerminalError> {
+    let mut reader = session.pty.reader()?;
+    let pid = session.pid;
+    let reader_session = Arc::clone(session);
+    let reader_id = session.id.clone();
+    let read_updates = updates.clone();
     thread::Builder::new()
-        .name(format!("pi-read-{pid}"))
+        .name(format!("console-read-{pid}"))
         .spawn(move || {
-            let mut frames = FrameReader::new(BufReader::new(stdout));
+            let mut buf = [0u8; READ_CHUNK];
             loop {
-                let line = match frames.read_frame() {
-                    Ok(Some(line)) => line,
-                    Ok(None) => break,
-                    Err(_) => break,
-                };
-                match parse_record(&line) {
-                    Ok(Record::Response(response)) => {
-                        if let Some(response_id) = response.id.clone() {
-                            if let Some(sender) = lock(&reader_session.pending).remove(&response_id)
-                            {
-                                let _ = sender.send(response.into_data());
-                            }
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        let seq = reader_session.push_output(chunk);
+                        if read_updates
+                            .send(Update::Output {
+                                session_id: reader_id.clone(),
+                                pid,
+                                seq,
+                                data: chunk.to_vec(),
+                            })
+                            .is_err()
+                        {
+                            break;
                         }
                     }
-                    Ok(Record::Event(event)) => {
-                        let _ = reader_updates.send(Update::PiEvent {
-                            session_id: reader_id.clone(),
-                            pid: reader_pid,
-                            event,
-                        });
-                    }
-                    Ok(Record::UiRequest(request)) => {
-                        let _ = reader_updates.send(Update::UiRequest {
-                            session_id: reader_id.clone(),
-                            pid: reader_pid,
-                            request,
-                        });
-                    }
-                    Err(_) => continue,
+                    Err(_) => break,
                 }
             }
         })
-        .map_err(PiError::Io)?;
+        .map_err(|err| TerminalError::Io(format!("cannot start console reader: {err}")))?;
 
-    // Stderr thread: keeps the last 50 lines for error details.
-    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
-    let stderr_tail_thread = Arc::clone(&stderr_tail);
-    let stderr_handle = thread::Builder::new()
-        .name(format!("pi-err-{pid}"))
+    let waiter_session = Arc::clone(session);
+    let waiter_id = session.id.clone();
+    let waiter = thread::Builder::new()
+        .name(format!("console-wait-{pid}"))
         .spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                let mut tail = lock(&stderr_tail_thread);
-                if tail.len() == STDERR_TAIL_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
-            }
-        })
-        .map_err(PiError::Io)?;
-
-    // Waiter thread: reports the exit code with the complete stderr tail.
-    thread::Builder::new()
-        .name(format!("pi-wait-{pid}"))
-        .spawn(move || {
-            let status = process.wait();
-            let _ = stderr_handle.join();
-            let tail: Vec<String> = lock(&stderr_tail).iter().cloned().collect();
+            let (code, signal) = match waiter_session.pty.wait() {
+                Ok(RawExit::Exited(code)) => (Some(code), None),
+                Ok(RawExit::Signaled(signal)) => (None, Some(signal)),
+                Err(_) => (None, None),
+            };
             let _ = updates.send(Update::Exited {
-                session_id: id,
+                session_id: waiter_id,
                 pid,
-                code: status.ok().and_then(|status| status.code()),
-                stderr_tail: tail,
+                code,
+                signal,
             });
-        })
-        .map_err(PiError::Io)?;
-
-    Ok(session)
+        });
+    if let Err(err) = waiter {
+        let _ = session.kill();
+        return Err(TerminalError::Io(format!(
+            "cannot start console waiter: {err}"
+        )));
+    }
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_ring_and_seq_snapshot_are_atomic_under_concurrency() {
+        const CHUNK_SIZE: usize = 8;
+        const PUSHES: u64 = 2000;
+        let state = Arc::new(Mutex::new(OutputState::new(DEFAULT_COLS, DEFAULT_ROWS)));
+        let writer_state = Arc::clone(&state);
+        let writer = thread::spawn(move || {
+            for _ in 0..PUSHES {
+                lock(&writer_state).push(&[b'x'; CHUNK_SIZE]);
+            }
+        });
+        let mut saw_done = false;
+        for _ in 0..200_000 {
+            let (seq, data, _, _) = lock(&state).snapshot();
+            assert_eq!(
+                data.len() as u64,
+                seq * CHUNK_SIZE as u64,
+                "snapshot seq {seq} was paired with inconsistent ring bytes"
+            );
+            if seq == PUSHES {
+                saw_done = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        writer.join().expect("writer thread");
+        assert!(
+            saw_done || lock(&state).snapshot().0 == PUSHES,
+            "writer did not finish"
+        );
+    }
 }

@@ -7,14 +7,28 @@ use std::time::{Duration, Instant};
 use hive_core::Config;
 use hive_daemon::DaemonError;
 use hive_mod_api::{ActionSpec, FieldKind, FieldSpec, SideEffect};
-use hive_testkit::{binary_path, scenario_path, SandboxEnv};
+use hive_testkit::{console_binary_path, SandboxEnv};
 use hive_ui::action_dialog::{ActionDialog, ActionDialogState};
 use hive_ui::app::{App, AppPage, Message};
 use hive_ui::client::DaemonClient;
 use hive_ui::modules::ModuleTabState;
 use hive_ui::views::action_dialog as dialog_view;
 use iced::advanced::widget::Tree;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 use serde_json::json;
+
+fn escape() -> Message {
+    Message::Keyboard(KeyEvent::KeyPressed {
+        key: Key::Named(Named::Escape),
+        modified_key: Key::Named(Named::Escape),
+        physical_key: Physical::Code(Code::Escape),
+        location: Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
 
 fn count_nodes(tree: &Tree) -> usize {
     1 + tree.children.iter().map(count_nodes).sum::<usize>()
@@ -114,19 +128,13 @@ fn action_dialog_view_renders_fields_preview_and_states() {
     assert!(dialog_nodes(&cancelled) > 0);
 }
 
-fn start_daemon(
-    env: &SandboxEnv,
-    scenario: &str,
-) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
+fn start_daemon(env: &SandboxEnv) -> (PathBuf, JoinHandle<Result<(), DaemonError>>) {
     let socket_path = env.socket_file();
     let options = hive_daemon::DaemonOptions {
         socket_path: Some(socket_path.clone()),
         db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path(scenario).to_string_lossy().into_owned(),
-        ],
+        pi_bin: Some(console_binary_path().expect("fake-console binary")),
+        pi_extra_args: Vec::new(),
     };
     let handle = std::thread::spawn(move || hive_daemon::run(options));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -171,7 +179,7 @@ fn daemon_item_state(socket: &Path, item_id: &str) -> Option<String> {
 #[test]
 fn app_action_dialog_dry_run_confirm_done_and_cancel_flow() {
     let env = SandboxEnv::new();
-    let (socket_path, handle) = start_daemon(&env, "basic_run");
+    let (socket_path, handle) = start_daemon(&env);
 
     let mut config = Config::default();
     config.general.project_roots = Vec::new();
@@ -313,6 +321,85 @@ fn app_action_dialog_dry_run_confirm_done_and_cancel_flow() {
         Some("in_progress"),
         "cancel must not perform the action"
     );
+    drop(app);
+
+    let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");
+    let _ = client.request("daemon.shutdown", json!({}));
+    let result = handle.join().expect("daemon thread panicked");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
+    drop(env);
+}
+
+#[test]
+fn action_dialog_replaces_and_is_replaced_without_overlay_stacking() {
+    let env = SandboxEnv::new();
+    let (socket_path, handle) = start_daemon(&env);
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let _ = app.update(Message::OpenModules);
+    assert_eq!(app.page(), AppPage::Modules);
+    let loaded = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.module_tabs().iter().any(|tab| {
+            tab.module_id == "demo"
+                && matches!(&tab.state, ModuleTabState::Ready(items) if items.len() == 20)
+        })
+    });
+    assert!(
+        loaded,
+        "demo module did not load; status={:?}",
+        app.status()
+    );
+    let _ = app.update(Message::OpenModuleItem {
+        module: "demo".to_owned(),
+        item: "demo-1".to_owned(),
+    });
+    let detail_loaded = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.module_detail().is_some()
+    });
+    assert!(
+        detail_loaded,
+        "modules.item did not load; status={:?}",
+        app.status()
+    );
+
+    // Opening the action dialog replaces an open command palette.
+    let _ = app.update(Message::OpenCommandPalette);
+    assert!(app.command_palette_open());
+    let _ = app.update(Message::ModuleActionSelected {
+        module: "demo".to_owned(),
+        item: "demo-1".to_owned(),
+        action: "status.in_progress".to_owned(),
+    });
+    assert!(app.action_dialog().is_some());
+    assert!(!app.command_palette_open());
+
+    // Esc on an editing dialog cancels it in place (old action-dialog semantics) ...
+    let _ = app.update(escape());
+    assert_eq!(
+        app.action_dialog().map(|dialog| &dialog.state),
+        Some(&ActionDialogState::Cancelled)
+    );
+    // ... and the next Esc closes the terminal dialog.
+    let _ = app.update(escape());
+    assert!(app.action_dialog().is_none());
+    assert!(!app.overlay_open());
+
+    // An explicit overlay opener replaces the action dialog; no stale dialog resurfaces.
+    let _ = app.update(Message::ModuleActionSelected {
+        module: "demo".to_owned(),
+        item: "demo-1".to_owned(),
+        action: "status.in_progress".to_owned(),
+    });
+    assert!(app.action_dialog().is_some(), "status={:?}", app.status());
+    let _ = app.update(Message::OpenProjectPalette);
+    assert!(app.project_palette_open());
+    assert!(app.action_dialog().is_none());
+    let _ = app.update(escape());
+    assert!(!app.project_palette_open());
+    assert!(app.action_dialog().is_none());
+    assert!(!app.overlay_open());
     drop(app);
 
     let mut client = DaemonClient::connect(&socket_path).expect("connect for shutdown");

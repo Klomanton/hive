@@ -58,7 +58,10 @@ pub fn list(conn: &Connection) -> Result<Vec<Project>, StoreError> {
 }
 
 pub fn remove(conn: &Connection, path: &str) -> Result<bool, StoreError> {
-    let removed = conn.execute("DELETE FROM projects WHERE path = ?1", [path])?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM sessions WHERE project_path = ?1", [path])?;
+    let removed = tx.execute("DELETE FROM projects WHERE path = ?1", [path])?;
+    tx.commit()?;
     Ok(removed > 0)
 }
 

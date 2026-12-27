@@ -1,368 +1,193 @@
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+//! Console session close/resume tests.
 
-use hive_daemon::DaemonError;
-use hive_ipc::{decode_line, encode_line, ErrorCode, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::{binary_path, scenario_path, SandboxEnv, Scenario};
-use serde_json::{json, Value};
+mod common;
 
-struct TestConn {
-    writer: UnixStream,
-    reader: BufReader<UnixStream>,
-    next_id: u64,
-}
+use std::time::Duration;
 
-impl TestConn {
-    fn connect(socket_path: &Path) -> Self {
-        let stream = UnixStream::connect(socket_path).expect("connect to daemon socket");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("set write timeout");
-        let writer = stream.try_clone().expect("clone socket");
-        Self {
-            writer,
-            reader: BufReader::new(stream),
-            next_id: 0,
-        }
-    }
+use common::*;
+use hive_ipc::ErrorCode;
+use hive_testkit::SandboxEnv;
+use serde_json::json;
 
-    fn send_raw(&mut self, line: &str) {
-        self.writer
-            .write_all(line.as_bytes())
-            .expect("write raw line");
-        self.writer.flush().expect("flush raw line");
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Response {
-        self.next_id += 1;
-        let request = Request::new(format!("req-{}", self.next_id), method, params);
-        let line = encode_line(&request).expect("encode request");
-        self.send_raw(&line);
-        self.read_response()
-    }
-
-    fn call_ok(&mut self, method: &str, params: Value) -> Value {
-        let response = self.call(method, params);
-        assert!(response.is_ok(), "`{method}` failed: {:?}", response.error);
-        response.result.unwrap_or(Value::Null)
-    }
-
-    fn hello(&mut self) -> Value {
-        self.call_ok(
-            "hello",
-            json!({
-                "client": "hive-resume-flow-test",
-                "version": "0.1.0",
-                "protocol": PROTOCOL_VERSION,
-            }),
-        )
-    }
-
-    fn read_response(&mut self) -> Response {
-        loop {
-            let mut line = String::new();
-            let read = self
-                .reader
-                .read_line(&mut line)
-                .expect("read response line");
-            assert!(
-                read > 0,
-                "daemon closed the connection while a response was expected"
-            );
-            if line.trim().is_empty() {
-                continue;
-            }
-            return decode_line(&line).expect("decode response");
-        }
-    }
-}
-
-fn start_daemon(scenario: &str) -> (SandboxEnv, PathBuf, JoinHandle<Result<(), DaemonError>>) {
-    let env = SandboxEnv::new();
-    let socket_path = env.socket_file();
-    let options = hive_daemon::DaemonOptions {
-        socket_path: Some(socket_path.clone()),
-        db_path: Some(env.db_file()),
-        pi_bin: Some(binary_path().expect("fake-pi binary")),
-        pi_extra_args: vec![
-            "--scenario".to_owned(),
-            scenario_path(scenario).to_string_lossy().into_owned(),
-        ],
-    };
-
-    let handle = std::thread::spawn(move || hive_daemon::run(options));
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket_path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        socket_path.exists(),
-        "hived did not create {}",
-        socket_path.display()
-    );
-    (env, socket_path, handle)
-}
-
-fn stop_daemon(mut conn: TestConn, handle: JoinHandle<Result<(), DaemonError>>) {
-    let request = Request::new("shutdown-1", "daemon.shutdown", json!({}));
-    let line = encode_line(&request).expect("encode shutdown");
-    conn.send_raw(&line);
-
-    // The daemon may close the connection before its async writer flushes the reply.
-    let mut response_line = String::new();
-    if let Ok(read) = conn.reader.read_line(&mut response_line) {
-        if read > 0 {
-            let response: Response = decode_line(&response_line).expect("decode shutdown response");
-            assert!(
-                response.is_ok(),
-                "daemon.shutdown failed: {:?}",
-                response.error
-            );
-        }
-    }
-
-    let result = handle.join().expect("daemon thread panicked");
-    assert!(result.is_ok(), "daemon exited with error: {result:?}");
-}
-
-fn wait_for_state(conn: &mut TestConn, session_id: &str, expected: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let snapshot = conn.call_ok("state.snapshot", json!({}));
-        let sessions = snapshot["sessions"]
-            .as_array()
-            .expect("snapshot sessions array");
-        let summary = sessions
-            .iter()
-            .find(|item| item["id"] == session_id)
-            .expect("session in snapshot");
-        let state = summary["state"].as_str().unwrap_or_default().to_owned();
-        if state == expected {
-            return summary.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "session did not reach {expected}, last state {state}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Spec §3 UC-7, §5.1, §6.1 / T11: close a session, resume it from history without duplicating
-/// the history row and reload its messages from pi.
 #[test]
-fn close_then_resume_preserves_history_and_messages() {
-    let (_env, socket_path, handle) = start_daemon("session_history");
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
-
+fn close_then_resume_preserves_history_row_and_messages_compat() {
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("resume-history");
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_string_lossy().into_owned();
-    let created = conn.call_ok(
-        "sessions.create",
-        json!({
-            "project": project_path,
-            "model": "fake/model",
-            "thinking": "high",
-            "initial_prompt": "Hello",
-        }),
-    );
-    let session_id = created["id"]
-        .as_str()
-        .expect("session id in create response")
-        .to_owned();
-    wait_for_state(&mut conn, &session_id, "done");
 
-    let scenario = Scenario::load(scenario_path("session_history")).expect("load scenario");
-    let expected_messages = Value::Array(scenario.messages);
-    let messages = conn.call_ok("sessions.messages", json!({"session_id": session_id}));
-    let loaded = messages["messages"]
-        .as_array()
-        .expect("messages array in sessions.messages");
-    assert_eq!(loaded.len(), 2);
-    assert_eq!(Value::Array(loaded.clone()), expected_messages);
+    let id = create_session(&mut conn, &project_path, json!({"initial_prompt": "Hello"}));
+    wait_for_state(&mut conn, &id, "running");
+    wait_for_banner(&mut conn, &id);
+
+    let messages = conn.call_ok("sessions.messages", json!({"session_id": id}));
+    assert_eq!(messages, json!({"messages": []}));
 
     assert_eq!(
         conn.call_ok(
             "sessions.close",
-            json!({"session_id": session_id, "kill_process": false}),
+            json!({"session_id": id, "kill_process": true}),
         ),
         json!({})
     );
+    wait_for_state(&mut conn, &id, "stopped");
 
     let listed = conn.call_ok("sessions.list", json!({}));
     let rows = listed.as_array().expect("sessions list array");
     assert_eq!(rows.len(), 1, "closed session row must be kept: {listed}");
-    assert_eq!(rows[0]["id"], session_id);
-    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["id"], id.as_str());
+    assert_eq!(rows[0]["state"], "stopped");
 
-    let resumed = conn.call_ok("sessions.resume", json!({"session_id": session_id}));
-    assert_eq!(resumed["id"], session_id);
-    wait_for_state(&mut conn, &session_id, "idle");
+    let resumed = conn.call_ok("sessions.resume", json!({"session_id": id}));
+    assert_eq!(resumed["id"], id.as_str());
+    assert_eq!(resumed["state"], "running");
+    wait_for_banner(&mut conn, &id);
 
     let listed = conn.call_ok("sessions.list", json!({}));
     let rows = listed.as_array().expect("sessions list array");
     assert_eq!(rows.len(), 1, "resume must not duplicate history: {listed}");
-    assert_eq!(rows[0]["id"], session_id);
+    assert_eq!(rows[0]["id"], id.as_str());
 
-    let messages = conn.call_ok("sessions.messages", json!({"session_id": session_id}));
-    let loaded = messages["messages"]
-        .as_array()
-        .expect("messages array in sessions.messages");
-    assert_eq!(loaded.len(), 2);
-    assert_eq!(Value::Array(loaded.clone()), expected_messages);
+    let messages = conn.call_ok("sessions.messages", json!({"session_id": id}));
+    assert_eq!(messages, json!({"messages": []}));
 
-    stop_daemon(conn, handle);
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": id, "kill_process": true}),
+    );
+    runtime.shutdown();
 }
 
-/// Spec §6.1 / T11: resuming an unknown session id returns a `not_found` error.
 #[test]
 fn resume_unknown_session_is_not_found() {
-    let (_env, socket_path, handle) = start_daemon("session_history");
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("resume-unknown");
 
     let response = conn.call("sessions.resume", json!({"session_id": "missing-session"}));
     let error = response
         .error
         .as_ref()
         .unwrap_or_else(|| panic!("expected not_found error, got {response:?}"));
-    assert_eq!(
-        error.code,
-        ErrorCode::NotFound,
-        "unexpected error: {error:?}"
-    );
-
-    stop_daemon(conn, handle);
+    assert_eq!(error.code, ErrorCode::NotFound);
+    runtime.shutdown();
 }
 
-const RESUME_RACE_ITERATIONS: usize = 5;
-const DETACHED_HOLD_MS: u64 = 700;
-const STALE_EXIT_WAIT: Duration = Duration::from_millis(DETACHED_HOLD_MS + 350);
+const RESUME_RACE_ITERATIONS: usize = 8;
 
 #[test]
 fn close_kill_then_immediate_resume_survives_stale_old_process_exit() {
-    let (_env, socket_path, handle) = start_daemon("resume_race");
-    let scenario_text = scenario_path("resume_race").to_string_lossy().into_owned();
-    let mut conn = TestConn::connect(&socket_path);
-    conn.hello();
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("resume-race");
     let project_dir = tempfile::tempdir().expect("project tempdir");
     let project_path = project_dir.path().to_string_lossy().into_owned();
 
+    let mut ids = Vec::new();
     for iteration in 0..RESUME_RACE_ITERATIONS {
-        let created = conn.call_ok(
-            "sessions.create",
-            json!({
-                "project": project_path,
-                "model": "fake/model",
-                "thinking": "high",
-                "initial_prompt": "Hello",
-            }),
-        );
-        let session_id = created["id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("session id missing from create response: {created}"))
-            .to_owned();
-        wait_for_state(&mut conn, &session_id, "done");
+        let id = create_session(&mut conn, &project_path, json!({}));
+        ids.push(id.clone());
+        wait_for_state(&mut conn, &id, "running");
+        wait_for_banner(&mut conn, &id);
 
         conn.call_ok(
             "sessions.close",
-            json!({"session_id": session_id, "kill_process": true}),
+            json!({"session_id": id, "kill_process": true}),
         );
-        let resumed = conn.call_ok("sessions.resume", json!({"session_id": session_id}));
+        let resumed = conn.call_ok("sessions.resume", json!({"session_id": id}));
         assert_eq!(
-            resumed["id"], session_id,
+            resumed["id"],
+            id.as_str(),
             "iteration {iteration}: resume returned wrong session: {resumed}"
         );
-        wait_for_state(&mut conn, &session_id, "idle");
+        wait_for_state(&mut conn, &id, "running");
+        wait_for_banner(&mut conn, &id);
 
-        // Let the old pi's detached helper release its inherited pipes so the old waiter
-        // delivers Exited while the resumed process is already live under the same id.
-        std::thread::sleep(STALE_EXIT_WAIT);
+        // Give any stale Exited update from the old process time to arrive.
+        std::thread::sleep(Duration::from_millis(40));
 
-        let messages = conn.call_ok("sessions.messages", json!({"session_id": session_id}));
-        let loaded = messages["messages"]
-            .as_array()
-            .unwrap_or_else(|| panic!("iteration {iteration}: messages array: {messages}"));
+        let messages = conn.call_ok("sessions.messages", json!({"session_id": id}));
         assert_eq!(
-            loaded.len(),
-            2,
-            "iteration {iteration}: resumed session lost its live process: {messages}"
+            messages,
+            json!({"messages": []}),
+            "iteration {iteration}: resumed session disappeared"
         );
-
         let response = conn.call(
             "sessions.prompt",
-            json!({"session_id": session_id, "text": "Hello again"}),
+            json!({"session_id": id, "text": "Hello again"}),
         );
         assert!(
             response.is_ok(),
             "iteration {iteration}: prompt on resumed session failed: {:?}",
             response.error
         );
-        wait_for_state(&mut conn, &session_id, "done");
+        wait_for_terminal_output(&mut conn, &id, "echo:Hello again");
 
         assert_eq!(
             conn.call_ok(
                 "sessions.close",
-                json!({"session_id": session_id, "kill_process": true}),
+                json!({"session_id": id, "kill_process": true}),
             ),
             json!({}),
             "iteration {iteration}: final close failed"
         );
     }
 
-    wait_until(Duration::from_secs(2), || {
-        matching_processes(&scenario_text).is_empty()
-    });
-    assert!(
-        matching_processes(&scenario_text).is_empty(),
-        "pi process survived sessions.close: {:?}",
-        matching_processes(&scenario_text)
+    for id in &ids {
+        assert!(
+            wait_until(Duration::from_secs(3), || matching_processes(id).is_empty()),
+            "console process for {id} survived sessions.close: {:?}",
+            matching_processes(id)
+        );
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn resume_uses_stored_session_file_when_it_exists() {
+    let env = SandboxEnv::new();
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let argv_file = runtime.env.root().join("argv.jsonl");
+    let _argv_guard = EnvGuard::set("FAKE_CONSOLE_ARGV_FILE", &argv_file);
+    let mut conn = runtime.connect("resume-session-file");
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_string_lossy().into_owned();
+
+    let id = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &id, "running");
+    wait_for_banner(&mut conn, &id);
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": id, "kill_process": true}),
     );
+    wait_for_state(&mut conn, &id, "stopped");
 
-    stop_daemon(conn, handle);
-}
-
-fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    let session_file = runtime.env.root().join("legacy-session.jsonl");
+    std::fs::write(&session_file, b"{}\n").expect("write session file");
+    {
+        let store = hive_store::Store::open(runtime.env.db_file()).expect("open store");
+        let mut summary = store
+            .session(&hive_core::SessionId::new(id.clone()))
+            .expect("read session")
+            .expect("session row");
+        summary.pi_session_file = Some(session_file.clone());
+        store.update_session(&summary).expect("update session file");
     }
-}
 
-fn matching_processes(needle: &str) -> Vec<u32> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let cmdline_path = std::path::Path::new("/proc").join(&name).join("cmdline");
-        let Ok(bytes) = std::fs::read(&cmdline_path) else {
-            continue;
-        };
-        let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-        if cmdline.contains(needle) {
-            found.push(pid);
-        }
-    }
-    found
+    conn.call_ok("sessions.resume", json!({"session_id": id}));
+    wait_for_state(&mut conn, &id, "running");
+    let records = wait_for_argv_record(&argv_file, WAIT, 2);
+    let record = last_record(&records);
+    assert_eq!(
+        arg_value(record, "--session").as_deref(),
+        Some(session_file.to_string_lossy().as_ref()),
+        "legacy session file must be passed via --session: {record}"
+    );
+    assert!(arg_value(record, "--session-id").is_none());
+    conn.call_ok(
+        "sessions.close",
+        json!({"session_id": id, "kill_process": true}),
+    );
+    runtime.shutdown();
 }

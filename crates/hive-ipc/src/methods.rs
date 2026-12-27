@@ -16,7 +16,9 @@ pub const METHOD_SESSIONS_MESSAGES: &str = "sessions.messages";
 pub const METHOD_SESSIONS_SET_MODEL: &str = "sessions.set_model";
 pub const METHOD_SESSIONS_SET_THINKING: &str = "sessions.set_thinking";
 pub const METHOD_SESSIONS_RENAME: &str = "sessions.rename";
-pub const METHOD_SESSIONS_UI_RESPONSE: &str = "sessions.ui_response";
+pub const METHOD_SESSIONS_TERMINAL: &str = "sessions.terminal";
+pub const METHOD_SESSIONS_INPUT: &str = "sessions.input";
+pub const METHOD_SESSIONS_RESIZE: &str = "sessions.resize";
 pub const METHOD_STATE_SNAPSHOT: &str = "state.snapshot";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
 pub const METHOD_SUBS_STATUS: &str = "subs.status";
@@ -46,7 +48,9 @@ pub const METHODS: &[&str] = &[
     METHOD_SESSIONS_SET_MODEL,
     METHOD_SESSIONS_SET_THINKING,
     METHOD_SESSIONS_RENAME,
-    METHOD_SESSIONS_UI_RESPONSE,
+    METHOD_SESSIONS_TERMINAL,
+    METHOD_SESSIONS_INPUT,
+    METHOD_SESSIONS_RESIZE,
     METHOD_STATE_SNAPSHOT,
     METHOD_EVENTS_SUBSCRIBE,
     METHOD_SUBS_STATUS,

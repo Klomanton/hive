@@ -1,10 +1,11 @@
 //! Desktop notifications and the bar status file, see spec §11 and plan T13.
 //!
-//! Notifications are emitted on `waiting_user`, `done` and `error` transitions (configurable),
-//! subject to the UI focus rule and a per-`(session, status)` deduplication window. The daemon
-//! also maintains `~/.local/state/hive/status.json`, an atomic snapshot read by the bar widget.
+//! Notifications are emitted for configured session state transitions (`waiting_user`, `done`,
+//! `error`, `stopped`, ...), subject to the UI focus rule and a per-`(session, status)`
+//! deduplication window. The daemon also maintains `~/.local/state/hive/status.json`, an atomic
+//! snapshot read by the bar widget.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,12 +35,6 @@ pub struct NotifyEvent {
     pub project: String,
     pub title: Option<String>,
     pub state: SessionState,
-    /// True for a step of an orchestrated run (pipeline step).
-    pub orchestrated: bool,
-    /// Identifier of the orchestrated run shared by all its steps.
-    pub orchestration_id: Option<String>,
-    /// True when the session was started from the hive UI (as opposed to a pipeline step).
-    pub launched_from_ui: bool,
 }
 
 /// A notification ready to be shown to the user.
@@ -59,18 +54,11 @@ pub struct Notification {
 /// 1. Notifications are disabled when `config.enabled` is false.
 /// 2. Only states listed in `config.on` are notifyable; matching against
 ///    [`SessionState::as_str`] is ASCII case-insensitive.
-/// 3. `done` is only notifyable for sessions launched from the UI
-///    (`launched_from_ui == true`). Pipeline steps are aggregated per orchestration run:
-///    for an event with `orchestrated == true` and a non-`None` `orchestration_id`, only the
-///    first `done` event of that group may emit a notification; later `done` events with the
-///    same `orchestration_id` are suppressed regardless of the dedup window until the group
-///    ends (see [`Notifier::finish_orchestration`]) or a different orchestration id is seen.
-///    A non-orchestrated `done` with `launched_from_ui == false` is suppressed.
-/// 4. When `config.only_when_unfocused` is true, an event is suppressed only if the window is
+/// 3. When `config.only_when_unfocused` is true, an event is suppressed only if the window is
 ///    focused (`window_focused == true`) **and** the session is the active tab
 ///    (`active_session == Some(event.session_id)`). Unfocused windows and non-active sessions
 ///    notify.
-/// 5. Within [`DEDUP_WINDOW_MS`], a second notification for the same
+/// 4. Within [`DEDUP_WINDOW_MS`], a second notification for the same
 ///    `(session_id, state)` pair is suppressed while the elapsed time since the last emitted
 ///    notification is strictly less than the window; an elapsed time equal to or greater than
 ///    the window allows a new notification. Suppressed events do not refresh the dedup clock.
@@ -83,7 +71,6 @@ pub struct Notifier {
     window_focused: bool,
     active_session: Option<SessionId>,
     last_notified: HashMap<(SessionId, SessionState), u64>,
-    orchestration_done: HashSet<String>,
 }
 
 impl Notifier {
@@ -94,7 +81,6 @@ impl Notifier {
             window_focused: false,
             active_session: None,
             last_notified: HashMap::new(),
-            orchestration_done: HashSet::new(),
         }
     }
 
@@ -103,12 +89,6 @@ impl Notifier {
     pub fn set_ui_focus(&mut self, window_focused: bool, active_session: Option<SessionId>) {
         self.window_focused = window_focused;
         self.active_session = active_session;
-    }
-
-    /// Marks an orchestrated run as finished so a later run may notify again, even if it reuses
-    /// the same orchestration id.
-    pub fn finish_orchestration(&mut self, orchestration_id: &str) {
-        self.orchestration_done.remove(orchestration_id);
     }
 
     /// Applies all notification rules to a state transition and returns a notification when one
@@ -130,26 +110,7 @@ impl Notifier {
             return None;
         }
 
-        // 3. `done` is restricted to UI-launched sessions; pipeline steps aggregate per run.
-        let mut new_orchestration_id: Option<String> = None;
-        if event.state == SessionState::Done {
-            if !event.orchestrated {
-                if !event.launched_from_ui {
-                    return None;
-                }
-            } else if let Some(id) = &event.orchestration_id {
-                if self.orchestration_done.contains(id) {
-                    return None;
-                }
-                // A different orchestration id starts a fresh group.
-                if !self.orchestration_done.is_empty() {
-                    self.orchestration_done.clear();
-                }
-                new_orchestration_id = Some(id.clone());
-            }
-        }
-
-        // 4. Focus rule: suppress only the focused window's active tab.
+        // 3. Focus rule: suppress only the focused window's active tab.
         if self.config.only_when_unfocused
             && self.window_focused
             && self.active_session.as_ref() == Some(&event.session_id)
@@ -157,7 +118,7 @@ impl Notifier {
             return None;
         }
 
-        // 5. Dedup window per (session, state).
+        // 4. Dedup window per (session, state).
         let key = (event.session_id.clone(), event.state);
         if let Some(&last) = self.last_notified.get(&key) {
             if now_ms.saturating_sub(last) < DEDUP_WINDOW_MS {
@@ -165,9 +126,6 @@ impl Notifier {
             }
         }
 
-        if let Some(id) = new_orchestration_id {
-            self.orchestration_done.insert(id);
-        }
         self.last_notified.insert(key, now_ms);
 
         let title = event.title.clone().unwrap_or_else(|| event.project.clone());

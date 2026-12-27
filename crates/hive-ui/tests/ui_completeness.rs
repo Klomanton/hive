@@ -1,24 +1,19 @@
-//! UI completeness tests for M2 review part 2: controls, palette, sidebar, empty states,
-//! timeline ordering, link safety, close confirmation and history polish.
+//! UI completeness tests: controls, palette, sidebar, empty states, close confirmation and
+//! history polish.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use hive_core::config::General;
 use hive_core::{Config, SessionId, SessionState, SessionSummary};
-use hive_pi::Event;
 use hive_ui::app::{App, Message};
-use hive_ui::chat::{ChatModel, TimelineEntry};
 use hive_ui::headless::pi_binary_available;
 use hive_ui::history::HistoryView;
 use hive_ui::sessions::ProjectSessions;
-use hive_ui::theme::{theme, Appearance};
-use hive_ui::views::{chat as chat_view, history as history_view, projects as projects_view};
+use hive_ui::views::{history as history_view, projects as projects_view};
 use iced::advanced::widget::Tree;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
-use iced::Theme;
-use serde_json::json;
 
 fn count_nodes(tree: &Tree) -> usize {
     1 + tree.children.iter().map(count_nodes).sum::<usize>()
@@ -123,7 +118,6 @@ fn sidebar_shows_grouped_project_sessions_and_activates_tabs() {
     let element = projects_view::view_with_sessions(
         app.projects(),
         app.selected_project(),
-        None,
         Some(&sessions),
         Some("s1"),
     );
@@ -133,6 +127,35 @@ fn sidebar_shows_grouped_project_sessions_and_activates_tabs() {
     let element = app.view();
     let tree = Tree::new(&element);
     assert!(count_nodes(&tree) > 0);
+}
+
+#[test]
+fn sidebar_truncates_long_session_titles_and_keeps_remove_on_selected_only() {
+    assert_eq!(
+        projects_view::truncate_session_title("short title"),
+        "short title"
+    );
+    let long = "a very long session title that must not overflow the sidebar";
+    let truncated = projects_view::truncate_session_title(long);
+    assert_eq!(
+        truncated.chars().count(),
+        projects_view::SESSION_TITLE_MAX + 1
+    );
+    assert!(truncated.ends_with('…'));
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = git_repo(root.path(), "repo");
+    let config = config_with_root(root.path());
+    let app = App::local(config);
+    let unselected = projects_view::view_with_sessions(app.projects(), None, None, None);
+    let unselected_nodes = count_nodes(&Tree::new(&unselected));
+    let selected =
+        projects_view::view_with_sessions(app.projects(), Some(repo.as_path()), None, None);
+    let selected_nodes = count_nodes(&Tree::new(&selected));
+    assert!(
+        selected_nodes > unselected_nodes,
+        "remove control must only appear for the selected project: selected={selected_nodes}, unselected={unselected_nodes}"
+    );
 }
 
 #[test]
@@ -206,83 +229,6 @@ fn close_confirmation_covers_live_pi_states() {
             "confirmed close must remove the tab in {state:?}"
         );
     }
-}
-
-#[test]
-fn link_clicked_refuses_non_web_schemes_without_panicking() {
-    let mut config = Config::default();
-    config.general.project_roots = Vec::new();
-    let mut app = App::local(config);
-    for url in [
-        "javascript:alert(1)",
-        "file:///etc/passwd",
-        "mailto:user@example.com",
-        "not a link",
-        "",
-    ] {
-        let _ = app.update(Message::LinkClicked(url.to_owned()));
-    }
-    assert!(app.status().is_none());
-    let element = app.view();
-    let tree = Tree::new(&element);
-    assert!(count_nodes(&tree) > 0);
-}
-
-#[test]
-fn timeline_keeps_messages_and_tool_cards_in_arrival_order() {
-    let mut model = ChatModel::new();
-    model.apply_event(&Event::MessageEnd {
-        message: json!({"role": "user", "content": "read the file"}),
-    });
-    model.apply_event(&Event::ToolExecutionStart {
-        tool_call_id: "call-1".to_owned(),
-        tool_name: "read_file".to_owned(),
-        args: json!({"path": "README.md"}),
-    });
-    model.apply_event(&Event::ToolExecutionEnd {
-        tool_call_id: "call-1".to_owned(),
-        tool_name: "read_file".to_owned(),
-        result: json!({"ok": true}),
-        is_error: false,
-        duration_ms: Some(10),
-    });
-    model.apply_event(&Event::MessageEnd {
-        message: json!({"role": "assistant", "content": "done"}),
-    });
-
-    assert_eq!(
-        model.timeline(),
-        &[
-            TimelineEntry::Message(0),
-            TimelineEntry::ToolCard(0),
-            TimelineEntry::Message(1),
-        ]
-    );
-    assert_eq!(model.messages().len(), 2);
-    assert_eq!(model.tool_cards().len(), 1);
-
-    model.apply_event(&Event::CompactionStart {
-        reason: "auto".to_owned(),
-    });
-    assert_eq!(
-        model.timeline().last().copied(),
-        Some(TimelineEntry::Indicator(
-            hive_ui::chat::TimelineIndicator::Compacting
-        ))
-    );
-    model.apply_event(&Event::CompactionEnd {
-        reason: "auto".to_owned(),
-        result: None,
-        aborted: false,
-        will_retry: false,
-        error_message: None,
-    });
-    assert_eq!(model.timeline().len(), 3);
-
-    let theme: Theme = theme(Appearance::Dark);
-    let element = chat_view::view(&model, "next", &theme);
-    let tree = Tree::new(&element);
-    assert!(count_nodes(&tree) > 0);
 }
 
 #[test]

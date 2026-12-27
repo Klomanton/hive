@@ -2,12 +2,11 @@
 
 pub mod config;
 pub mod domain;
-pub mod orchestrator;
 pub mod paths;
 pub mod scheduling;
 pub mod subs;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, Language, ThemePreset};
 pub use domain::{Project, SessionId, SessionState, SessionSummary, UnknownSessionState};
 pub use paths::{Paths, PathsError};
 

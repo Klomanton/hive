@@ -1,17 +1,67 @@
-//! Light/dark Iced theme with colors from the current Omarchy theme (spec §12).
+//! Light/dark Iced theme with built-in Orca presets (spec §12).
 //!
-//! Omarchy keeps the active theme palette in `current/theme/colors.toml`. We read it once when
-//! resolving [`ThemeState`] and fall back to Iced's built-in light or dark theme otherwise;
-//! missing or malformed files never panic. Toggling the appearance derives the opposite palette
-//! from the resolved one (or the built-in fallbacks), so it always changes the theme.
+//! Two built-in presets ship with the app: Calm (`"Orca"`, calm graphite + Orca accent) and
+//! [`ThemePreset::Neon`] (`"Orca Neon"`, black-violet surfaces with neon accents), chosen via
+//! [`ThemeState::local_with_preset`] / [`ThemeState::set_preset`] / [`theme_for`]. The
+//! application's default look is Calm Orca: [`ThemeState::local`] and [`theme`] never touch the
+//! filesystem, and [`ThemeState::load`] uses the same Calm Orca palette. Explicit Omarchy
+//! `colors.toml` files can still be loaded via [`load_omarchy_palette`], [`ThemeState::load_from`]
+//! or [`ThemeState::with_palette`]; missing or malformed files never panic. Toggling the
+//! appearance either switches between the preset's light/dark palettes or derives the opposite
+//! palette by swapping background and text for explicit palettes.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use hive_core::ThemePreset;
 use iced::theme::Palette;
 use iced::{Color, Theme};
+
+/// Orca dark palette: calm graphite background with the Orca accent, synced with
+/// `style::DARK`.
+pub const ORCA_DARK: Palette = Palette {
+    background: Color::from_rgb8(0x0b, 0x0c, 0x10),
+    text: Color::from_rgb8(0xf5, 0xf6, 0xf8),
+    primary: Color::from_rgb8(0xff, 0x00, 0x55),
+    success: Color::from_rgb8(0x00, 0xe6, 0x76),
+    warning: Color::from_rgb8(0xff, 0xb0, 0x20),
+    danger: Color::from_rgb8(0xff, 0x4d, 0x5e),
+};
+
+/// Orca light palette: readable dark-on-light variants of the same semantic colors,
+/// synced with `style::LIGHT`.
+pub const ORCA_LIGHT: Palette = Palette {
+    background: Color::from_rgb8(0xff, 0xff, 0xff),
+    text: Color::from_rgb8(0x17, 0x18, 0x1c),
+    primary: Color::from_rgb8(0xc8, 0x10, 0x3f),
+    success: Color::from_rgb8(0x00, 0x80, 0x3f),
+    warning: Color::from_rgb8(0xa3, 0x52, 0x00),
+    danger: Color::from_rgb8(0xc7, 0x00, 0x3b),
+};
+
+/// "Orca Neon" dark palette: black-violet background with neons, synced with
+/// `style::NEON_DARK`.
+pub const NEON_DARK: Palette = Palette {
+    background: Color::from_rgb8(0x0b, 0x09, 0x10),
+    text: Color::from_rgb8(0xf2, 0xee, 0xf5),
+    primary: Color::from_rgb8(0xff, 0x00, 0x55),
+    success: Color::from_rgb8(0x00, 0xe6, 0x76),
+    warning: Color::from_rgb8(0xff, 0xb0, 0x20),
+    danger: Color::from_rgb8(0xff, 0x4d, 0x5e),
+};
+
+/// "Orca Neon" light palette: pale violet-tinted background with deepened neons, synced
+/// with `style::NEON_LIGHT`.
+pub const NEON_LIGHT: Palette = Palette {
+    background: Color::from_rgb8(0xfa, 0xf7, 0xfb),
+    text: Color::from_rgb8(0x1a, 0x14, 0x20),
+    primary: Color::from_rgb8(0xc8, 0x10, 0x3f),
+    success: Color::from_rgb8(0x00, 0x80, 0x3f),
+    warning: Color::from_rgb8(0xa3, 0x52, 0x00),
+    danger: Color::from_rgb8(0xc7, 0x00, 0x3b),
+};
 
 /// Light or dark appearance selected for the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,65 +81,84 @@ impl Appearance {
     }
 }
 
-/// Cached theme resolution: appearance, light/dark palettes and the rendering theme.
+/// Cached theme resolution: appearance, preset, light/dark palettes and the rendering theme.
 ///
-/// Constructing a `ThemeState` either resolves the Omarchy palette from disk once
-/// ([`ThemeState::load`]) or uses local/built-in colors without touching the filesystem
-/// ([`ThemeState::local`], [`ThemeState::with_palette`]). [`ThemeState::toggle`] rebuilds the
-/// cached theme without reading files.
+/// Constructing a `ThemeState` either uses the built-in preset palettes without touching the
+/// filesystem ([`ThemeState::local`], [`ThemeState::local_with_preset`]) or derives the palette
+/// pair from an explicit one ([`ThemeState::load_from`], [`ThemeState::with_palette`]).
+/// [`ThemeState::toggle`] and [`ThemeState::set_preset`] rebuild the cached theme without reading
+/// files.
 #[derive(Debug, Clone)]
 pub struct ThemeState {
     appearance: Appearance,
+    preset: ThemePreset,
     light: Palette,
     dark: Palette,
-    omarchy: bool,
+    source: ThemeSource,
     theme: Theme,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeSource {
+    Orca,
+    Explicit,
+}
+
 impl ThemeState {
-    /// Resolves the current Omarchy appearance and palette from disk once.
+    /// Resolves the default Orca theme without reading the filesystem.
     pub fn load() -> Self {
-        match omarchy_colors_path() {
-            Some(path) => Self::load_from(path),
-            None => Self::local(),
-        }
+        Self::local()
     }
 
     /// Resolves the cached theme from an explicit `colors.toml` path.
     ///
-    /// Missing or unreadable files fall back to the built-in dark theme without panicking.
+    /// Missing or unreadable files fall back to [`ThemeState::local`] without panicking.
     pub fn load_from(path: impl AsRef<Path>) -> Self {
         match read_omarchy(path.as_ref()) {
-            Some((appearance, palette)) => Self::from_resolved(appearance, palette, true),
+            Some((appearance, palette)) => Self::from_resolved(appearance, palette),
             None => Self::local(),
         }
     }
 
-    /// Creates the built-in dark theme without reading any files.
+    /// Creates the default calm Orca dark theme without reading any files.
     pub fn local() -> Self {
-        Self::from_resolved(Appearance::Dark, Palette::DARK, false)
+        Self::local_with_preset(ThemePreset::Calm)
+    }
+
+    /// Creates a built-in Orca theme for `preset` without reading any files.
+    pub fn local_with_preset(preset: ThemePreset) -> Self {
+        let (light, dark) = palettes_for(preset);
+        let mut state = Self {
+            appearance: Appearance::Dark,
+            preset,
+            light,
+            dark,
+            source: ThemeSource::Orca,
+            theme: Theme::Dark,
+        };
+        state.rebuild();
+        state
     }
 
     /// Creates a cached theme from an already resolved palette.
     pub fn with_palette(appearance: Appearance, palette: Palette) -> Self {
-        Self::from_resolved(appearance, palette, true)
+        Self::from_resolved(appearance, palette)
     }
 
-    fn from_resolved(appearance: Appearance, base: Palette, omarchy: bool) -> Self {
-        let (light, dark) = if omarchy {
-            let opposite = opposite_palette(base);
-            match appearance {
-                Appearance::Light => (base, opposite),
-                Appearance::Dark => (opposite, base),
-            }
-        } else {
-            (Palette::LIGHT, Palette::DARK)
+    /// Builds a state from an already resolved explicit palette, deriving the opposite
+    /// appearance by swapping background and text.
+    fn from_resolved(appearance: Appearance, base: Palette) -> Self {
+        let opposite = opposite_palette(base);
+        let (light, dark) = match appearance {
+            Appearance::Light => (base, opposite),
+            Appearance::Dark => (opposite, base),
         };
         let mut state = Self {
             appearance,
+            preset: ThemePreset::Calm,
             light,
             dark,
-            omarchy,
+            source: ThemeSource::Explicit,
             theme: Theme::Dark,
         };
         state.rebuild();
@@ -99,6 +168,21 @@ impl ThemeState {
     /// Current light or dark appearance.
     pub fn appearance(&self) -> Appearance {
         self.appearance
+    }
+
+    /// Current built-in theme preset.
+    pub fn preset(&self) -> ThemePreset {
+        self.preset
+    }
+
+    /// Switches to the built-in theme preset and rebuilds the cached theme.
+    ///
+    /// Also leaves any explicit Omarchy palette and returns to the built-in Orca palettes so
+    /// the setter always takes effect.
+    pub fn set_preset(&mut self, preset: ThemePreset) {
+        self.preset = preset;
+        self.source = ThemeSource::Orca;
+        self.rebuild();
     }
 
     /// Palette of the currently selected appearance.
@@ -118,12 +202,23 @@ impl ThemeState {
     }
 
     fn rebuild(&mut self) {
-        self.theme = match self.appearance {
-            Appearance::Light if self.omarchy => Theme::custom("Omarchy", self.light),
-            Appearance::Light => Theme::Light,
-            Appearance::Dark if self.omarchy => Theme::custom("Omarchy", self.dark),
-            Appearance::Dark => Theme::Dark,
+        if self.source == ThemeSource::Orca {
+            let (light, dark) = palettes_for(self.preset);
+            self.light = light;
+            self.dark = dark;
+        }
+        let palette = match self.appearance {
+            Appearance::Light => self.light,
+            Appearance::Dark => self.dark,
         };
+        let name = match self.source {
+            ThemeSource::Orca => match self.preset {
+                ThemePreset::Calm => "Orca",
+                ThemePreset::Neon => "Orca Neon",
+            },
+            ThemeSource::Explicit => "Omarchy",
+        };
+        self.theme = Theme::custom(name, palette);
     }
 }
 
@@ -132,26 +227,29 @@ pub fn current_appearance() -> Appearance {
     load_omarchy().0
 }
 
-/// Builds the Iced theme for `appearance`.
-///
-/// When an Omarchy `colors.toml` is present its palette is used (deriving the opposite
-/// appearance when needed); otherwise this is the built-in light or dark Iced theme matching
-/// `appearance`.
-pub fn theme(appearance: Appearance) -> Theme {
-    match load_omarchy() {
-        (detected, Some(base)) => {
-            let resolved = ThemeState::with_palette(detected, base);
-            let palette = match appearance {
-                Appearance::Light => resolved.light,
-                Appearance::Dark => resolved.dark,
-            };
-            Theme::custom("Omarchy", palette)
-        }
-        (_, None) => match appearance {
-            Appearance::Light => Theme::Light,
-            Appearance::Dark => Theme::Dark,
-        },
+/// Built-in palette pair `(light, dark)` for `preset`.
+fn palettes_for(preset: ThemePreset) -> (Palette, Palette) {
+    match preset {
+        ThemePreset::Calm => (ORCA_LIGHT, ORCA_DARK),
+        ThemePreset::Neon => (NEON_LIGHT, NEON_DARK),
     }
+}
+
+/// Builds the Iced theme for `preset` and `appearance` without reading the filesystem.
+pub fn theme_for(preset: ThemePreset, appearance: Appearance) -> Theme {
+    let (name, light, dark) = match preset {
+        ThemePreset::Calm => ("Orca", ORCA_LIGHT, ORCA_DARK),
+        ThemePreset::Neon => ("Orca Neon", NEON_LIGHT, NEON_DARK),
+    };
+    match appearance {
+        Appearance::Light => Theme::custom(name, light),
+        Appearance::Dark => Theme::custom(name, dark),
+    }
+}
+
+/// Builds the calm Orca Iced theme for `appearance` without reading the filesystem.
+pub fn theme(appearance: Appearance) -> Theme {
+    theme_for(ThemePreset::Calm, appearance)
 }
 
 /// Reads a palette from an explicit Omarchy `colors.toml` path.

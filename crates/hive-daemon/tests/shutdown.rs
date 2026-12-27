@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hive_ipc::{decode_line, encode_line, HelloParams, Request, Response, PROTOCOL_VERSION};
-use hive_testkit::{binary_path, scenario_path, SandboxEnv};
+use hive_testkit::{console_binary_path, SandboxEnv};
 use serde_json::{json, Value};
 
 /// T6 / A-4: SIGTERM to `hived` terminates pi children and removes the socket.
@@ -13,15 +13,10 @@ use serde_json::{json, Value};
 fn sigterm_stops_pi_children_and_removes_socket() {
     let env = SandboxEnv::new();
     let config = env.config_dir();
-    let scenario = scenario_path("slow_stream");
-    let fake_pi = binary_path().expect("fake-pi binary");
+    let fake_console = console_binary_path().expect("fake-console binary");
     std::fs::write(
         config.join("config.toml"),
-        format!(
-            "[pi]\nbinary = \"{}\"\nextra_args = [\"--scenario\", \"{}\"]\n",
-            fake_pi.display(),
-            scenario.display()
-        ),
+        format!("[pi]\nbinary = \"{}\"\n", fake_console.display()),
     )
     .expect("write config");
 
@@ -73,15 +68,20 @@ fn sigterm_stops_pi_children_and_removes_socket() {
     send(&mut writer, &create);
     let created = read_response(&mut reader);
     assert!(created.is_ok(), "sessions.create failed: {created:?}");
+    let session_id = created
+        .result
+        .as_ref()
+        .and_then(|result| result["id"].as_str())
+        .expect("session id")
+        .to_owned();
 
-    // The fake-pi process for the scenario must be alive while the run is streaming.
+    // The console process for the session must be alive while the session is running.
     wait_until(Duration::from_secs(2), || {
-        !matching_processes(&scenario.to_string_lossy()).is_empty()
+        !matching_processes(&session_id).is_empty()
     });
-    let scenario_text = scenario.to_string_lossy().into_owned();
     assert!(
-        !matching_processes(&scenario_text).is_empty(),
-        "fake-pi was not spawned"
+        !matching_processes(&session_id).is_empty(),
+        "fake-console was not spawned"
     );
 
     let status = Command::new("kill")
@@ -105,11 +105,11 @@ fn sigterm_stops_pi_children_and_removes_socket() {
     assert!(exit_status.success(), "hived exited with {exit_status}");
     assert!(!socket.exists(), "socket must be removed on SIGTERM");
     wait_until(Duration::from_secs(2), || {
-        matching_processes(&scenario_text).is_empty()
+        matching_processes(&session_id).is_empty()
     });
     assert!(
-        matching_processes(&scenario_text).is_empty(),
-        "pi children survived daemon shutdown"
+        matching_processes(&session_id).is_empty(),
+        "console children survived daemon shutdown"
     );
 }
 

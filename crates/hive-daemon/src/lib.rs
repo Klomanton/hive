@@ -6,12 +6,11 @@
 pub mod logging;
 pub mod modules;
 pub mod notify;
-pub mod orchestrator_task;
 pub mod server;
 pub mod subs;
 pub mod supervisor;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
@@ -36,7 +35,7 @@ use crate::notify::{
     write_status_file, DaemonInfo, Notification, Notifier, NotifyEvent, StatusCounts, StatusFile,
     StatusSession, StatusSub, StatusSubs, StatusWriter,
 };
-use crate::supervisor::{Session, Update};
+use crate::supervisor::{ConsoleSession, Update};
 
 /// How many events are retained for `events.subscribe` replay.
 pub const EVENT_RING_CAP: usize = 1000;
@@ -71,6 +70,11 @@ pub enum DaemonError {
 }
 
 /// Ring buffer of published events plus live subscriber channels, see spec §6.
+///
+/// Each subscriber gets an unbounded channel. Ephemeral high-volume streams (for example
+/// `session.output`) are therefore not back-pressured: a slow/stuck client can accumulate
+/// pending chunks in daemon memory. This is accepted for v1 rather than risking dropped or
+/// reordered console output; ephemeral events never enter the replay ring or advance `seq`.
 #[derive(Debug, Default)]
 pub struct EventBus {
     next_seq: u64,
@@ -95,6 +99,18 @@ impl EventBus {
         while self.ring.len() > EVENT_RING_CAP {
             self.ring.pop_front();
         }
+        self.subscribers
+            .retain(|subscriber| subscriber.send(record.clone()).is_ok());
+        record
+    }
+
+    /// Fans out an event to current subscribers without assigning a `seq` or touching the ring.
+    ///
+    /// Used for high-volume ephemeral streams such as `session.output` that must never pollute
+    /// the replay ring or the events store. Delivery uses per-subscriber unbounded channels;
+    /// see [`EventBus`] for the slow-consumer memory trade-off.
+    pub fn publish_ephemeral(&mut self, event: &str, data: serde_json::Value) -> Event {
+        let record = Event::new(event, data);
         self.subscribers
             .retain(|subscriber| subscriber.send(record.clone()).is_ok());
         record
@@ -192,7 +208,7 @@ pub struct Daemon {
     pub module_cache: Arc<ModuleCache>,
     pub action_queue: Mutex<ActionQueue>,
     pub(crate) module_registry: Arc<Registry>,
-    pub sessions: Mutex<HashMap<hive_core::SessionId, Arc<Session>>>,
+    pub sessions: Mutex<HashMap<SessionId, Arc<ConsoleSession>>>,
     pub scheduler: Mutex<Scheduler>,
     pub(crate) pending_starts: Mutex<HashMap<SessionId, PendingStart>>,
     /// Serializes claiming a queued session for spawn against closing it while still queued.
@@ -208,7 +224,6 @@ pub struct Daemon {
     pub status_dirty: AtomicBool,
     pub(crate) action_drain_active: AtomicBool,
     pub session_since: Mutex<HashMap<SessionId, i64>>,
-    pub launched_from_ui: Mutex<HashSet<SessionId>>,
     pub subs_cache: Mutex<SubsCache>,
     pub quota_log: Mutex<QuotaLog>,
     pub(crate) ended_sessions: Mutex<HashMap<SessionId, EndedSession>>,
@@ -352,7 +367,6 @@ impl Daemon {
                 status_dirty: AtomicBool::new(false),
                 action_drain_active: AtomicBool::new(false),
                 session_since: Mutex::new(HashMap::new()),
-                launched_from_ui: Mutex::new(HashSet::new()),
                 subs_cache,
                 quota_log,
                 ended_sessions: Mutex::new(HashMap::new()),
@@ -376,6 +390,11 @@ impl Daemon {
         lock(&self.bus).publish(event, data)
     }
 
+    /// Publishes an ephemeral event to current subscribers only (no ring, no `seq`).
+    pub fn publish_ephemeral(&self, event: &str, data: serde_json::Value) -> Event {
+        lock(&self.bus).publish_ephemeral(event, data)
+    }
+
     pub fn log(&self, level: &str, message: &str) {
         self.logger.log(level, message);
     }
@@ -397,7 +416,6 @@ impl Daemon {
         let summary = lock(&self.store).session(session_id).ok().flatten();
         let project = summary.as_ref().map(project_name).unwrap_or_default();
         let title = summary.and_then(|summary| summary.title);
-        let launched_from_ui = lock(&self.launched_from_ui).contains(session_id);
 
         self.refresh_ui_focus();
         let event = NotifyEvent {
@@ -405,9 +423,6 @@ impl Daemon {
             project,
             title,
             state,
-            orchestrated: false,
-            orchestration_id: None,
-            launched_from_ui,
         };
         let notification = lock(&self.notifier).on_state_change(&event, now_unix_ms());
         if let Some(notification) = notification {
@@ -727,4 +742,45 @@ pub fn run(options: DaemonOptions) -> Result<(), DaemonError> {
         .enable_all()
         .build()?;
     runtime.block_on(server::serve(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ephemeral_events_fan_out_without_entering_ring_or_advancing_seq() {
+        let mut bus = EventBus::new();
+        let (replay, mut subscriber) = bus.subscribe(None).expect("subscribe");
+        assert!(replay.is_empty());
+        let stored = bus.publish("sessions.created", json!({"id": "s1"}));
+        assert_eq!(stored.seq, Some(1));
+
+        let ephemeral = bus.publish_ephemeral("session.output", json!({"seq": 1}));
+        assert_eq!(ephemeral.event, "session.output");
+        assert_eq!(ephemeral.seq, None);
+        assert_eq!(bus.latest_seq(), 1);
+
+        let first = subscriber.try_recv().expect("stored event");
+        assert_eq!(first.event, "sessions.created");
+        let second = subscriber.try_recv().expect("ephemeral event");
+        assert_eq!(second.event, "session.output");
+        assert_eq!(second.seq, None);
+
+        // A late subscriber sees only the stored event, never the ephemeral one.
+        let (late_replay, mut late) = bus.subscribe(None).expect("late subscribe");
+        assert_eq!(late_replay.len(), 1);
+        assert_eq!(late_replay[0].event, "sessions.created");
+        assert!(late_replay
+            .iter()
+            .all(|event| event.event != "session.output"));
+        assert!(late.try_recv().is_err());
+        bus.publish_ephemeral("session.output", json!({"seq": 2}));
+        let live = late.try_recv().expect("live ephemeral event");
+        assert_eq!(live.event, "session.output");
+        assert_eq!(live.seq, None);
+        let (replay_after, _) = bus.subscribe(None).expect("subscribe after");
+        assert_eq!(replay_after.len(), 1);
+    }
 }

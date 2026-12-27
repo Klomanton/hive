@@ -5,7 +5,7 @@ use hive_ipc::methods::*;
 use hive_ipc::{decode_line, encode_line, is_known_method, Request, METHODS};
 use serde_json::json;
 
-/// Spec §6.1: the protocol exposes exactly these 27 methods.
+/// The console protocol exposes exactly these 29 methods.
 const SPEC_METHODS: &[&str] = &[
     "hello",
     "projects.list",
@@ -23,7 +23,9 @@ const SPEC_METHODS: &[&str] = &[
     "sessions.set_model",
     "sessions.set_thinking",
     "sessions.rename",
-    "sessions.ui_response",
+    "sessions.terminal",
+    "sessions.input",
+    "sessions.resize",
     "state.snapshot",
     "events.subscribe",
     "subs.status",
@@ -36,18 +38,14 @@ const SPEC_METHODS: &[&str] = &[
     "daemon.shutdown",
 ];
 
-/// Spec §6.2: the protocol emits exactly these 14 events.
+/// Console protocol events.
 const SPEC_EVENTS: &[&str] = &[
     "sessions.created",
     "sessions.updated",
     "sessions.removed",
-    "session.message",
-    "session.delta",
-    "session.tool",
+    "session.output",
     "session.state",
     "session.queue",
-    "session.stats",
-    "session.ui_request",
     "modules.items_updated",
     "modules.state",
     "subs.changed",
@@ -56,7 +54,7 @@ const SPEC_EVENTS: &[&str] = &[
 
 #[test]
 fn methods_match_spec_section_6_1_exactly() {
-    assert_eq!(METHODS.len(), 27, "METHODS must contain 27 methods");
+    assert_eq!(METHODS.len(), 29, "METHODS must contain 29 methods");
     let known: BTreeSet<&str> = METHODS.iter().copied().collect();
     assert_eq!(
         known.len(),
@@ -79,7 +77,9 @@ fn method_constants_equal_their_wire_names() {
     assert_eq!(METHOD_PROJECTS_ADD, "projects.add");
     assert_eq!(METHOD_PROJECTS_REMOVE, "projects.remove");
     assert_eq!(METHOD_SESSIONS_FOLLOW_UP, "sessions.follow_up");
-    assert_eq!(METHOD_SESSIONS_UI_RESPONSE, "sessions.ui_response");
+    assert_eq!(METHOD_SESSIONS_TERMINAL, "sessions.terminal");
+    assert_eq!(METHOD_SESSIONS_INPUT, "sessions.input");
+    assert_eq!(METHOD_SESSIONS_RESIZE, "sessions.resize");
     assert_eq!(METHOD_STATE_SNAPSHOT, "state.snapshot");
     assert_eq!(METHOD_EVENTS_SUBSCRIBE, "events.subscribe");
     assert_eq!(METHOD_SUBS_STATUS, "subs.status");
@@ -91,7 +91,7 @@ fn method_constants_equal_their_wire_names() {
 
 #[test]
 fn event_names_match_spec_section_6_2_exactly() {
-    assert_eq!(event_names::ALL.len(), 14, "ALL must contain 14 events");
+    assert_eq!(event_names::ALL.len(), 10, "ALL must contain 10 events");
     let actual: BTreeSet<&str> = event_names::ALL.iter().copied().collect();
     assert_eq!(
         actual.len(),
@@ -114,4 +114,21 @@ fn every_method_survives_request_round_trip() {
         let decoded: Request = decode_line(&line).expect("decode request");
         assert_eq!(decoded, request, "round trip failed for {method}");
     }
+}
+
+#[test]
+fn base64_helpers_round_trip_and_reject_invalid() {
+    for bytes in [
+        b"".as_slice(),
+        b"hello world",
+        b"\x1b[31mRED\x1b[0m\r\n",
+        &[0u8, 255, 128, 1, 2, 3],
+    ] {
+        let encoded = hive_ipc::encode_bytes(bytes);
+        let decoded = hive_ipc::decode_bytes(&encoded).expect("decode round trip");
+        assert_eq!(decoded, bytes);
+    }
+    assert_eq!(hive_ipc::encode_bytes(b"foo"), "Zm9v");
+    let err = hive_ipc::decode_bytes("not base64 !!!").expect_err("invalid base64 must fail");
+    assert_eq!(err.code, hive_ipc::ErrorCode::InvalidRequest);
 }

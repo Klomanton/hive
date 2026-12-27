@@ -1,8 +1,8 @@
 # hive architecture
 
 This document describes how v1.0 of hive is put together: the crate map and dependency
-direction, the process/IPC model, the pi RPC integration, the data model and paths, concurrency
-and pipelines, source modules, notifications and the bar, degradation rules, and the test
+direction, the process/IPC model, the console PTY integration with pi, the data model and paths,
+concurrency, source modules, notifications and the bar, degradation rules, and the test
 architecture. The normative behaviour is in [spec-v1.md](spec-v1.md); key decisions are recorded
 in [docs/adr/](adr/).
 
@@ -18,50 +18,49 @@ Crate dependency direction (runtime dependencies, verified against each crate's
 ```
 no workspace crates: hive-core, hive-ipc, hive-mod-api, hive-term, hive-testkit
 hive-store     -> hive-core
-hive-pi        -> hive-core
 hive-mod-demo  -> hive-mod-api
-hive-daemon    -> hive-core, hive-ipc, hive-pi, hive-store, hive-mod-api, hive-mod-demo
+hive-daemon    -> hive-core, hive-ipc, hive-store, hive-mod-api, hive-mod-demo, hive-term
 hive-cli       -> hive-core, hive-ipc
-hive-ui        -> hive-core, hive-ipc, hive-pi, hive-mod-api, hive-term (Iced 0.14)
+hive-ui        -> hive-core, hive-ipc, hive-mod-api, hive-term (Iced 0.14 + vt100)
 ```
 
 `hive-ipc` and `hive-mod-api` depend only on serde/thiserror/toml, not on `hive-core`;
-`hive-term` depends on libc/thiserror and `hive-testkit` is standalone (fixtures/fake-pi).
+`hive-term` depends on libc/thiserror and `hive-testkit` is standalone (fixtures/fake-console,
+fake-pi).
 Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
 `hive-mod-demo` and `hive-testkit` for its daemon/UI tests).
 
 - `hive-core` is the bottom domain layer: types (`Project`, `SessionId`, `SessionState`,
   `ModelRef`, `SessionSummary`), `Config` (`config.toml`), XDG `Paths`, subscription metadata
-  (`subs`), the concurrency `Scheduler` (`scheduling`) and the orchestration state machine
-  (`orchestrator`). It depends on no other workspace crate and does **not** depend on the
-  store or any UI/daemon crate, so the orchestration reviewer `Verdict` lives in `hive-core`
-  rather than `hive-pi`.
+  (`subs`) and the concurrency `Scheduler` (`scheduling`). It depends on no other workspace crate
+  and does **not** depend on the store or any UI/daemon crate.
 - `hive-store` owns SQLite (rusqlite with the bundled SQLite), migrations driven by
   `PRAGMA user_version`, repositories for projects, sessions, events, module metadata, cached
   module items, module action audits and tracker writes, and busy retries (WAL).
-- `hive-pi` is the pi RPC client: spawn options, JSONL `FrameReader`/transport, typed commands
-  and events, response correlation, session state machine, resume helpers, extension UI request
-  classification/bridge and inside-pi pipeline reconstruction.
 - `hive-ipc` is the daemon <-> client contract: wire records (`hello`, request/response), method
   and event name tables, error codes, `seq` helpers and protocol version checking. It depends
   only on serde/thiserror.
 - `hive-mod-api` defines the embeddable module contract (`Module`, `Item`, `ActionSpec`,
   `FieldSpec`, `SideEffect`, `Health`, `Registry`, idempotency keys). `hive-mod-demo` implements
   the demo module against that contract.
-- `hive-daemon` is the `hived` binary plus library: tokio actor over the unix socket, pi
-  supervisor, event bus with `seq`, notifications/status file, source module host/cache/action
-  queue, subscription status, orchestration task and shell-independent service lifecycle.
+- `hive-daemon` is the `hived` binary plus library: tokio actor over the unix socket, console
+  supervisor (`RawPty` per session, 512 KiB output ring), event bus with `seq` plus ephemeral
+  `session.output`, notifications/status file, source module host/cache/action queue,
+  subscription status and shell-independent service lifecycle.
 - `hive-cli` is the `hive-cli` binary: shell-level lifecycle (`up`, `down`), `status [--json]`,
   `projects`, `sessions`, `send`, `focus`, `events`, and `doctor [--json]` diagnostics
   (read-only database inspection, config/paths/socket/pi/subs/modules/trackers checks).
 - `hive-ui` is the library crate behind the GUI binary `hive`: pure view models (`projects`,
-  `sessions`, `chat`, `history`, `modules`, `subs`, `pipeline`, `terminal`, `prompt_dialog`,
-  `action_dialog`), Iced views under `views/`, theme, i18n constants, headless test helpers, and
-  the daemon/local client. The GUI binary is named `hive`, not `hive-ui`.
-- `hive-term` isolates the shell terminal backend from the UI: a Linux PTY pane on
-  `libc::forkpty`, producing plain-text screen output (see ADR 0010).
-- `hive-testkit` provides the `fake-pi` binary, scenario/fixture helpers and `SandboxEnv` for
-  isolated tests; only test targets use it.
+  `sessions`, `console`, `history`, `modules`, `subs`, `terminal`, `action_dialog`), Iced views
+  under `views/`, the `vt100` console canvas (`views/console.rs`, Orca terminal palette),
+  theme/style, i18n constants, headless test helpers, and the daemon/local client. The GUI binary
+  is named `hive`, not `hive-ui`.
+- `hive-term` isolates PTY process handling from the UI on `libc::forkpty`: `RawPty` (raw byte
+  stream used by `hived` for interactive `pi` console sessions) and `TerminalPane` (shell tab with
+  plain-text screen output, see ADR 0010).
+- `hive-testkit` provides `fake-console` (interactive PTY stand-in for `pi`), the legacy
+  `fake-pi` JSONL binary, fixture/JSON helpers and `SandboxEnv` for isolated tests; only test
+  targets use it.
 
 ## 2. Process and IPC model
 
@@ -89,50 +88,43 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   zombies remain. Each pi process is spawned in its own process group/session so the whole tree
   can be killed together.
 
-## 3. pi RPC integration
+## 3. Console PTY integration with pi
 
-- Spawning: one `pi --mode rpc` process per agent session, with `cwd` set to the project
-  directory, `--session-id <hive-session-uuid>`, optional `--name`, `--model`, `--provider`,
-  `--thinking`, `--preset` and `--session-dir`; resume uses `--session <path>` instead of a new
-  session id. `--name` is synchronised back through `set_session_name`; resume restores the model
-  from `get_state`.
-- Transport: JSONL over stdin/stdout split only on `\n`, tolerating CRLF and partial reads
-  (UTF-8 validated on complete lines). Commands are correlated to responses by `id`;
-  unsolicited records are events. Provider/process errors become typed errors and stderr keeps a
-  50-line tail for session error details.
-- Whitelisted v1 commands (`hive-pi::command`): `prompt`, `steer`, `follow_up`, `abort`,
-  `get_state`, `get_messages`, `get_session_stats`, `set_model`, `get_available_models`,
-  `set_thinking_level`, `set_session_name`, `new_session`. Forbidden commands (`bash`,
-  `compact`, `fork`, `clone`, `switch_session`, `export_html`, `bash_abort`,
-  `set_auto_compaction`, `set_auto_retry`, `get_tree`, `get_entries`, `get_commands`) are not
-  exposed.
-- Events and state: `state_transition` maps pi events onto `SessionState`. `agent_start` ->
-  `running`; `agent_settled` is the terminal event (`done`, or `stopped` if aborted, preserving
-  `error`); `message_end` with `stopReason: "error"` -> `error` (provider quota/balance/network
-  reasons are classified, quota errors recorded for the subscription badge); compaction events
-  -> `compacting` -> `running`; `agent_end`, retries and streaming deltas do not change the
-  status. `message_end.message` is the authoritative message text; `text_end`/`thinking_end`/
-  `toolcall_end` settle streamed replacements; `tool_execution_*` feeds tool cards; `queue_update`
-  feeds the steer/follow-up counter.
-- Extension UI: blocking requests `select`, `confirm`, `input`, `editor` enter a FIFO dialog
-  queue per session and move the session to `waiting_user`; request `timeout` is honoured
-  (expiry sends `cancelled: true`). Fire-and-forget methods `notify`, `setStatus`, `setTitle`,
-  `set_editor_text` are displayed without a response. Policy `auto-trust-safe` auto-acknowledges
-  only trusted fire-and-forget methods (`notify`, `setStatus`, `setTitle`), never blocking
-  dialogs. Extension UI content is not logged at `info`.
-- Inside-pi pipelines: `hive-pi::pipeline_inside` reconstructs a stepper from `subagent` tool
-  calls and extracts the reviewer verdict (`VERDICT: APPROVE` / `VERDICT: REQUEST_CHANGES`, last
-  line wins) from assistant text (`message_end`).
+- Spawning: one interactive `pi` TUI process per agent session on a `RawPty` (`libc::forkpty`,
+  window size set before exec), with `cwd` set to the project directory and
+  `TERM=xterm-256color`/`COLORTERM=truecolor` defaults. The command line is `--session-id
+  <hive-session-uuid>` (or `--session <path>` for resume when the stored pi session file exists),
+  optional `--name`, `--model`, `--thinking`, `--preset`, `--session-dir`,
+  `[pi].extra_args`, then `-- <initial_prompt>` when a prompt is supplied. There is no
+  `--mode rpc`.
+- Defaults: `sessions.create` uses `[general] default_model/default_thinking/default_preset`
+  unless the request overrides model/thinking/preset.
+- Transport: raw PTY bytes. The daemon keeps a 512 KiB per-session output ring with a monotonic
+  chunk `seq`; `sessions.terminal` returns the base64 ring snapshot plus `seq`, `cols`, `rows`,
+  `alive` and `state`. Live chunks are published as ephemeral `session.output` events (base64
+  `data`, `seq`, no envelope `seq`, not stored in the replay ring). `sessions.input` writes raw
+  base64 bytes to the PTY and `sessions.resize` updates the PTY/ring dimensions.
+- Supervision: reader and waiter threads send pid-tagged `Update::{Output,Exited}` to the actor;
+  stale updates from a replaced process are ignored. Spawn moves the session `Starting -> Running`;
+  process exit with code 0 becomes `stopped`, nonzero exit or signal becomes `error` with
+  `last_error`; abort/close kill the process group (`SIGTERM`, then `SIGKILL`). Queued sessions
+  start when a slot frees.
+- Compatibility methods: `sessions.prompt`, `sessions.steer` and `sessions.follow_up` write
+  `text + \r` to the PTY; `sessions.messages` always returns `{"messages": []}`;
+  `sessions.set_model`, `sessions.set_thinking` and `sessions.rename` update store metadata only.
+- Not present: JSONL RPC framing, extension UI request dialogs/`sessions.ui_response`, structured
+  message/tool events, and pipeline reconstruction (see ADR 0014).
 
 ## 4. Data model, configuration and paths
 
 - Configuration: `~/.config/hive/config.toml` (overridable via `HIVE_CONFIG_DIR`). Sections:
   `[general]` (`project_roots`, `max_concurrent_sessions`, `default_model`, `default_thinking`,
-  `ui_policy`), `[pi]` (`binary`, `agent_dir`, `extra_args`), `[notifications]` (`enabled`,
-  `only_when_unfocused`, `on`), `[bar]` (`status_file`), `[modules]` (`enabled`, per-module
-  tables such as `[modules.demo]`), `[pipelines]` (`default_mode`, `max_fix_rounds`,
-  `max_parallel_coders`). Config validation rejects secret-like keys (token/password/secret/key
-  with a value); credentials stay in external files and only their paths are known.
+  `default_preset`, `ui_policy`), `[pi]` (`binary`, `agent_dir`, `extra_args`),
+  `[notifications]` (`enabled`, `only_when_unfocused`, `on`), `[bar]` (`status_file`),
+  `[modules]` (`enabled`, per-module tables such as `[modules.demo]`), `[pipelines]` (parsed for
+  compatibility; hive-side orchestration is removed). Config validation rejects secret-like keys
+  (token/password/secret/key with a value); credentials stay in external files and only their
+  paths are known.
 - Files: database `~/.local/share/hive/hive.db` (WAL, plus `-wal`/`-shm`), logs
   `~/.local/share/hive/logs/hived.log` (10 MB × 5 rotation), socket
   `$XDG_RUNTIME_DIR/hive/hived.sock`, bar snapshot `~/.local/state/hive/status.json`, focus
@@ -150,7 +142,7 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   - `tracker_writes(...)` (v1 audit table) and `settings(key PK, value)`.
 - Session text is owned by pi (`~/.pi/agent/sessions/*.jsonl`); hive keeps metadata and an index
   in SQLite so the history list, search and resume work without scraping pi files. Missing pi
-  session files degrade to a visible marker while the chat still opens.
+  session files degrade to a visible marker while the console opens a fresh pi session.
 - `status.json` is an atomic (temp + rename) snapshot throttled to at most one write per second
   and refreshed by a 5 s heartbeat: `updated_at`, `daemon {pid, version}`, `counts {running,
   waiting, error, queued}`, `sessions [{id, project, title, state, since}]`, and `subs {active,
@@ -163,33 +155,24 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   `Decision::Queue`; queued sessions are persisted in state `queued` and do not spawn a pi
   process until a slot frees.
 - Slots are released on any terminal transition, abort, or close; the head of the queue then
-  starts in FIFO order (no queue jumping). Prompt and resume of an inactive session at the limit
-  are refused with a readable `invalid_request` without changing state; resuming a queued session
-  removes it from the queue. Duplicate submits for an active or queued id do not double-count.
+  starts in FIFO order (no queue jumping). Prompt/steer and resume of an inactive session at the
+  limit are refused with a readable `invalid_request` without changing state; resuming a queued
+  session removes it from the queue. Duplicate submits for an active or queued id do not
+  double-count.
 - Role/subscription routing (`Planner`, `Coder`, `Reviewer`) is **metadata only** in v1: Planner
   and Reviewer prefer the active subscription, coders spread between active and fallback by a
   threshold, and a manual `sessions.create` `subscription` override wins when that subscription is
   available. The daemon records the choice and never switches models automatically (spec §10);
   unknown subscription metadata is treated as available so sessions are not blocked.
 
-## 6. Pipelines
+## 6. Removed RPC features (console-only mode)
 
-Two modes exist:
-
-1. **Inside pi** (`[pipelines].default_mode = "inside"`): the planner preset (`planner` or
-   `planner-zai`) runs inside the pi session; hive observes `subagent` tool calls to render a
-   stepper and parses the reviewer verdict from assistant messages. No extra processes are
-   orchestrated by hive.
-2. **Hive orchestration** (`default_mode = "hive"`): `hive-daemon::orchestrator_task` and
-   `hive-core::orchestrator` implement a state machine `plan -> parallel coders -> reviewer ->
-   fix rounds`. The planner output is parsed with the numbered-task contract (`1. Title`,
-   `2) Title` with indented bodies) and fallbacks (markdown headings, then bullets). Each task
-   gets a coder session; coders run in parallel up to `max_parallel_coders`; the reviewer can
-   return `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`. On `REQUEST_CHANGES`, fix rounds up
-   to `max_fix_rounds` (default 2) reuse the same coder session ids. A failed coder is recorded
-   in the report (`ok: false`) without aborting the run; exceeding fix rounds finishes with a
-   report and `Failed`. `run_orchestration` is the fake-pi integration seam; v1 has no dedicated
-   GUI trigger for orchestration (the session stepper still renders inside-pi runs).
+The earlier RPC mode (`pi --mode rpc`, crate `hive-pi`), native chat/markdown timeline,
+extension-UI prompt dialogs and `sessions.ui_response`, model/thinking pickers, pipeline
+stepper/verdict banner and hive-side orchestration (`hive-core::orchestrator`,
+`hive-daemon::orchestrator_task`) were removed (ADR 0014). `[pipelines]` remains parsed for
+config compatibility. A planner preset can still be used by setting `[general] default_preset`
+(e.g. `planner`); pi renders its own pipeline UI inside the console.
 
 ## 7. Source modules
 
@@ -214,22 +197,31 @@ Two modes exist:
 - Demo module: 20 fixture items (including `demo-error` for intentional error display), actions
   `status.in_progress`, `status.review`, `comment`, limit 5/min.
 
-## 8. Terminal pane
+## 8. Console and shell PTY backend
 
-`hive-term` implements the shell tab as a Linux PTY pane using `libc::forkpty`: the shell becomes
-a session leader with its own controlling terminal (environment and absolute shell path prepared
-in the parent before forking; only chdir/execve/_exit in the child), resize updates the PTY
-window size, and dropping/closing a pane kills and reaps the whole process group. Screen output is
-plain text with bounded buffers (64 KiB), not a full cursor-addressing terminal emulator; this
-deviates from the original `iced_term` plan line and is recorded in ADR 0010. The GUI `Terminal`
-page owns tab state independently from agent sessions and the daemon.
+`hive-term` implements both PTY paths on `libc::forkpty` with the child as a session leader and
+only chdir/execve/_exit after fork:
+
+- `RawPty` (`src/console.rs`): used by `hived` for each interactive `pi` console session. It sets
+  the PTY window size before exec, exposes the raw byte stream (`reader()` dup, `write`, `resize`),
+  reports `RawExit::{Exited,Signaled}` and kills the whole session/process group (`SIGTERM`, then
+  `SIGKILL` after 2 s); `close()` is idempotent and `Drop` kills the child.
+- `TerminalPane`: used by the GUI shell tab, with a bounded plain-text screen buffer (64 KiB),
+  not a full terminal emulator for the shell tab (ADR 0010). The GUI `Terminal` page owns shell
+  tabs independently from agent sessions and the daemon.
+
+The GUI session console (`hive-ui/src/console.rs` + `views/console.rs`) feeds the `vt100` parser
+from `sessions.terminal` replay and live `session.output` chunks, encodes keyboard input for
+`sessions.input`, and draws the screen on an Iced canvas in the Orca terminal palette
+(background `#101116`, foreground `#00a2ff`, cursor `#9dff00`, ANSI 0-15 + 256/24-bit colors)
+independent of the app light/dark theme.
 
 ## 9. Notifications, focus and bar
 
-- Notifications fire on configured transitions (`waiting_user`, `done`, `error`) with a 30 s
-  per-`(session_id, state)` dedup window. `done` is only emitted for sessions launched from the
-  UI; orchestral steps aggregate to one notification per run. Suppression applies only when the
-  window reports focused **and** the session is the active tab.
+- Notifications fire on configured transitions (`waiting_user`, `done`, `error` by default;
+  console sessions transition to `stopped`/`error`) with a 30 s per-`(session_id, state)` dedup
+  window. Suppression applies only when the window reports focused **and** the session is the
+  active tab.
 - Focus is file-based: the GUI atomically writes `state_dir/focus.json` (`focused` and active
   session id); the daemon reads it before each state transition and accepts the legacy
   `state_dir/focus` file as fallback.
@@ -244,45 +236,49 @@ page owns tab state independently from agent sessions and the daemon.
 
 ## 10. Degradation rules
 
-- pi not found: GUI shows a banner/instruction; sessions are not created; projects and history
-  remain usable.
+- pi not found: GUI shows a banner/instruction; session spawn fails into `error` with
+  `last_error`; projects and history remain usable.
 - Missing `~/.pi/agent/auth.json`: session still starts; the first provider error is shown as-is.
 - Module init failure: module marked unavailable; daemon and sessions unaffected.
 - Module hang/crash: 3 s timeout/panic recovery; only that source tab shows `Error` with
   `last_error`, cached items remain if present.
-- Network/provider failure: provider errors shown with reason; quota errors badge the active
-  subscription; trackers serve the cached snapshot; retry is a new `prompt`.
+- Network/provider failure: shown in pi's TUI (hive does not parse provider output); known quota
+  errors badge the active subscription; trackers serve the cached snapshot.
 - Occupied socket / another daemon: client connects to the existing daemon; wrong protocol
   version gives a readable error and exits.
 - SQLite busy: retries with backoff up to 2 s, then a readable error without losing sessions.
 - Disk full: session marked `error` with the cause; event recording degrades to memory where
   possible.
-- Deleted pi session file: chat opens empty with a "history unavailable" marker; a new pi file is
-  created on the next prompt.
-- Terminal spawn failure: the tab is created with `pane: None` and shows the error instead of
-  crashing the UI.
+- Deleted pi session file: history shows a "history unavailable" marker; the console starts a new
+  pi session when resumed.
+- Terminal spawn failure: the shell tab is created with `pane: None` and shows the error; a failed
+  console spawn marks the session `error` with `last_error` instead of crashing the UI.
 
 ## 11. Test architecture
 
-- `hive-testkit` provides `fake-pi`, a scenario-driven implementation of the pi RPC subset
-  (normal run, question/extension UI, quota error, long stream, crash) selected with
-  `--scenario <path>`, plus fixture files and `SandboxEnv`. `SandboxEnv` sets `HIVE_CONFIG_DIR`,
-  `HIVE_DATA_DIR`, `HIVE_STATE_DIR`, `HIVE_RUNTIME_DIR`, `HOME` and XDG variables to a temporary
-  directory and serializes environment mutation, so daemon/CLI/UI tests never touch real user
-  state.
+- `hive-testkit` provides `fake-console` (PTY stand-in for interactive `pi`: ANSI banner,
+  `echo:<line>`/`exit`/`fail`/`size`, optional argv/cwd/TERM recording), the older `fake-pi`
+  JSONL binary kept for testkit scenario tests, fixture files and `SandboxEnv`. `SandboxEnv` sets
+  `HIVE_CONFIG_DIR`, `HIVE_DATA_DIR`, `HIVE_STATE_DIR`, `HIVE_RUNTIME_DIR`, `HOME` and XDG
+  variables to a temporary directory and serializes environment mutation, so daemon/CLI/UI tests
+  never touch real user state.
 - Layers:
   - unit/contract tests in `hive-core`, `hive-ipc`, `hive-mod-api`, `hive-mod-demo`,
     `hive-testkit`;
   - store tests in `hive-store` (idempotent migrations, CRUD, busy retry, upgrade v1→v2);
-  - pi transport/protocol tests in `hive-pi` against fake-pi (framing, partial lines, CRLF,
-    correlation, state machine, UI bridge, pipeline parsing, resume);
-  - daemon e2e over a real unix socket with fake-pi in `hive-daemon` (lifecycle, events, seq
-    resync, shutdown child cleanup, notifications/focus, subs, modules, orchestration,
-    concurrency queue);
+  - PTY backend tests in `hive-term`: `tests/console.rs` covers `RawPty` raw ANSI output,
+    `TERM`/`COLORTERM` defaults and overrides, input, resize, exit codes/signals, kill/group
+    cleanup and idempotent close; `tests/terminal.rs` covers the plain-text shell `TerminalPane`;
+  - daemon e2e over a real unix socket with fake-console in `hive-daemon` (`console_e2e.rs`,
+    `supervisor_console.rs`: replay ring/ephemeral output, argv/config defaults, input/resize,
+    exit states, abort/close/resume, queued sessions, stale-update guards) plus lifecycle,
+    events/seq resync, shutdown child cleanup, notifications/focus, subs, modules and concurrency;
   - CLI and packaging/release contract tests in `hive-cli`;
   - UI view-model tests and **headless Iced** tests in `hive-ui`: view elements are materialized
     with `iced::advanced::widget::Tree::new` (tiny-skia + Wayland features, no window, GPU or
-    compositor) to assert the real widget tree and node counts;
+    compositor) to assert the real widget tree and node counts; `console.rs` unit tests cover
+    the vt100 key encoder and grid sizing, `console_view.rs` covers palette/canvas rendering, and
+    `orca_style.rs` covers the Orca tokens;
   - shell PTY tests in `hive-term` (`echo $PWD`, output ordering, resize, close/drop process
     cleanup).
 - `scripts/test-foundation.sh` is the CI gate (`cargo fmt --all --check`,

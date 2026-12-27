@@ -221,7 +221,7 @@ impl TerminalTabs {
     /// while at least one tab exists.
     pub fn empty_text(&self) -> &'static str {
         if self.tabs.is_empty() {
-            i18n::TERMINAL_EMPTY
+            i18n::terminal_empty()
         } else {
             ""
         }
