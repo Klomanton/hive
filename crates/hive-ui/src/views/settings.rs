@@ -1,4 +1,5 @@
-//! Settings overlay: interface language, theme preset, default model and default preset (spec §12).
+//! Settings overlay: interface language, theme preset, default model, default preset and
+//! update checks (spec §12).
 
 use hive_core::{Language, ThemePreset};
 use iced::widget::{button, column, container, row, text, Space};
@@ -9,6 +10,7 @@ use crate::i18n;
 use crate::select::SelectKind;
 use crate::settings::SettingsDraft;
 use crate::style;
+use crate::updater::UpdateState;
 use crate::views::select;
 
 fn field<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
@@ -23,8 +25,8 @@ fn field<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Messa
     .into()
 }
 
-/// Renders the settings modal overlay with language, theme, model and preset fields.
-pub fn view<'a>(draft: &'a SettingsDraft) -> Element<'a, Message> {
+/// Renders the settings modal overlay with language, theme, model, preset and update fields.
+pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, Message> {
     let header = row![
         text(i18n::settings_title())
             .size(style::TEXT_HEADING)
@@ -89,12 +91,62 @@ pub fn view<'a>(draft: &'a SettingsDraft) -> Element<'a, Message> {
         Message::OpenSelect(SelectKind::SettingsPreset),
     );
 
+    let update_status = match update {
+        UpdateState::Idle => None,
+        UpdateState::Checking => Some(i18n::update_status_checking().to_owned()),
+        UpdateState::UpToDate { latest } => Some(i18n::update_status_up_to_date(latest)),
+        UpdateState::Available { latest } => Some(i18n::update_status_available(latest)),
+        UpdateState::Failed => Some(i18n::update_status_failed().to_owned()),
+    };
+    let check_label = text(i18n::update_check_button()).size(style::TEXT_BODY);
+    let check_button = if matches!(update, UpdateState::Checking) {
+        button(check_label)
+            .padding([6.0, 10.0])
+            .style(style::secondary_button)
+    } else {
+        button(check_label)
+            .on_press(Message::CheckUpdates)
+            .padding([6.0, 10.0])
+            .style(style::secondary_button)
+    };
+    let mut updates = column![
+        text(i18n::settings_updates_title())
+            .size(style::TEXT_HEADING)
+            .font(Font {
+                weight: font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .style(style::text_primary),
+        text(i18n::settings_version(hive_core::VERSION))
+            .size(style::TEXT_SECONDARY)
+            .style(style::text_secondary),
+    ]
+    .spacing(style::SPACE_XS)
+    .width(Length::Fill);
+    if let Some(status) = update_status {
+        updates = updates.push(text(status).size(style::TEXT_SECONDARY).style(
+            if matches!(update, UpdateState::Failed) {
+                style::text_danger
+            } else if matches!(update, UpdateState::Available { .. }) {
+                style::text_accent
+            } else {
+                style::text_muted
+            },
+        ));
+    }
+    updates = updates.push(check_button);
+    let updates_block = container(updates)
+        .padding(style::SPACE_MD)
+        .width(Length::Fill)
+        .style(style::card);
+
     let mut body = column![
         header,
         field(i18n::settings_language_label(), language_field),
         field(i18n::settings_theme_label(), theme_field),
         field(i18n::settings_model_label(), model_field),
         field(i18n::settings_preset_label(), preset_field),
+        updates_block,
         text(i18n::settings_new_sessions_hint())
             .size(style::TEXT_CAPTION)
             .style(style::text_muted),

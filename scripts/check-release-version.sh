@@ -27,7 +27,7 @@ TAG="$1"
 TAG_RE='^v([0-9]+)\.([0-9]+)\.([0-9]+)$'
 
 if [[ ! "$TAG" =~ $TAG_RE ]]; then
-  die "invalid release tag '$TAG': expected vX.Y.Z (for example v0.2.0)"
+  die "invalid release tag '$TAG': expected vX.Y.Z (for example v1.2.3)"
 fi
 VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
 

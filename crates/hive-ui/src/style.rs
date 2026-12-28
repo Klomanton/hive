@@ -408,6 +408,28 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Accent pill button announcing an available hive update in the topbar.
+///
+/// Uses the primary accent fill with its on-primary foreground and a fully rounded
+/// [`RADIUS_PILL`] shape so it stands out from the ghost icon buttons next to it in both
+/// appearances.
+pub fn update_pill(theme: &Theme, status: button::Status) -> button::Style {
+    let t = tokens(theme);
+    let (background, text_color) = match status {
+        button::Status::Active => (Some(t.primary.into()), t.primary_fg),
+        button::Status::Hovered => (Some(t.primary.scale_alpha(0.88).into()), t.primary_fg),
+        button::Status::Pressed => (Some(t.primary.scale_alpha(0.74).into()), t.primary_fg),
+        button::Status::Disabled => (Some(t.surface.into()), t.fg_muted),
+    };
+    button::Style {
+        background,
+        text_color,
+        border: border(0.0, Color::TRANSPARENT, RADIUS_PILL),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 /// Secondary button: popover surface with a subtle 1px border.
 pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style {
     let t = tokens(theme);

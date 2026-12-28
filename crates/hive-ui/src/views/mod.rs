@@ -6,9 +6,9 @@
 //! panel), `session_tabs`, `console` (terminal canvas), `status`, `status_bar`,
 //! `status_badge`, `history`, `subs`, `modules`,
 //! `terminal`, `palette` (project palette), `command_palette` (Ctrl+K palette),
-//! `shortcuts` (Ctrl+/ help overlay), `action_dialog`, `folder_picker`, `select`
-//! (searchable select overlay), `settings` (overlay panel) and `empty` (reusable
-//! empty-state card).
+//! `shortcuts` (Ctrl+/ help overlay), `action_dialog`, `update_dialog` (update notice),
+//! `folder_picker`, `select` (searchable select overlay), `settings` (overlay panel) and
+//! `empty` (reusable empty-state card).
 
 pub mod action_dialog;
 pub mod command_palette;
@@ -31,3 +31,4 @@ pub mod status_bar;
 pub mod subs;
 pub mod terminal;
 pub mod topbar;
+pub mod update_dialog;

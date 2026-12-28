@@ -4,7 +4,7 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.2.0), console-only sessions.** M0–M6 (T1–T24 and
+**Status: v1.0 complete and released (version 0.3.0), console-only sessions.** M0–M6 (T1–T24 and
 T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
 (`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
 supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and
@@ -202,7 +202,7 @@ binaries, the systemd user unit, the desktop entry and the icon:
 ```bash
 cd contrib
 makepkg -f
-sudo pacman -U hive-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U hive-<ver>-1-x86_64.pkg.tar.zst
 ```
 
 (The package version follows `pkgver` in `PKGBUILD`.)
@@ -261,8 +261,15 @@ hive-cli update                  # download, verify and install; asks for sudo o
 - `--json` without `--check` is a usage error (exit 2).
 - Updating installs the tarball only (package managers are not used), so an Arch installation
   updated via `hive-cli update` diverges from pacman's database; prefer `pacman -U` on Arch.
+- The GUI checks the latest release in the background on startup (errors are silent) and shows
+  an accent `Update <version>` pill in the topbar when a newer release is available; clicking it
+  opens a dialog with the installed and available versions, the `hive-cli update` command, a note
+  about sudo and restarting `hived`, and a Release notes button. Settings → Updates shows the
+  current version, the check status and a Check for updates button. `HIVE_UPDATE_API_BASE`
+  overrides the GitHub API base. Installation stays in `hive-cli update`: the GUI never installs
+  binaries.
 - There is no automatic rollback: to revert, reinstall the previous package or unpack the
-  previous tarball manually. The update check is CLI-only; the GUI has no update indicator yet.
+  previous tarball manually.
 - Exit codes: `0` success, `1` update/check error, `2` invalid flags.
 
 ### Bar widget (Omarchy)

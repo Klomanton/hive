@@ -282,8 +282,8 @@ fn topbar_navigation_switches_pages_and_renders() {
         AppPage::Modules,
         AppPage::Terminal,
     ] {
-        assert!(render_nodes(topbar::view(page, false)) > 0);
-        assert!(render_nodes(topbar::view(page, true)) > 0);
+        assert!(render_nodes(topbar::view(page, false, None)) > 0);
+        assert!(render_nodes(topbar::view(page, true, None)) > 0);
     }
 
     for (open, expected) in [

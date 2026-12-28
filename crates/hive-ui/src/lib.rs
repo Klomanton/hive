@@ -19,4 +19,5 @@ pub mod style;
 pub mod subs;
 pub mod terminal;
 pub mod theme;
+pub mod updater;
 pub mod views;

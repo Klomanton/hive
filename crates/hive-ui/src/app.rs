@@ -37,6 +37,7 @@ use crate::style;
 use crate::subs::SubsView;
 use crate::terminal::{TerminalTabId, TerminalTabs};
 use crate::theme::{Appearance, ThemeState};
+use crate::updater::{self, UpdateCheckResult, UpdateState};
 use crate::views;
 
 /// Minimum delay between daemon reconnection attempts from the UI tick.
@@ -174,6 +175,9 @@ pub enum Message {
     SettingsModelChanged(String),
     SettingsPresetChanged(String),
     SettingsSave,
+    CheckUpdates,
+    OpenUpdateDialog,
+    CloseUpdateDialog,
     OpenSelect(SelectKind),
     SelectQueryChanged(String),
     SelectFirstMatch,
@@ -298,6 +302,12 @@ pub struct App {
     folder_picker: Option<FolderPicker>,
     settings: Option<SettingsDraft>,
     select: Option<SearchSelect>,
+    update_api_base: String,
+    update_state: UpdateState,
+    update_dialog_open: bool,
+    update_request_id: u64,
+    update_tx: Sender<UpdateCheckResult>,
+    update_rx: Receiver<UpdateCheckResult>,
     theme: ThemeState,
     session_tabs: SessionTabs,
     project_sessions: ProjectSessions,
@@ -369,13 +379,15 @@ impl App {
             .map(|paths| paths.state_dir.join("focus.json"));
         let config_file = paths.as_ref().map(|paths| paths.config_file.clone());
         let socket = paths.map(|paths| paths.socket_file);
-        Self::with_optional_socket_and_theme(
+        let mut app = Self::with_optional_socket_and_theme(
             socket,
             focus_file,
             config,
             ThemeState::local_with_preset(theme_preset),
             config_file,
-        )
+        );
+        app.start_update_check();
+        app
     }
 
     /// Creates the app for a specific daemon socket and configuration (used by tests).
@@ -421,6 +433,12 @@ impl App {
         )
     }
 
+    /// Overrides the update API base (tests point this at a local mock server).
+    pub fn with_update_api_base(mut self, base: impl Into<String>) -> Self {
+        self.update_api_base = base.into();
+        self
+    }
+
     fn with_optional_socket_and_theme(
         socket: Option<PathBuf>,
         focus_file: Option<PathBuf>,
@@ -446,6 +464,7 @@ impl App {
         let selected_project = projects.entries().first().map(|entry| entry.path.clone());
         let (subs_tx, subs_rx) = mpsc::channel();
         let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let tick_wake = Arc::new(AtomicBool::new(false));
         let tick_poll = Arc::new(AtomicBool::new(socket.is_some()));
         Self {
@@ -456,6 +475,12 @@ impl App {
             folder_picker: None,
             settings: None,
             select: None,
+            update_api_base: updater::default_api_base(),
+            update_state: UpdateState::Idle,
+            update_dialog_open: false,
+            update_request_id: 0,
+            update_tx,
+            update_rx,
             theme,
             session_tabs: SessionTabs::new(),
             project_sessions: ProjectSessions::new(),
@@ -574,6 +599,16 @@ impl App {
     /// Currently open searchable select overlay, if any.
     pub fn select(&self) -> Option<&SearchSelect> {
         self.select.as_ref()
+    }
+
+    /// Current state of the background update check.
+    pub fn update_state(&self) -> &UpdateState {
+        &self.update_state
+    }
+
+    /// Whether the update-available dialog is open.
+    pub fn update_dialog_open(&self) -> bool {
+        self.update_dialog_open
     }
 
     /// Whether the GUI currently has a live connection to `hived`.
@@ -957,6 +992,15 @@ impl App {
             Message::SettingsSave => {
                 self.save_settings();
             }
+            Message::CheckUpdates => {
+                self.start_update_check();
+            }
+            Message::OpenUpdateDialog => {
+                self.open_update_dialog();
+            }
+            Message::CloseUpdateDialog => {
+                self.update_dialog_open = false;
+            }
             Message::OpenSelect(kind) => {
                 self.open_select(kind);
                 return iced::widget::operation::focus(views::select::search_input_id());
@@ -1061,7 +1105,11 @@ impl App {
 
     /// Renders the complete application view tree.
     pub fn view(&self) -> Element<'_, Message> {
-        let topbar = views::topbar::view(self.page, self.appearance() == Appearance::Light);
+        let topbar = views::topbar::view(
+            self.page,
+            self.appearance() == Appearance::Light,
+            self.update_state.available_latest(),
+        );
 
         let body: Element<'_, Message> = match self.page {
             AppPage::Workspace => {
@@ -1178,8 +1226,14 @@ impl App {
             root = iced::widget::stack![root, overlay].into();
         }
 
+        if self.update_dialog_open {
+            if let UpdateState::Available { latest } = &self.update_state {
+                root = iced::widget::stack![root, views::update_dialog::view(latest)].into();
+            }
+        }
+
         if let Some(settings) = self.settings.as_ref() {
-            let overlay = views::settings::view(settings);
+            let overlay = views::settings::view(settings, &self.update_state);
             root = iced::widget::stack![root, overlay].into();
         }
 
@@ -1330,6 +1384,7 @@ impl App {
                 }
                 self.folder_picker = None;
                 self.settings = None;
+                self.update_dialog_open = false;
                 self.pending_close = None;
                 self.close_project_palette();
             }
@@ -1345,6 +1400,7 @@ impl App {
             || self.action_dialog.is_some()
             || self.folder_picker.is_some()
             || self.settings.is_some()
+            || self.update_dialog_open
             || self.select.is_some()
             || self.pending_close.is_some()
     }
@@ -2747,7 +2803,7 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if self.daemon.is_none() {
+        if self.daemon.is_none() && self.socket.is_some() {
             self.try_connect();
         }
         let mut received = Vec::new();
@@ -2784,6 +2840,7 @@ impl App {
         }
         self.drain_subs_results();
         self.drain_module_results();
+        self.drain_update_results();
         self.tick_poll.store(
             self.daemon.is_none() && self.socket.is_some(),
             Ordering::Release,
@@ -3158,6 +3215,59 @@ impl App {
         self.settings = Some(SettingsDraft::from_config(&self.config));
     }
 
+    /// Opens the update dialog only while an update is available, replacing any other overlay.
+    fn open_update_dialog(&mut self) {
+        if !matches!(self.update_state, UpdateState::Available { .. }) {
+            return;
+        }
+        self.close_all_overlays();
+        self.update_dialog_open = true;
+    }
+
+    /// Starts a background update check; a check already in flight is left untouched.
+    pub fn start_update_check(&mut self) {
+        if matches!(self.update_state, UpdateState::Checking) {
+            return;
+        }
+        self.update_request_id += 1;
+        let request_id = self.update_request_id;
+        self.update_state = UpdateState::Checking;
+        self.update_dialog_open = false;
+        let sender = self.update_tx.clone();
+        let wake = self.tick_wake.clone();
+        let api_base = self.update_api_base.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-update".to_owned())
+            .spawn(move || {
+                let result = hive_update::check_latest(hive_core::VERSION, &api_base);
+                let _ = sender.send(UpdateCheckResult { request_id, result });
+                wake.store(true, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.update_state = UpdateState::Failed;
+        }
+    }
+
+    fn drain_update_results(&mut self) {
+        while let Ok(fetched) = self.update_rx.try_recv() {
+            if fetched.request_id != self.update_request_id {
+                continue;
+            }
+            self.update_state = match fetched.result {
+                Ok(result) if result.update_available => UpdateState::Available {
+                    latest: result.latest,
+                },
+                Ok(result) => UpdateState::UpToDate {
+                    latest: result.latest,
+                },
+                Err(_) => UpdateState::Failed,
+            };
+            if !matches!(self.update_state, UpdateState::Available { .. }) {
+                self.update_dialog_open = false;
+            }
+        }
+    }
+
     /// Closes every overlay except the settings draft (used when opening a settings dropdown
     /// select, which intentionally nests inside the settings modal).
     fn close_overlays_keeping_settings(&mut self) {
@@ -3166,6 +3276,7 @@ impl App {
         self.shortcuts_open = false;
         self.folder_picker = None;
         self.select = None;
+        self.update_dialog_open = false;
         self.pending_close = None;
         if self.action_dialog.is_some() {
             self.close_action_dialog();
@@ -3180,13 +3291,17 @@ impl App {
     }
 
     /// Closes the visually topmost overlay, in the strict reverse of [`App::view`]'s stacking
-    /// order: select, settings, action dialog, folder picker, command palette, shortcuts,
-    /// project palette. Returns `true` when an overlay was handled.
+    /// order: select, settings, update dialog, action dialog, folder picker, command palette,
+    /// shortcuts, project palette. Returns `true` when an overlay was handled.
     fn close_topmost_overlay(&mut self) -> bool {
         if self.select.take().is_some() {
             return true;
         }
         if self.settings.take().is_some() {
+            return true;
+        }
+        if self.update_dialog_open {
+            self.update_dialog_open = false;
             return true;
         }
         if self.action_dialog.is_some() {
@@ -3236,6 +3351,7 @@ impl App {
         let blocked = self.action_dialog.is_some()
             || self.folder_picker.is_some()
             || self.settings.is_some()
+            || self.update_dialog_open
             || self.select.is_some()
             || self.pending_close.is_some()
             || self.shortcuts_open;
@@ -3761,6 +3877,7 @@ mod tests {
         });
         let draft = SettingsDraft::from_config(&app.config);
         app.settings = Some(draft);
+        app.update_dialog_open = true;
         app.select = Some(SearchSelect::new(
             SelectKind::HistoryState,
             "State",
@@ -3790,10 +3907,17 @@ mod tests {
         // 2. settings
         assert!(app.close_topmost_overlay());
         assert!(app.settings.is_none());
+        assert!(app.update_dialog_open);
         assert!(app.action_dialog.is_some());
         assert!(app.folder_picker.is_some());
 
-        // 3. action dialog in editing state cancels but stays open (old semantics)
+        // 3. update dialog
+        assert!(app.close_topmost_overlay());
+        assert!(!app.update_dialog_open);
+        assert!(app.action_dialog.is_some());
+        assert!(app.folder_picker.is_some());
+
+        // 4. action dialog in editing state cancels but stays open (old semantics)
         assert!(app.close_topmost_overlay());
         assert!(app
             .action_dialog
@@ -3854,6 +3978,7 @@ mod tests {
         assert!(!app.palette_open);
         assert!(app.settings.is_none());
         assert!(app.select.is_none());
+        assert!(!app.update_dialog_open);
     }
 
     #[test]

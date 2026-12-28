@@ -5,7 +5,7 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-28
 
 ### Added
 
@@ -23,8 +23,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (default `/usr`) with a two-phase write/rename, and restart a running `hived` from the new
   binaries. `--check` reports availability without installing (exit 0 on a successful check);
   `--json` prints `{"current","latest","update_available","asset"}`; errors exit 1 and invalid
-  flags exit 2. There is no automatic rollback and no GUI update indicator yet; artifacts are
-  not GPG-signed (only `SHA256SUMS`).
+  flags exit 2. There is no automatic rollback and the GUI never installs binaries (installation
+  stays in `hive-cli update`); artifacts are not GPG-signed (only `SHA256SUMS`).
+- **GUI update notice**: `hive` checks the latest GitHub Release through `hive-update` in a
+  background thread on GUI startup (errors are silent); when an update is available an accent
+  pill «Update <version>» appears in the topbar and opens a modal dialog with the installed and
+  available versions, the `hive-cli update` command (mono), a note about sudo and restarting
+  `hived`, and a Release notes button. Settings has an Updates block with the current version,
+  check status and a Check for updates button; `HIVE_UPDATE_API_BASE` overrides the API base.
+  Installing remains CLI-only (the GUI never installs binaries).
 
 ## [0.2.0] - 2026-12-27
 
@@ -181,5 +188,6 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.3.0]: https://github.com/Klomanton/hive/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Klomanton/hive/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Klomanton/hive/releases/tag/v0.1.0

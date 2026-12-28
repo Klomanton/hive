@@ -1,5 +1,5 @@
-//! Top navigation bar (wave U2a): brand block, workspace section tabs, page titles/actions
-//! and the theme/settings icon buttons.
+//! Top navigation bar (wave U2a): brand block, workspace section tabs, page titles/actions,
+//! the update-available pill and the theme/settings icon buttons.
 
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{font, Alignment, Element, Font, Length};
@@ -9,15 +9,17 @@ use crate::i18n;
 use crate::icons;
 use crate::style;
 
-/// Renders the topbar for `page`; `light` selects the sun/moon theme-toggle icon.
-pub fn view<'a>(page: AppPage, light: bool) -> Element<'a, Message> {
+/// Renders the topbar for `page`; `light` selects the sun/moon theme-toggle icon and
+/// `update` is the latest available version shown as a pill before the icon buttons.
+pub fn view<'a>(page: AppPage, light: bool, update: Option<&str>) -> Element<'a, Message> {
     let theme_icon = if light { icons::sun() } else { icons::moon() };
-    let actions = row![
-        icon_button(theme_icon, Message::ToggleTheme),
-        icon_button(icons::settings(), Message::OpenSettings),
-    ]
-    .spacing(style::SPACE_XS)
-    .align_y(Alignment::Center);
+    let mut actions = row![].spacing(style::SPACE_XS).align_y(Alignment::Center);
+    if let Some(latest) = update {
+        actions = actions.push(update_chip(latest));
+    }
+    actions = actions
+        .push(icon_button(theme_icon, Message::ToggleTheme))
+        .push(icon_button(icons::settings(), Message::OpenSettings));
 
     let bar = container(
         row![
@@ -152,6 +154,23 @@ fn page_header<'a>(
     }
 
     items.into()
+}
+
+fn update_chip<'a>(latest: &str) -> Element<'a, Message> {
+    button(
+        row![
+            icons::bell().size(13).style(style::text_on_primary),
+            text(i18n::update_chip(latest))
+                .size(style::TEXT_CAPTION)
+                .font(semibold()),
+        ]
+        .spacing(style::SPACE_XS)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::OpenUpdateDialog)
+    .padding([4.0, 10.0])
+    .style(style::update_pill)
+    .into()
 }
 
 fn ghost_action<'a>(label: &'a str, message: Message) -> Element<'a, Message> {

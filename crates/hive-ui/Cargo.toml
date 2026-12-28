@@ -13,6 +13,7 @@ path = "src/main.rs"
 hive-core = { workspace = true }
 hive-ipc = { workspace = true }
 hive-mod-api = { workspace = true }
+hive-update = { workspace = true }
 hive-term = { path = "../hive-term" }
 iced_fonts = { version = "0.3", features = ["lucide"] }
 iced = { version = "0.14", default-features = false, features = ["advanced", "canvas", "markdown", "thread-pool", "tiny-skia", "wayland"] }

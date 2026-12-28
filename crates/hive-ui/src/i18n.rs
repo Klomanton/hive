@@ -471,4 +471,82 @@ messages! {
     context_action_close_session => ("Close session", "Закрыть сессию");
     /// Placeholder shown when a model, preset or other optional value is empty.
     context_not_set => ("Not set", "Не задано");
+    /// Topbar pill label announcing an available update.
+    update_chip_template => ("Update {latest}", "Обновление {latest}");
+    /// Title of the update dialog.
+    update_dialog_title => ("Update available", "Доступно обновление");
+    /// Update dialog body naming the available and installed versions.
+    update_dialog_body_template => ("hive {latest} is available (you have {current}).", "Доступна версия hive {latest} (у вас {current}).");
+    /// Update dialog instruction above the install command.
+    update_dialog_instruction => ("Run in a terminal:", "Выполните в терминале:");
+    /// Update dialog explanation of what the install command does.
+    update_dialog_explanation => ("It asks for sudo to replace files in /usr and restarts hived.", "Потребуется sudo для замены файлов в /usr и перезапуска hived.");
+    /// Update dialog button that opens the release notes page.
+    update_release_notes => ("Release notes", "Заметки о выпуске");
+    /// Update dialog button that closes the dialog.
+    update_close => ("Close", "Закрыть");
+    /// Heading of the updates block in Settings.
+    settings_updates_title => ("Updates", "Обновления");
+    /// Settings line showing the installed hive version.
+    settings_version_template => ("Version {version}", "Версия {version}");
+    /// Update state label while a check is in flight.
+    update_status_checking => ("Checking…", "Проверка…");
+    /// Update state label when the installed version is current.
+    update_status_up_to_date_template => ("Up to date (latest {latest})", "Актуальная версия (последняя {latest})");
+    /// Update state label when a newer version is available.
+    update_status_available_template => ("Update available: {latest}", "Доступно обновление: {latest}");
+    /// Update state label when the last check failed.
+    update_status_failed => ("Could not check for updates", "Не удалось проверить обновления");
+    /// Settings button that starts an update check.
+    update_check_button => ("Check for updates", "Проверить обновления");
+}
+
+/// Fills `{name}` placeholders in a localized template without panicking on missing keys.
+fn fill_template(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut result = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if let Some(end) = after.find('}') {
+            let key = &after[1..end];
+            if let Some((_, value)) = pairs.iter().find(|(name, _)| *name == key) {
+                result.push_str(value);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        result.push('{');
+        rest = &after[1..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Topbar update pill label for `latest`.
+pub fn update_chip(latest: &str) -> String {
+    fill_template(update_chip_template(), &[("latest", latest)])
+}
+
+/// Settings line showing the installed version.
+pub fn settings_version(version: &str) -> String {
+    fill_template(settings_version_template(), &[("version", version)])
+}
+
+/// Update state label for an up-to-date check carrying `latest`.
+pub fn update_status_up_to_date(latest: &str) -> String {
+    fill_template(update_status_up_to_date_template(), &[("latest", latest)])
+}
+
+/// Update state label for an available update carrying `latest`.
+pub fn update_status_available(latest: &str) -> String {
+    fill_template(update_status_available_template(), &[("latest", latest)])
+}
+
+/// Update dialog body naming `latest` and the installed `current` version.
+pub fn update_dialog_body(latest: &str, current: &str) -> String {
+    fill_template(
+        update_dialog_body_template(),
+        &[("latest", latest), ("current", current)],
+    )
 }

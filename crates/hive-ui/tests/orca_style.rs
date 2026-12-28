@@ -589,6 +589,31 @@ fn text_and_primary_meet_wcag_aa_contrast_in_both_themes() {
 }
 
 #[test]
+fn update_pill_uses_primary_tokens_with_accessible_contrast() {
+    for (name, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        let active_theme = theme(appearance);
+        let tokens = style::tokens(&active_theme);
+        let active = style::update_pill(&active_theme, button::Status::Active);
+        assert_eq!(
+            active.background,
+            Some(Background::Color(tokens.primary)),
+            "{name}"
+        );
+        assert_eq!(active.text_color, tokens.primary_fg, "{name}");
+        assert_eq!(active.border.radius.top_left, style::RADIUS_PILL, "{name}");
+        let ratio = contrast_ratio(active.text_color, tokens.primary);
+        assert!(
+            ratio >= 4.5,
+            "{name}: update pill text contrast {ratio:.2} on primary is below 4.5"
+        );
+        let hovered = style::update_pill(&active_theme, button::Status::Hovered);
+        assert_eq!(hovered.text_color, tokens.primary_fg, "{name}");
+        let pressed = style::update_pill(&active_theme, button::Status::Pressed);
+        assert_eq!(pressed.text_color, tokens.primary_fg, "{name}");
+    }
+}
+
+#[test]
 fn light_pill_darkens_bright_text_but_keeps_tint() {
     let light_theme = theme(Appearance::Light);
     let dark_theme = theme(Appearance::Dark);

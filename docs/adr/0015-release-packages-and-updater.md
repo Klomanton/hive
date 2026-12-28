@@ -1,6 +1,6 @@
 # ADR 0015: Release packages and updater
 
-- **Status:** Accepted (post-v1.0, release packaging and `hive-cli update`; partially closes roadmap T66)
+- **Status:** Accepted (post-v1.0, release packaging, `hive-cli update` and GUI update notice; partially closes roadmap T66)
 
 ## Context
 
@@ -73,13 +73,22 @@ Constraints and decisions taken by the owner:
 `{"current","latest","update_available","asset"}` (with `asset: null` when up to date) and is
 only accepted together with `--check`. Errors exit 1 and invalid flags exit 2.
 
+**GUI update notice.** The GUI (`crates/hive-ui/src/updater.rs`,
+`views/update_dialog.rs`) runs the same `hive_update::check_latest` check in a background thread
+when `App::new()` starts (errors are silent) and on demand from the Settings Updates block, which
+also shows the installed version and the check status; `HIVE_UPDATE_API_BASE` applies to the GUI
+as well. When an update is available, an accent `Update <version>` pill in the topbar opens a
+modal dialog with the installed/available versions, the `hive-cli update` command, a note about
+sudo and restarting `hived`, and a Release notes button. The GUI never installs binaries:
+installation stays in `hive-cli update`.
+
 **Signing.** Packages and the tarball are not GPG-signed; only `SHA256SUMS` is published. This is
 an explicit owner decision to avoid maintaining a signing key and key distribution for now.
 
-**Deliberately deferred.** A GUI update indicator and automatic background checks, automatic
-rollback of a failed update, and package-manager integration (the updater never calls
-`pacman`/`dpkg`/`rpm`). Schema migrations on upgrade already exist in `hive-store` and run when
-the new `hived` opens the database.
+**Deliberately deferred.** Automatic installation/rollback of a failed update (the GUI only
+notices available updates and points at `hive-cli update`), and package-manager integration (the
+updater never calls `pacman`/`dpkg`/`rpm`). Schema migrations on upgrade already exist in
+`hive-store` and run when the new `hived` opens the database.
 
 ## Consequences
 
@@ -91,8 +100,9 @@ the new `hived` opens the database.
   pacman's database, so Arch users are expected to prefer `pacman -U` on the release package.
 - GitHub's API rate limit (60 unauthenticated requests per hour) can make `update --check` fail
   with HTTP 403; a mirror or test server can be selected via `HIVE_UPDATE_API_BASE`.
-- There is no automatic rollback: if the new daemon fails to restart after a successful file
-  replacement, the command reports the error and the user reinstalls the previous package or
+- There is no automatic install and no automatic rollback: the GUI only shows that an update is
+  available and points at `hive-cli update`; if the new daemon fails to restart after a successful
+  file replacement, the command reports the error and the user reinstalls the previous package or
   tarball manually.
 - Without a signature, `SHA256SUMS` downloaded from the same release protects against transfer
   corruption, not against a compromised GitHub account or release; trust is anchored in GitHub
@@ -104,4 +114,6 @@ Tests live in `crates/hive-update/tests/update.rs` (mock GitHub server: version 
 checksum mismatch, unsafe archive entries, two-phase install), `crates/hive-cli/tests/update.rs`
 (`--check`/`--json`, install into `--prefix`, `--apply-staged`, `--prefix=<dir>`, daemon restart,
 exit codes 0/1/2) and `crates/hive-cli/tests/release_packaging.rs` (packaging scripts, tarball
-layout, optional dpkg/rpmbuild builds, release workflow job dependencies).
+layout, optional dpkg/rpmbuild builds, release workflow job dependencies). GUI update notice
+tests live in `crates/hive-ui/tests/update_notice.rs` (7 tests: startup-only check, mock API check,
+topbar pill and update dialog, up-to-date, silent failure, Settings Updates block, overlay/Esc).
