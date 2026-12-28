@@ -5,6 +5,27 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Release packaging in CI**: on a `v*` tag (or a manual `workflow_dispatch` with an optional
+  `tag` input) the release workflow verifies the tag against `Cargo.toml` and `contrib/PKGBUILD`
+  (`scripts/check-release-version.sh`), runs the foundation checks, builds the portable Linux
+  x86_64 tarball on Ubuntu 22.04, builds the Arch package from source in an `archlinux:base-devel`
+  container, packages the tarball binaries into `.deb` and `.rpm` without rebuilding, and
+  publishes all four artifacts with `SHA256SUMS` and notes from `CHANGELOG.md`
+  (`scripts/release-notes.sh`) as a GitHub Release (ADR 0015).
+- **Update system**: new `hive-update` crate and `hive-cli update [--check] [--json]
+  [--prefix <dir>]` check the latest GitHub Release via the GitHub API
+  (`HIVE_UPDATE_API_BASE` overrides the base URL), compare semver versions, download the tarball
+  and `SHA256SUMS`, verify sha256, install binaries and desktop/systemd/icon files into a prefix
+  (default `/usr`) with a two-phase write/rename, and restart a running `hived` from the new
+  binaries. `--check` reports availability without installing (exit 0 on a successful check);
+  `--json` prints `{"current","latest","update_available","asset"}`; errors exit 1 and invalid
+  flags exit 2. There is no automatic rollback and no GUI update indicator yet; artifacts are
+  not GPG-signed (only `SHA256SUMS`).
+
 ## [0.2.0] - 2026-12-27
 
 Release of the v1.0 milestone with console-only sessions; supersedes the RPC/native-chat

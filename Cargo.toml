@@ -11,6 +11,7 @@ members = [
     "crates/hive-mod-demo",
     "crates/hive-ui",
     "crates/hive-term",
+    "crates/hive-update",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ hive-store = { path = "crates/hive-store" }
 hive-testkit = { path = "crates/hive-testkit" }
 hive-mod-api = { path = "crates/hive-mod-api" }
 hive-mod-demo = { path = "crates/hive-mod-demo" }
+hive-update = { path = "crates/hive-update" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,6 +37,11 @@ base64 = "0.22"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 libc = "0.2"
 tempfile = "3"
+semver = "1"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [patch.crates-io]
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

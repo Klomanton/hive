@@ -141,13 +141,15 @@ The M6 additions provide the terminal tab, bar widget and packaging:
   systemd user unit, desktop entry and icon), `systemd/hived.service` (user unit, no root, only
   the unix socket), `hive.desktop` and `hive.svg`;
 - release deliverables: this README, `docs/architecture.md`, `docs/adr/`, `CHANGELOG.md` and the
-  CI workflow covering formatting, clippy, tests and release build.
+  CI workflow covering formatting, clippy, tests and release build; the release workflow
+  (`.github/workflows/release.yml`) builds and publishes the Arch/deb/rpm packages, the tarball
+  and `SHA256SUMS` on a `v*` tag.
 
 ## Documents
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0014)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0015)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
@@ -205,6 +207,64 @@ sudo pacman -U hive-0.2.0-1-x86_64.pkg.tar.zst
 
 (The package version follows `pkgver` in `PKGBUILD`.)
 
+### Release packages
+
+[GitHub Releases](https://github.com/Klomanton/hive/releases) (published by the release workflow
+on a `v*` tag) provide prebuilt Linux x86_64 artifacts and their checksums:
+
+| Artifact | Contents / notes | Install command |
+|---|---|---|
+| `hive-<ver>-1-x86_64.pkg.tar.zst` | Arch package built from source in CI (`contrib/PKGBUILD`) | `sudo pacman -U hive-<ver>-1-x86_64.pkg.tar.zst` |
+| `hive_<ver>-1_amd64.deb` | same layout under `/usr`, `Depends: libc6 (>= 2.35), libgcc-s1` | `sudo dpkg -i hive_<ver>-1_amd64.deb` |
+| `hive-<ver>-1.x86_64.rpm` | same layout under `/usr`, `Requires: glibc >= 2.35` | `sudo rpm -U hive-<ver>-1.x86_64.rpm` |
+| `hive-<ver>-linux-x86_64.tar.gz` | `hive-<ver>/` with `bin/{hive,hived,hive-cli}`, `lib/systemd/user/hived.service`, `share/applications/hive.desktop`, `share/icons/hicolor/scalable/apps/hive.svg`, `LICENSE`, `README.md` | `sudo tar -xzf hive-<ver>-linux-x86_64.tar.gz --strip-components=1 -C /usr hive-<ver>/bin hive-<ver>/lib hive-<ver>/share` |
+| `SHA256SUMS` | sha256 checksums of the four artifacts above | `sha256sum -c SHA256SUMS --ignore-missing` |
+
+- The Arch package is built from source in CI in an `archlinux:base-devel` container; the
+  `.deb`, `.rpm` and tarball contain the same portable binaries, built once on Ubuntu 22.04
+  (glibc 2.35) and packaged without rebuilding.
+- The `.deb` and `.rpm` packages require glibc ≥ 2.35 (the baseline of the Ubuntu 22.04 build).
+- Packages install into `/usr/bin`, `/usr/lib/systemd/user`,
+  `/usr/share/applications`, `/usr/share/icons/hicolor/scalable/apps` (and
+  `/usr/share/doc/hive/LICENSE` for deb/rpm) and ship no maintainer scripts. Enable the user
+  unit after installing: `systemctl --user enable --now hived`.
+- Release artifacts are not GPG-signed; only `SHA256SUMS` is published.
+
+### Updating
+
+`hive-cli update` checks the latest GitHub Release and installs the Linux x86_64 tarball:
+
+```bash
+hive-cli update --check          # report whether a newer release exists
+hive-cli update --check --json   # {"current","latest","update_available","asset"}
+hive-cli update                  # download, verify and install; asks for sudo only to write /usr
+```
+
+- `--check` fetches `https://api.github.com/repos/Klomanton/hive/releases/latest`, compares the
+  release version with the current one using semver and exits 0 when the check itself succeeds
+  (whether or not an update is available); `--json` prints
+  `{"current","latest","update_available","asset"}` and is only valid together with `--check`.
+- `hive-cli update` (run as your normal user, without `sudo`) downloads
+  `hive-<latest>-linux-x86_64.tar.gz` and `SHA256SUMS`, verifies the sha256 checksum and extracts
+  the archive in your user session. If the prefix is writable it installs directly; otherwise
+  (for example `/usr`) and when not running as root, it asks for `sudo` only to run the
+  install-only helper `hive-cli update --apply-staged <dir> --prefix <prefix>` as root. Files
+  (binaries, systemd unit, desktop entry, icon) are replaced with a two-phase write/rename so
+  existing files stay untouched on failure. The user-session process then restarts the daemon:
+  if `hived` was running before the update, it is stopped and the newly installed
+  `<prefix>/bin/hived` is started and waited for; if it was not running, a hint is printed.
+- `sudo hive-cli update` also installs the files into `/usr`, but it runs in the root context and
+  therefore does not restart your user daemon (nor does it use your user's socket/XDG paths).
+  After using `sudo hive-cli update`, restart the user daemon manually with
+  `hive-cli down && hive-cli up`.
+- `--prefix <dir>` installs into a non-standard prefix (default `/usr`).
+- `--json` without `--check` is a usage error (exit 2).
+- Updating installs the tarball only (package managers are not used), so an Arch installation
+  updated via `hive-cli update` diverges from pacman's database; prefer `pacman -U` on Arch.
+- There is no automatic rollback: to revert, reinstall the previous package or unpack the
+  previous tarball manually. The update check is CLI-only; the GUI has no update indicator yet.
+- Exit codes: `0` success, `1` update/check error, `2` invalid flags.
+
 ### Bar widget (Omarchy)
 
 Copy the QML plugin into the Omarchy user plugin directory and put it on the bar:
@@ -213,6 +273,10 @@ Copy the QML plugin into the Omarchy user plugin directory and put it on the bar
 cp -r contrib/omarchy/plugins/klomanton.hive ~/.config/omarchy/plugins/ \
   && omarchy bar put klomanton.hive --section right
 ```
+
+The bar widget is not part of the release packages; the packages and tarball install the
+binaries, systemd unit, desktop entry and icon into the standard `/usr` paths (`hive-cli` on
+`PATH` is used for `focus`).
 
 ### Smoke check
 
@@ -304,12 +368,13 @@ crates/
   hive-cli/       hive-cli binary: scripts, bar widget focus, diagnostics
   hive-mod-api/   embeddable module contract (Module, Item, ActionSpec, registry)
   hive-mod-demo/  demo module for v1 (fixtures, dry-run, rate limit)
+  hive-update/    GitHub release check, sha256 verification, two-phase installer
   hive-ui/        GUI binary hive + view models, vt100 console canvas (Iced 0.14)
   hive-term/      console RawPty backend + shell terminal pane (libc::forkpty PTY)
   hive-testkit/   fake-console, fake-pi and shared fixtures
-contrib/          PKGBUILD, systemd user unit, desktop entry/icon, Omarchy bar widget
+contrib/          PKGBUILD, rpm spec, systemd user unit, desktop entry/icon, Omarchy bar widget
 docs/             spec, plan, architecture, ADRs, testing, roadmap
-scripts/          test and soak helpers
+scripts/          test, soak and release packaging helpers
 ```
 
 License: MIT.

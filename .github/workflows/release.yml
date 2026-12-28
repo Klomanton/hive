@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (vX.Y.Z); defaults to the dispatched ref'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # For tag pushes this is GITHUB_REF_NAME (the tag); for manual runs the
+  # optional `tag` input selects the ref to build.
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Check release version matches Cargo.toml and PKGBUILD
+        run: ./scripts/check-release-version.sh "$RELEASE_TAG"
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Foundation checks (fmt, clippy, tests)
+        run: ./scripts/test-foundation.sh
+
+  linux-tarball:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p hive-ui -p hive-daemon -p hive-cli
+
+      - name: Build tarball
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ./scripts/package-tarball.sh "$VERSION" target/release dist
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball
+          path: dist/hive-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  arch-package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --user root
+    steps:
+      - name: Install git and the system Rust toolchain
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed
+          pacman -S --noconfirm --needed git rust
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Build Arch package as unprivileged user
+        run: |
+          set -euo pipefail
+          ./scripts/check-release-version.sh "$RELEASE_TAG"
+          VERSION="${RELEASE_TAG#v}"
+          if ! id -u build >/dev/null 2>&1; then
+            useradd -m -d /home/build -s /bin/bash build
+          fi
+          chown -R build:build "$GITHUB_WORKSPACE"
+          # makepkg refuses to run as root; the system rust/cargo from pacman
+          # ignores rust-toolchain.toml, so no rustup download is needed.
+          runuser -u build -- env HOME=/home/build CARGO_HOME=/home/build/.cargo \
+            bash -c "cd '$GITHUB_WORKSPACE/contrib' && makepkg -f --nodeps --noconfirm"
+          mkdir -p dist
+          cp "contrib/hive-${VERSION}-1-x86_64.pkg.tar.zst" dist/
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: dist/hive-*-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  deb-package:
+    runs-on: ubuntu-22.04
+    needs: linux-tarball
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tarball
+          path: tarball
+
+      - name: Build .deb from the tarball binaries
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p unpacked bin dist
+          tar -xzf "tarball/hive-${VERSION}-linux-x86_64.tar.gz" -C unpacked
+          cp "unpacked/hive-${VERSION}/bin/hive" \
+             "unpacked/hive-${VERSION}/bin/hived" \
+             "unpacked/hive-${VERSION}/bin/hive-cli" bin/
+          chmod 755 bin/hive bin/hived bin/hive-cli
+          ./scripts/package-deb.sh "$VERSION" bin dist
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-package
+          path: dist/hive_*-1_amd64.deb
+          if-no-files-found: error
+
+  rpm-package:
+    runs-on: ubuntu-22.04
+    needs: linux-tarball
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install rpmbuild
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Download tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tarball
+          path: tarball
+
+      - name: Build .rpm from the tarball binaries
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          mkdir -p unpacked bin dist
+          tar -xzf "tarball/hive-${VERSION}-linux-x86_64.tar.gz" -C unpacked
+          cp "unpacked/hive-${VERSION}/bin/hive" \
+             "unpacked/hive-${VERSION}/bin/hived" \
+             "unpacked/hive-${VERSION}/bin/hive-cli" bin/
+          chmod 755 bin/hive bin/hived bin/hive-cli
+          ./scripts/package-rpm.sh "$VERSION" bin dist
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpm-package
+          path: dist/hive-*-1.x86_64.rpm
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs:
+      - verify
+      - linux-tarball
+      - arch-package
+      - deb-package
+      - rpm-package
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          for pattern in \
+            'hive-*-linux-x86_64.tar.gz' \
+            'hive-*-1-x86_64.pkg.tar.zst' \
+            'hive_*-1_amd64.deb' \
+            'hive-*-1.x86_64.rpm'; do
+            if ! compgen -G "$pattern" >/dev/null; then
+              echo "missing release artifact matching $pattern" >&2
+              exit 1
+            fi
+          done
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+            | sort \
+            | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Prepare release notes
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          ./scripts/release-notes.sh "$VERSION" > release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "hive $VERSION" \
+              --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "hive $VERSION" \
+              --notes-file release-notes.md
+          fi
