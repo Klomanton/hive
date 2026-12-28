@@ -19,6 +19,7 @@ use tempfile::TempDir;
 struct FakeState {
     snapshot_seqs: Vec<u64>,
     snapshot_calls: usize,
+    snapshot_state: String,
     ring: Vec<Value>,
     terminal_responses: Vec<Value>,
     terminal_calls: usize,
@@ -30,6 +31,7 @@ impl FakeState {
         Self {
             snapshot_seqs,
             snapshot_calls: 0,
+            snapshot_state: "running".to_owned(),
             ring,
             terminal_responses,
             terminal_calls: 0,
@@ -258,13 +260,16 @@ fn handle_connection(
                 send_response(&mut stream, &id, response);
             }
             "state.snapshot" => {
-                let seq = lock(&state).next_snapshot_seq();
+                let (seq, snapshot_state) = {
+                    let mut state = lock(&state);
+                    (state.next_snapshot_seq(), state.snapshot_state.clone())
+                };
                 send_response(
                     &mut stream,
                     &id,
                     json!({
                         "projects": [],
-                        "sessions": [session_summary("running")],
+                        "sessions": [session_summary(&snapshot_state)],
                         "seq": seq,
                         "daemon_version": "test",
                         "protocol": 1
@@ -379,6 +384,41 @@ fn initial_connect_attaches_active_console_and_feeds_output_events() {
         .find(|tab| tab.id == "s-1")
         .expect("s-1 tab");
     assert_eq!(tab.state, SessionState::Running);
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn idle_snapshot_opens_tab_and_requires_close_confirmation() {
+    let mut state = FakeState::new(
+        vec![1],
+        vec![terminal_response(1, true, 80, 24, "IDLE\r\n")],
+        Vec::new(),
+    );
+    state.snapshot_state = "idle".to_owned();
+    let mut daemon = FakeDaemon::start(state);
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+    let tab = app
+        .session_tabs()
+        .tabs()
+        .iter()
+        .find(|tab| tab.id == "s-1")
+        .expect("idle snapshot must open a session tab");
+    assert_eq!(tab.state, SessionState::Idle);
+
+    let _ = app.update(Message::RequestCloseTab("s-1".to_owned()));
+    assert!(
+        app.session_tabs().tabs().iter().any(|tab| tab.id == "s-1"),
+        "closing an idle live session must wait for confirmation"
+    );
+    let _ = app.update(Message::ConfirmCloseTab);
+    assert!(
+        app.session_tabs().tabs().iter().all(|tab| tab.id != "s-1"),
+        "confirmed close must remove the idle session tab"
+    );
 
     drop(app);
     daemon.shutdown();

@@ -104,11 +104,15 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   `alive` and `state`. Live chunks are published as ephemeral `session.output` events (base64
   `data`, `seq`, no envelope `seq`, not stored in the replay ring). `sessions.input` writes raw
   base64 bytes to the PTY and `sessions.resize` updates the PTY/ring dimensions.
-- Supervision: reader and waiter threads send pid-tagged `Update::{Output,Exited}` to the actor;
-  stale updates from a replaced process are ignored. Spawn moves the session `Starting -> Running`;
-  process exit with code 0 becomes `stopped`, nonzero exit or signal becomes `error` with
-  `last_error`; abort/close kill the process group (`SIGTERM`, then `SIGKILL`). Queued sessions
-  start when a slot frees.
+- Supervision: reader and waiter threads send pid-tagged
+  `Update::{Output,ProgramStatus,Exited}` to the actor; stale updates from a replaced process are
+  ignored. Spawn moves the session `Starting -> Running`; while the process lives, the reader
+  thread parses pi's OSC 7501 program status reports (pi is spawned with `PI_PROGRAM_STATUS=1`)
+  and updates the non-terminal state (`working -> running`, `idle -> idle`, `blocked`/`done`/
+  `error -> waiting_user`, with an `error` message saved as `last_error`, ADR 0016). These live
+  transitions never release a concurrency slot. Process exit with code 0 becomes `stopped`,
+  nonzero exit or signal becomes `error` with `last_error`; abort/close kill the process group
+  (`SIGTERM`, then `SIGKILL`). Queued sessions start when a slot frees.
 - Compatibility methods: `sessions.prompt`, `sessions.steer` and `sessions.follow_up` write
   `text + \r` to the PTY; `sessions.messages` always returns `{"messages": []}`;
   `sessions.set_model`, `sessions.set_thinking` and `sessions.rename` update store metadata only.
@@ -205,7 +209,11 @@ only chdir/execve/_exit after fork:
 - `RawPty` (`src/console.rs`): used by `hived` for each interactive `pi` console session. It sets
   the PTY window size before exec, exposes the raw byte stream (`reader()` dup, `write`, `resize`),
   reports `RawExit::{Exited,Signaled}` and kills the whole session/process group (`SIGTERM`, then
-  `SIGKILL` after 2 s); `close()` is idempotent and `Drop` kills the child.
+  `SIGKILL` after 2 s); `close()` is idempotent and `Drop` kills the child. The daemon PTY reader
+  thread feeds every read chunk through the incremental OSC 7501 program status parser
+  (`hive-daemon/src/program_status.rs`, ADR 0016) and forwards each report as a pid-tagged
+  `Update::ProgramStatus` so the session state follows pi's live `working`/`idle`/`blocked`/`done`/
+  `error` state while the process is alive.
 - `TerminalPane`: used by the GUI shell tab, with a bounded plain-text screen buffer (64 KiB),
   not a full terminal emulator for the shell tab (ADR 0010). The GUI `Terminal` page owns shell
   tabs independently from agent sessions and the daemon.
@@ -218,10 +226,10 @@ independent of the app light/dark theme.
 
 ## 9. Notifications, focus and bar
 
-- Notifications fire on configured transitions (`waiting_user`, `done`, `error` by default;
-  console sessions transition to `stopped`/`error`) with a 30 s per-`(session_id, state)` dedup
-  window. Suppression applies only when the window reports focused **and** the session is the
-  active tab.
+- Notifications fire on configured transitions (`waiting_user`, `done`, `error` by default; in
+  console sessions `waiting_user` fires from pi's OSC 7501 `blocked`/`done`/`error` status and
+  `stopped`/`error` on process exit) with a 30 s per-`(session_id, state)` dedup window.
+  Suppression applies only when the window reports focused **and** the session is the active tab.
 - Focus is file-based: the GUI atomically writes `state_dir/focus.json` (`focused` and active
   session id); the daemon reads it before each state transition and accepts the legacy
   `state_dir/focus` file as fallback.

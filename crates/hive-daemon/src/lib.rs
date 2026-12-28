@@ -6,6 +6,7 @@
 pub mod logging;
 pub mod modules;
 pub mod notify;
+pub mod program_status;
 pub mod server;
 pub mod subs;
 pub mod supervisor;

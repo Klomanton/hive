@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -6,7 +5,7 @@ use std::time::{Duration, Instant};
 use hive_daemon::DaemonError;
 use hive_ipc::decode_bytes;
 use hive_testkit::{console_binary_path, SandboxEnv, CONSOLE_BANNER};
-use hive_ui::client::{ClientEvent, DaemonClient};
+use hive_ui::client::{ClientEvent, DaemonClient, Wake};
 
 fn start_daemon() -> (
     SandboxEnv,
@@ -176,14 +175,13 @@ fn client_streams_console_output_and_controls_terminal() {
 fn subscribe_with_wake_notifies_when_events_arrive() {
     let (_env, socket_path, handle) = start_daemon();
     let mut client = DaemonClient::connect(&socket_path).expect("connect and hello");
-    let wake = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Wake::new());
     let subscription = client
         .subscribe_with_wake(None, Arc::clone(&wake))
         .expect("subscribe with wake");
 
-    std::thread::sleep(Duration::from_millis(200));
     assert!(
-        !wake.load(Ordering::Acquire),
+        !wake.wait_timeout(Duration::from_millis(200)),
         "wake flag must stay clear while no daemon event is pending"
     );
 
@@ -200,12 +198,14 @@ fn subscribe_with_wake_notifies_when_events_arrive() {
         .expect("create session");
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !wake.load(Ordering::Acquire) {
+    loop {
+        if wake.wait_timeout(Duration::from_millis(50)) {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
             "wake flag was not set after a daemon event"
         );
-        std::thread::sleep(Duration::from_millis(10));
     }
 
     match subscription.try_recv().expect("queued daemon event") {
@@ -219,4 +219,25 @@ fn subscribe_with_wake_notifies_when_events_arrive() {
     let _ = client.request("daemon.shutdown", serde_json::json!({}));
     let result = handle.join().expect("daemon thread panicked");
     assert!(result.is_ok(), "daemon exited with error: {result:?}");
+}
+
+#[test]
+fn wake_notifies_waiting_thread_promptly() {
+    let wake = Arc::new(Wake::new());
+    let waiter = Arc::clone(&wake);
+    let handle = std::thread::spawn(move || waiter.wait_timeout(Duration::from_secs(1)));
+    // Give the waiter time to block in `wait_timeout` before notifying it.
+    std::thread::sleep(Duration::from_millis(20));
+    let notified = Instant::now();
+    wake.notify();
+    let woke = handle.join().expect("waiter thread panicked");
+    assert!(
+        woke,
+        "waiter must report the notification instead of a timeout"
+    );
+    assert!(
+        notified.elapsed() < Duration::from_millis(40),
+        "notify must wake the waiter well under 50 ms: {:?}",
+        notified.elapsed()
+    );
 }

@@ -21,7 +21,7 @@ use iced::{Alignment, Element, Length, Subscription, Task, Theme};
 use serde_json::{json, Value};
 
 use crate::action_dialog::{ActionDialog, ActionDialogState};
-use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription};
+use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription, InputPump, Wake};
 use crate::command_palette::{Command, CommandPalette, PaletteItem};
 use crate::console::{self, ConsolePane};
 use crate::folder_picker::FolderPicker;
@@ -226,10 +226,11 @@ pub enum Message {
     Tick,
 }
 
-/// Active connection to `hived` with its background event subscription.
+/// Active connection to `hived` with its background event subscription and input pump.
 struct DaemonConnection {
     client: DaemonClient,
     subscription: EventSubscription,
+    input: InputPump,
 }
 
 /// Result of one background `subs.status` request; `request_id` discards stale responses.
@@ -354,7 +355,7 @@ pub struct App {
     terminal_tabs: TerminalTabs,
     terminal_input: String,
     known_sessions: BTreeMap<String, SessionSummary>,
-    tick_wake: Arc<AtomicBool>,
+    tick_wake: Arc<Wake>,
     tick_poll: Arc<AtomicBool>,
 }
 
@@ -465,7 +466,7 @@ impl App {
         let (subs_tx, subs_rx) = mpsc::channel();
         let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let tick_wake = Arc::new(AtomicBool::new(false));
+        let tick_wake = Arc::new(Wake::new());
         let tick_poll = Arc::new(AtomicBool::new(socket.is_some()));
         Self {
             config,
@@ -1462,12 +1463,8 @@ impl App {
         let Some(bytes) = console::encode_key(event, modifiers) else {
             return;
         };
-        let result = match self.daemon.as_mut() {
-            Some(conn) => conn.client.sessions_input(&session_id, &bytes),
-            None => return,
-        };
-        if let Err(err) = result {
-            self.record_error(&err);
+        if let Some(conn) = self.daemon.as_ref() {
+            let _ = conn.input.enqueue(session_id, bytes);
         }
     }
 
@@ -1974,7 +1971,7 @@ impl App {
             .spawn(move || {
                 let result = fetch_subs_status(&socket, refresh);
                 let _ = sender.send(SubsFetchResult { request_id, result });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             self.subs_refreshing = false;
@@ -1983,6 +1980,18 @@ impl App {
                 i18n::request_failed(),
                 one_line(&err.to_string())
             ));
+        }
+    }
+
+    fn drain_input_errors(&mut self) {
+        let mut errors = Vec::new();
+        if let Some(conn) = self.daemon.as_ref() {
+            while let Some(err) = conn.input.try_recv_error() {
+                errors.push(err);
+            }
+        }
+        for err in errors {
+            self.record_error(&err);
         }
     }
 
@@ -2108,7 +2117,7 @@ impl App {
                     refresh,
                     result,
                 });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             self.set_plain_status(format!(
@@ -2149,7 +2158,7 @@ impl App {
                     module: module_for_thread,
                     result,
                 });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             if let Some(tab) = self.modules.iter_mut().find(|tab| tab.module_id == module) {
@@ -2210,7 +2219,7 @@ impl App {
                     item: item_owned,
                     result,
                 });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             self.set_plain_status(format!(
@@ -2311,7 +2320,7 @@ impl App {
                     dry_run: true,
                     result,
                 });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             self.action_dialog_pending = false;
@@ -2384,7 +2393,7 @@ impl App {
                     dry_run: false,
                     result,
                 });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if let Err(err) = spawned {
             self.action_dialog_pending = false;
@@ -2790,9 +2799,11 @@ impl App {
             }
         };
         self.detach_all_consoles();
+        let input = InputPump::spawn(socket, Arc::clone(&self.tick_wake));
         self.daemon = Some(DaemonConnection {
             client,
             subscription,
+            input,
         });
         self.tick_poll.store(false, Ordering::Release);
         self.clear_status();
@@ -2838,6 +2849,7 @@ impl App {
             self.drop_daemon_connection();
             self.set_unavailable_status(None);
         }
+        self.drain_input_errors();
         self.drain_subs_results();
         self.drain_module_results();
         self.drain_update_results();
@@ -3166,6 +3178,7 @@ impl App {
         if matches!(
             tab.state,
             SessionState::Starting
+                | SessionState::Idle
                 | SessionState::Running
                 | SessionState::WaitingUser
                 | SessionState::Compacting
@@ -3241,7 +3254,7 @@ impl App {
             .spawn(move || {
                 let result = hive_update::check_latest(hive_core::VERSION, &api_base);
                 let _ = sender.send(UpdateCheckResult { request_id, result });
-                wake.store(true, Ordering::Release);
+                wake.notify();
             });
         if spawned.is_err() {
             self.update_state = UpdateState::Failed;
@@ -3570,6 +3583,7 @@ fn is_live_session_state(state: SessionState) -> bool {
     matches!(
         state,
         SessionState::Starting
+            | SessionState::Idle
             | SessionState::Running
             | SessionState::WaitingUser
             | SessionState::Compacting
@@ -3692,7 +3706,7 @@ fn one_line(text: &str) -> String {
 
 #[derive(Clone)]
 struct TickKey {
-    wake: Arc<AtomicBool>,
+    wake: Arc<Wake>,
     poll: Arc<AtomicBool>,
 }
 
@@ -3712,13 +3726,14 @@ fn tick_stream(key: &TickKey) -> iced::futures::channel::mpsc::UnboundedReceiver
         .spawn(move || {
             let mut last_poll: Option<Instant> = None;
             loop {
-                std::thread::sleep(TICK_INTERVAL);
+                // Wait for a background thread notification (immediate wake for queued daemon
+                // events) or the fallback poll timeout, whichever comes first.
+                let woke = wake.wait_timeout(TICK_INTERVAL);
                 // The subscription owning the receiver may be dropped while idle; exit promptly
                 // instead of waking up every tick forever.
                 if sender.is_closed() {
                     break;
                 }
-                let woke = wake.swap(false, Ordering::AcqRel);
                 let poll_due = poll.load(Ordering::Acquire)
                     && last_poll.is_none_or(|last| last.elapsed() >= RECONNECT_POLL_INTERVAL);
                 if !woke && !poll_due {
@@ -3991,6 +4006,45 @@ mod tests {
         assert!(!is_web_link("https://example.com\nmalicious"));
         assert!(!is_web_link(""));
         assert!(!is_web_link("not a link"));
+    }
+
+    #[test]
+    fn tick_stream_wakes_promptly_on_notify_and_stays_quiet_without_it() {
+        let key = TickKey {
+            wake: Arc::new(Wake::new()),
+            poll: Arc::new(AtomicBool::new(false)),
+        };
+        let wake = Arc::clone(&key.wake);
+        let mut receiver = tick_stream(&key);
+
+        // With polling disabled and no notification no Tick may be emitted.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            receiver.try_recv().is_err(),
+            "tick_stream must not emit Tick without notify or poll"
+        );
+
+        let notified = Instant::now();
+        wake.notify();
+        let mut delivered = None;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Ok(message) = receiver.try_recv() {
+                delivered = Some(message);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let message = delivered.expect("Tick must be delivered after wake.notify()");
+        assert!(
+            matches!(message, Message::Tick),
+            "unexpected tick message: {message:?}"
+        );
+        assert!(
+            notified.elapsed() < Duration::from_millis(40),
+            "tick must be delivered promptly after notify: {:?}",
+            notified.elapsed()
+        );
     }
 
     #[test]

@@ -201,6 +201,7 @@ fn empty_states_and_missing_pi_banner_render_headlessly() {
 fn close_confirmation_covers_live_pi_states() {
     for state in [
         SessionState::Starting,
+        SessionState::Idle,
         SessionState::WaitingUser,
         SessionState::Running,
         SessionState::Compacting,

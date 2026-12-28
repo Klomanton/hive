@@ -5,6 +5,21 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Console typing latency**: the GUI background reader thread now wakes the UI tick
+  immediately through a condvar when daemon events arrive instead of waiting for the next 50 ms
+  tick poll, and console keyboard input is sent by a background pump thread with per-session
+  coalescing of queued keystrokes instead of blocking the UI thread on `sessions.input`.
+- **Newline in the console**: `Ctrl+Enter` and `Shift+Enter` insert a newline (LF, the terminal
+  equivalent of pi's `ctrl+j` binding) while plain `Enter` still submits.
+- **Live session statuses from pi**: the daemon spawns pi with `PI_PROGRAM_STATUS=1`, parses its
+  OSC 7501 program status reports in the PTY reader thread and updates live session state
+  (`working` → `running`, `idle` → `idle`, `blocked`/`done`/`error` → `waiting_user`, with an
+  `error` message saved as `last_error`) instead of leaving every session in `running` until exit.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

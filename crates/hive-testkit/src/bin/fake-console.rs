@@ -1,7 +1,10 @@
 //! fake-console: a deterministic stand-in for interactive `pi` running inside a PTY.
 //!
-//! Prints an ANSI banner, optionally records argv/cwd/TERM to `FAKE_CONSOLE_ARGV_FILE`, and
-//! serves a tiny line protocol: `echo:<line>`, `exit`, `fail`, `size`, anything else echoed back.
+//! Prints an ANSI banner, optionally records argv/cwd/TERM/COLORTERM/PI_PROGRAM_STATUS to
+//! `FAKE_CONSOLE_ARGV_FILE`, and serves a tiny line protocol: `echo:<line>`, `exit`, `fail`,
+//! `size`, `status:<state>[:<text>]`, anything else echoed back.
+//! `status:<state>` emits an OSC 7501 program status sequence (`ESC ] 7501;... ST`, no newline
+//! and no echo) and `status:<state>:<text>` adds a base64 `msg=` field.
 //! `--exit-code <n>` / `FAKE_CONSOLE_EXIT_CODE` exit immediately; `FAKE_CONSOLE_HOLD_MS` keeps
 //! the process alive (and still processing lines) until the hold elapses or it is killed.
 
@@ -10,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::json;
 
 const CONSOLE_BANNER: &str = "FAKE-CONSOLE READY";
@@ -69,6 +73,20 @@ fn run() -> i32 {
                     write_raw(&format!("size:{cols}x{rows}\r\n"));
                     continue;
                 }
+                if let Some(rest) = line.strip_prefix("status:") {
+                    let (state, text) = match rest.split_once(':') {
+                        Some((state, text)) => (state, Some(text)),
+                        None => (rest, None),
+                    };
+                    let mut payload = format!("state={state}:app=pi");
+                    if let Some(text) = text {
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+                        payload.push_str(&format!(":msg={encoded}"));
+                    }
+                    write_raw(&format!("\x1b]7501;{payload}\x1b\\"));
+                    continue;
+                }
                 write_raw(&format!("\x1b[33mecho:{line}\x1b[0m\r\n"));
             }
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
@@ -89,6 +107,7 @@ fn record_argv(args: &[String]) {
         "cwd": cwd,
         "term": std::env::var("TERM").ok(),
         "colorterm": std::env::var("COLORTERM").ok(),
+        "program_status": std::env::var("PI_PROGRAM_STATUS").ok(),
     });
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)

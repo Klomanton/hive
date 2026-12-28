@@ -18,6 +18,7 @@ name = "fake-console"
 path = "src/bin/fake-console.rs"
 
 [dependencies]
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

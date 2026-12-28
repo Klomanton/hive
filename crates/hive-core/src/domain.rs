@@ -61,15 +61,19 @@ pub enum SessionState {
     Queued,
     /// Process started, first running transition not confirmed yet.
     Starting,
-    /// Process alive, no run in progress.
+    /// pi process alive, no run in progress (just started or a run was cancelled); reported by
+    /// pi's OSC 7501 `idle` program status.
     Idle,
-    /// Process alive and working (running).
+    /// pi reports it is working (`working` in OSC 7501).
     Running,
-    /// Waiting for the user (legacy RPC state, not emitted by console sessions).
+    /// pi is blocked on a dialog, or finished a run / ended it with an error and is waiting for
+    /// the user (`blocked`, `done` and `error` in OSC 7501; an error also records `last_error`).
     WaitingUser,
-    /// Context compaction in progress (legacy RPC state, not emitted by console sessions).
+    /// Context compaction in progress. Kept for compatibility; the console supervisor never
+    /// emits it.
     Compacting,
-    /// Run finished successfully (legacy RPC state, not emitted by console sessions).
+    /// Run finished successfully. Kept for compatibility; the console supervisor never emits it
+    /// (a finished run maps to `waiting_user`).
     Done,
     /// Provider error, non-zero exit, aborted by the provider.
     Error,

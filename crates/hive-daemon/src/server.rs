@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::modules::{QueueOutcome, QueuedAction, DEFAULT_TIMEOUT};
 use crate::notify::StatusCounts;
+use crate::program_status::PiProgramStatus;
 use crate::subs::PiAuthCheck;
 use crate::supervisor::{self, ConsoleSession, ConsoleSpawn, Update};
 use crate::{
@@ -218,6 +219,15 @@ async fn consume_updates(daemon: Arc<Daemon>, mut rx: mpsc::UnboundedReceiver<Up
                 let outcome = on_exit(&daemon, &session_id, pid, code, signal);
                 (session_id, pid, outcome)
             }
+            Update::ProgramStatus {
+                session_id,
+                pid,
+                status,
+                message,
+            } => {
+                let outcome = on_program_status(&daemon, &session_id, pid, status, message);
+                (session_id, pid, outcome)
+            }
         };
         if outcome == UpdateOutcome::Stale && logged_stale.insert((session_id.clone(), pid)) {
             daemon.log(
@@ -271,6 +281,78 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maps pi's Program Status Protocol state to hive's session state.
+fn session_state_for_program_status(status: PiProgramStatus) -> SessionState {
+    match status {
+        PiProgramStatus::Working => SessionState::Running,
+        PiProgramStatus::Blocked | PiProgramStatus::Done => SessionState::WaitingUser,
+        PiProgramStatus::Idle => SessionState::Idle,
+        PiProgramStatus::Error => SessionState::WaitingUser,
+    }
+}
+
+fn on_program_status(
+    daemon: &Arc<Daemon>,
+    session_id: &SessionId,
+    pid: u32,
+    status: PiProgramStatus,
+    message: Option<String>,
+) -> UpdateOutcome {
+    let Some(session) = live_session_matching_pid(daemon, session_id, pid) else {
+        return UpdateOutcome::Stale;
+    };
+    // Hold the per-session transition lock across the state check, update, persist and publish
+    // so a concurrent terminal transition (abort/close/exit) can neither be overwritten nor
+    // interleaved between the state change and its published event.
+    let _transition = session.lock_transition();
+    let still_live = lock(&daemon.sessions)
+        .get(session_id)
+        .is_some_and(|live| Arc::ptr_eq(live, &session) && live.pid() == pid);
+    if !still_live {
+        return UpdateOutcome::Stale;
+    }
+    // Reports arriving after abort/close/exit must never resurrect a terminal state.
+    if session.state().is_terminal() {
+        return UpdateOutcome::Applied;
+    }
+    let next = session_state_for_program_status(status);
+    let error_text = if status == PiProgramStatus::Error {
+        Some(
+            message
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("pi reported a run error")
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    let current = session.state();
+    let new_error = error_text
+        .as_deref()
+        .is_some_and(|text| session.last_error().as_deref() != Some(text));
+    if current == next && !new_error {
+        return UpdateOutcome::Applied;
+    }
+    if !session.transition_from_live(next) {
+        return UpdateOutcome::Applied;
+    }
+    if let Some(text) = &error_text {
+        session.set_last_error(Some(text.clone()));
+        daemon.log(
+            "warn",
+            &format!(
+                "pi reported run error session={} text={text}",
+                session_id.as_str()
+            ),
+        );
+    }
+    persist_state(daemon, session_id, next, error_text.as_deref());
+    publish_state(daemon, session_id, next);
+    UpdateOutcome::Applied
+}
+
 fn on_exit(
     daemon: &Arc<Daemon>,
     session_id: &SessionId,
@@ -302,6 +384,7 @@ fn on_exit(
     if cleanup_spawned.is_err() {
         session.signal_group(libc::SIGTERM);
     }
+    let _transition = session.lock_transition();
     let current = session.state();
     if current.is_terminal() {
         let since = lock(&daemon.session_since)
@@ -331,7 +414,9 @@ fn on_exit(
         None
     };
     let ts = now_unix();
-    session.set_state(next);
+    if !session.transition_from_live(next) {
+        return UpdateOutcome::Applied;
+    }
     if let Some(reason) = &reason {
         session.set_last_error(Some(reason.clone()));
     }
@@ -1221,6 +1306,7 @@ fn activate_console_session(
     id: &SessionId,
     session: &Arc<ConsoleSession>,
 ) -> Result<(), String> {
+    let _transition = session.lock_transition();
     if !session.set_state_if(SessionState::Starting, SessionState::Running) {
         return Ok(());
     }
@@ -1230,8 +1316,7 @@ fn activate_console_session(
         let message = format!("cannot start console io: {err}");
         remove_session_if_same(daemon, id, session);
         let _ = session.kill();
-        if !session.state().is_terminal() {
-            session.set_state(SessionState::Error);
+        if session.transition_from_live(SessionState::Error) {
             session.set_last_error(Some(message.clone()));
             persist_state(daemon, id, SessionState::Error, Some(&message));
             publish_state(daemon, id, SessionState::Error);
@@ -1598,19 +1683,22 @@ async fn sessions_abort(daemon: &Arc<Daemon>, request: &Request) -> Result<Value
     session
         .kill()
         .map_err(|err| internal(format!("cannot abort console session: {err}")))?;
-    let current = session.state();
-    if !current.is_terminal() && session.set_state(SessionState::Stopped) {
-        let ts = now_unix();
-        persist_state(daemon, &id, SessionState::Stopped, None);
-        remember_ended_session(daemon, &id, SessionState::Stopped, ts);
-        publish_state(daemon, &id, SessionState::Stopped);
-    } else {
-        let since = lock(&daemon.session_since)
-            .get(&id)
-            .copied()
-            .unwrap_or_else(now_unix);
-        remember_ended_session(daemon, &id, current, since);
-        daemon.schedule_status_flush();
+    {
+        let _transition = session.lock_transition();
+        let current = session.state();
+        if !current.is_terminal() && session.transition_from_live(SessionState::Stopped) {
+            let ts = now_unix();
+            persist_state(daemon, &id, SessionState::Stopped, None);
+            remember_ended_session(daemon, &id, SessionState::Stopped, ts);
+            publish_state(daemon, &id, SessionState::Stopped);
+        } else {
+            let since = lock(&daemon.session_since)
+                .get(&id)
+                .copied()
+                .unwrap_or_else(now_unix);
+            remember_ended_session(daemon, &id, current, since);
+            daemon.schedule_status_flush();
+        }
     }
     prune_session_tracking(daemon, &id);
     summary_json(daemon, &id)
@@ -1635,20 +1723,22 @@ fn sessions_close(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcE
         session
             .kill()
             .map_err(|err| internal(format!("cannot close console session: {err}")))?;
-        let current = session.state();
-        if !current.is_terminal() {
-            let ts = now_unix();
-            session.set_state(SessionState::Stopped);
-            persist_state(daemon, &id, SessionState::Stopped, None);
-            remember_ended_session(daemon, &id, SessionState::Stopped, ts);
-            publish_state(daemon, &id, SessionState::Stopped);
-        } else {
-            let since = lock(&daemon.session_since)
-                .get(&id)
-                .copied()
-                .unwrap_or_else(now_unix);
-            remember_ended_session(daemon, &id, current, since);
-            daemon.schedule_status_flush();
+        {
+            let _transition = session.lock_transition();
+            let current = session.state();
+            if !current.is_terminal() && session.transition_from_live(SessionState::Stopped) {
+                let ts = now_unix();
+                persist_state(daemon, &id, SessionState::Stopped, None);
+                remember_ended_session(daemon, &id, SessionState::Stopped, ts);
+                publish_state(daemon, &id, SessionState::Stopped);
+            } else {
+                let since = lock(&daemon.session_since)
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(now_unix);
+                remember_ended_session(daemon, &id, current, since);
+                daemon.schedule_status_flush();
+            }
         }
         prune_session_tracking(daemon, &id);
     } else {
@@ -1918,4 +2008,35 @@ fn new_session_id() -> SessionId {
         .unwrap_or(0);
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
     SessionId::new(format!("{nanos:x}-{:x}-{counter:x}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_state_for_program_status;
+    use crate::program_status::PiProgramStatus;
+    use hive_core::SessionState;
+
+    #[test]
+    fn program_status_mapping_matches_console_semantics() {
+        assert_eq!(
+            session_state_for_program_status(PiProgramStatus::Working),
+            SessionState::Running
+        );
+        assert_eq!(
+            session_state_for_program_status(PiProgramStatus::Blocked),
+            SessionState::WaitingUser
+        );
+        assert_eq!(
+            session_state_for_program_status(PiProgramStatus::Done),
+            SessionState::WaitingUser
+        );
+        assert_eq!(
+            session_state_for_program_status(PiProgramStatus::Error),
+            SessionState::WaitingUser
+        );
+        assert_eq!(
+            session_state_for_program_status(PiProgramStatus::Idle),
+            SessionState::Idle
+        );
+    }
 }

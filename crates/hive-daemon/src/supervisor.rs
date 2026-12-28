@@ -2,7 +2,9 @@
 //!
 //! The daemon owns the `RawPty`, keeps a 512 KiB output ring for late-joining clients and
 //! forwards raw PTY chunks to the actor as `Update::Output`. There is no RPC framing: input is
-//! written straight to the PTY and output is streamed as raw bytes.
+//! written straight to the PTY and output is streamed as raw bytes. The reader thread also scans
+//! output for pi's OSC 7501 Program Status Protocol reports and sends them as
+//! `Update::ProgramStatus`, so the daemon tracks live session state instead of only spawn/exit.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -12,6 +14,8 @@ use std::thread;
 use hive_core::{SessionId, SessionState};
 use hive_term::{RawExit, RawPty, TerminalError};
 use tokio::sync::mpsc;
+
+use crate::program_status::{PiProgramStatus, ProgramStatusParser};
 
 /// Capacity of the per-session output ring buffer (512 KiB).
 pub const OUTPUT_RING_CAP: usize = 512 * 1024;
@@ -40,6 +44,12 @@ pub enum Update {
         pid: u32,
         code: Option<i32>,
         signal: Option<i32>,
+    },
+    ProgramStatus {
+        session_id: SessionId,
+        pid: u32,
+        status: PiProgramStatus,
+        message: Option<String>,
     },
 }
 
@@ -152,6 +162,8 @@ pub struct ConsoleSession {
     pid: u32,
     pty: RawPty,
     state: Mutex<SessionState>,
+    /// Serializes state transitions with their persist/publish side effects.
+    transition: Mutex<()>,
     last_error: Mutex<Option<String>>,
     output: Mutex<OutputState>,
 }
@@ -169,6 +181,11 @@ impl ConsoleSession {
         *lock(&self.state)
     }
 
+    /// Serializes state transitions and their persist/publish side effects for this session.
+    pub fn lock_transition(&self) -> MutexGuard<'_, ()> {
+        lock(&self.transition)
+    }
+
     /// Stores the new state, returning `true` when it has changed.
     pub fn set_state(&self, next: SessionState) -> bool {
         let mut current = lock(&self.state);
@@ -178,6 +195,14 @@ impl ConsoleSession {
             *current = next;
             true
         }
+    }
+
+    /// Moves a live (non-terminal) session to `next`; refuses to leave a terminal state.
+    ///
+    /// Returns `false` without writing when the current state is already terminal. Callers must
+    /// hold [`Self::lock_transition`] to serialize the check with persist/publish.
+    pub fn transition_from_live(&self, next: SessionState) -> bool {
+        transition_from_live(&self.state, next)
     }
 
     /// Compare-and-set: moves `current` to `next` only when the state is still `current`.
@@ -250,11 +275,16 @@ impl ConsoleSession {
 ///
 /// The caller must register the returned session before calling [`start_io`], so an immediate
 /// exit can never race ahead of the live-session map insertion.
+///
+/// `PI_PROGRAM_STATUS=1` forces pi to emit OSC 7501 program status reports (working, blocked,
+/// done, error, idle) without waiting for a terminal support query/reply, since hive consumes
+/// those sequences itself as the terminal.
 pub fn start(spec: ConsoleSpawn) -> Result<Arc<ConsoleSession>, TerminalError> {
     let args = spec.args();
     let env = [
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
     ];
     let binary = spec.binary.to_string_lossy().into_owned();
     let pty = RawPty::spawn(&spec.cwd, &binary, &args, &env, DEFAULT_COLS, DEFAULT_ROWS)?;
@@ -264,6 +294,7 @@ pub fn start(spec: ConsoleSpawn) -> Result<Arc<ConsoleSession>, TerminalError> {
         pid,
         pty,
         state: Mutex::new(SessionState::Starting),
+        transition: Mutex::new(()),
         last_error: Mutex::new(None),
         output: Mutex::new(OutputState::new(DEFAULT_COLS, DEFAULT_ROWS)),
     });
@@ -287,6 +318,7 @@ pub fn start_io(
         .name(format!("console-read-{pid}"))
         .spawn(move || {
             let mut buf = [0u8; READ_CHUNK];
+            let mut parser = ProgramStatusParser::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -302,6 +334,24 @@ pub fn start_io(
                             })
                             .is_err()
                         {
+                            break;
+                        }
+                        let mut send_failed = false;
+                        for report in parser.feed(chunk) {
+                            if read_updates
+                                .send(Update::ProgramStatus {
+                                    session_id: reader_id.clone(),
+                                    pid,
+                                    status: report.status,
+                                    message: report.message,
+                                })
+                                .is_err()
+                            {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                        if send_failed {
                             break;
                         }
                     }
@@ -337,6 +387,16 @@ pub fn start_io(
     Ok(())
 }
 
+/// Moves a non-terminal session state to `next`, refusing to leave a terminal state.
+fn transition_from_live(state: &Mutex<SessionState>, next: SessionState) -> bool {
+    let mut current = lock(state);
+    if current.is_terminal() {
+        return false;
+    }
+    *current = next;
+    true
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -346,6 +406,52 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_from_live_never_leaves_terminal_state_and_terminal_transition_wins() {
+        for terminal in [SessionState::Stopped, SessionState::Error] {
+            let state = Mutex::new(terminal);
+            for next in [
+                SessionState::Running,
+                SessionState::WaitingUser,
+                SessionState::Idle,
+                SessionState::Starting,
+            ] {
+                assert!(
+                    !transition_from_live(&state, next),
+                    "must refuse {terminal:?} -> {next:?}"
+                );
+                assert_eq!(*lock(&state), terminal);
+            }
+        }
+
+        // A terminal transition performed under the per-session transition lock wins: a later
+        // live program-status transition is refused and leaves the terminal state intact.
+        let state = Mutex::new(SessionState::Running);
+        let transition = Mutex::new(());
+        {
+            let _guard = lock(&transition);
+            *lock(&state) = SessionState::Stopped;
+        }
+        {
+            let _guard = lock(&transition);
+            assert!(!transition_from_live(&state, SessionState::WaitingUser));
+        }
+        assert_eq!(*lock(&state), SessionState::Stopped);
+
+        // When the live transition runs first, the serialized terminal transition still wins.
+        *lock(&state) = SessionState::Running;
+        {
+            let _guard = lock(&transition);
+            assert!(transition_from_live(&state, SessionState::WaitingUser));
+        }
+        {
+            let _guard = lock(&transition);
+            assert!(!lock(&state).is_terminal());
+            *lock(&state) = SessionState::Stopped;
+        }
+        assert_eq!(*lock(&state), SessionState::Stopped);
+    }
 
     #[test]
     fn output_ring_and_seq_snapshot_are_atomic_under_concurrency() {

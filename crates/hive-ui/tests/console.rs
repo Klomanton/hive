@@ -143,6 +143,11 @@ fn encode_key_maps_ctrl_and_alt_combinations() {
     assert_eq!(encoded(&alt_a, alt), Some(b"\x1ba".to_vec()));
     let alt_enter = named(Named::Enter, alt);
     assert_eq!(encoded(&alt_enter, alt), Some(b"\x1b\r".to_vec()));
+    let alt_ctrl_enter = named(Named::Enter, alt | ctrl);
+    assert_eq!(
+        encoded(&alt_ctrl_enter, alt | ctrl),
+        Some(b"\x1b\n".to_vec())
+    );
 }
 
 #[test]
@@ -151,6 +156,9 @@ fn encode_key_maps_named_editing_and_navigation_keys() {
     let shift = Modifiers::SHIFT;
     let cases: &[(Named, Modifiers, &[u8])] = &[
         (Named::Enter, none, b"\r"),
+        (Named::Enter, Modifiers::CTRL, b"\n"),
+        (Named::Enter, Modifiers::SHIFT, b"\n"),
+        (Named::Enter, Modifiers::CTRL | Modifiers::SHIFT, b"\n"),
         (Named::Backspace, none, &[0x7f]),
         (Named::Tab, none, b"\t"),
         (Named::Tab, shift, b"\x1b[Z"),

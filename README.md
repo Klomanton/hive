@@ -19,22 +19,26 @@ binary is `hived`.
 owned by `hived`; the GUI attaches through `sessions.terminal`, renders the terminal on a `vt100`
 canvas in the Orca terminal palette (background `#101116`, foreground `#00a2ff`, cursor `#9dff00`,
 independent of the app light/dark theme), streams input via `sessions.input`, resizes with
-`sessions.resize`, and receives live output as ephemeral `session.output` events. Model, thinking
-level and preset come from config (`[general] default_model`, `default_thinking`, `default_preset`)
-and `pi.extra_args`; change them inside pi's own TUI if needed. The earlier RPC/native chat mode
-was removed: `pi --mode rpc`, the native markdown chat/timeline, prompt dialogs and
-`ui_response`, the pipeline stepper/verdict, model/thinking pickers and hive-side orchestration
-no longer exist.
+`sessions.resize`, and receives live output as ephemeral `session.output` events. Live session
+statuses follow pi's OSC 7501 program status reports (`working` → `running`, `idle`,
+`blocked`/`done`/`error` → `waiting_user`), ending in `stopped` or `error` when the process
+exits. Model, thinking level and preset come from config (`[general] default_model`,
+`default_thinking`, `default_preset`) and `pi.extra_args`; change them inside pi's own TUI if
+needed. The earlier RPC/native chat mode was removed: `pi --mode rpc`, the native markdown
+chat/timeline, prompt dialogs and `ui_response`, the pipeline stepper/verdict, model/thinking
+pickers and hive-side orchestration no longer exist.
 
 The M2 GUI (Iced 0.14) provides:
 
 - project panel with add/remove, missing-directory marker and a per-project session tree, plus a
   Ctrl+P project palette with filter and keyboard selection;
 - session tabs with status badges and counts, a New session button (Ctrl+N), and close
-  confirmation for live pi states (`Starting`, `Waiting user`, `Running`, `Compacting`);
+  confirmation for live pi states (`Starting`, `Idle`, `Waiting user`, `Running`,
+  `Compacting`);
 - console session tabs that attach to the session PTY replay ring and render the live `pi` TUI
   (`vt100` screen, ANSI/256/24-bit palettes, bold/italic/underline/inverse, cursor) on the Orca
-  terminal profile; keyboard input is encoded and forwarded to the PTY and window resizes update
+  terminal profile; keyboard input is encoded and forwarded to the PTY (Enter submits, while
+  Ctrl+Enter / Shift+Enter insert a newline) and window resizes update
   the terminal grid; close uses `kill_process: true`;
 - empty states for no projects and no sessions, and a pi-missing banner when the configured
   binary cannot be found;
@@ -149,7 +153,7 @@ The M6 additions provide the terminal tab, bar widget and packaging:
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0015)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0016)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1

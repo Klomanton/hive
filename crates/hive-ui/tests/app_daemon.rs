@@ -187,6 +187,69 @@ fn app_creates_console_session_attaches_and_sends_keyboard_input() {
 }
 
 #[test]
+fn app_tab_badge_follows_console_program_status() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(
+        attached,
+        "console did not attach with the banner; status={:?}, console={:?}",
+        app.status(),
+        app.session_console(&session_id)
+    );
+    let badge_and_state = |app: &App| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == session_id)
+            .map(|tab| (tab.badge, tab.state))
+    };
+    assert_eq!(
+        badge_and_state(&app),
+        Some((StatusBadge::Running, SessionState::Running))
+    );
+
+    // fake-console emits OSC 7501 without echoing `status:` lines.
+    type_text(&mut app, "status:done");
+    let waiting = pump_until(&mut app, Duration::from_secs(5), |app| {
+        badge_and_state(app) == Some((StatusBadge::WaitingUser, SessionState::WaitingUser))
+    });
+    assert!(
+        waiting,
+        "tab did not switch to waiting_user: tab={:?}, status={:?}",
+        badge_and_state(&app),
+        app.status()
+    );
+    assert!(app.status().is_none());
+
+    type_text(&mut app, "status:working");
+    let running = pump_until(&mut app, Duration::from_secs(5), |app| {
+        badge_and_state(app) == Some((StatusBadge::Running, SessionState::Running))
+    });
+    assert!(
+        running,
+        "tab did not return to running: tab={:?}, status={:?}",
+        badge_and_state(&app),
+        app.status()
+    );
+    assert!(app.status().is_none());
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
 fn app_without_daemon_opens_locally_with_status_line() {
     let env = SandboxEnv::new();
     std::fs::write(
@@ -363,5 +426,89 @@ fn failing_request_keeps_error_details_and_renders_headlessly() {
     assert!(!app.details_open());
 
     drop(app);
+    drop(env);
+}
+
+#[test]
+fn app_sends_long_keyboard_burst_in_order() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    type_text(&mut app, "burst-coalesce-123");
+    assert!(
+        app.status().is_none(),
+        "keyboard burst must not block or report errors: {:?}",
+        app.status()
+    );
+    let echoed = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id)
+            .is_some_and(|console| console.screen_text().contains("echo:burst-coalesce-123"))
+    });
+    assert!(
+        echoed,
+        "terminal did not echo the whole burst in order; screen={:?}, status={:?}",
+        app.session_console(&session_id).map(|c| c.screen_text()),
+        app.status()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn app_reports_pump_error_when_session_is_not_live() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+    assert!(app.status().is_none());
+
+    // Close the session directly in the daemon while the app has not processed the event yet,
+    // so the pane still believes it is alive and forwards one key through the pump.
+    let mut client = DaemonClient::connect(&socket_path).expect("connect for close");
+    client
+        .sessions_close(&session_id, true)
+        .expect("close live session");
+    type_text(&mut app, "x");
+
+    let reported = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.status()
+            .is_some_and(|status| status.starts_with(i18n::request_failed()))
+            && app
+                .error_details()
+                .is_some_and(|details| details.contains("is not live"))
+    });
+    assert!(
+        reported,
+        "pump error was not reported on the status line; status={:?}, details={:?}",
+        app.status(),
+        app.error_details()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
     drop(env);
 }

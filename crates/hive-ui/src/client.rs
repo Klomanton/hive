@@ -10,9 +10,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscription};
 use hive_core::SessionSummary;
@@ -30,6 +30,166 @@ use serde_json::{json, Value};
 
 /// Timeout of a single synchronous request/response exchange.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One console input job queued for the background input pump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputJob {
+    /// Target session of the console input.
+    pub session_id: String,
+    /// Raw terminal bytes to write, in arrival order.
+    pub data: Vec<u8>,
+}
+
+/// Merges consecutive jobs of the same session into one payload, preserving byte order.
+///
+/// Jobs of different sessions split the result, so a burst `A, B, A` stays three calls while
+/// `A, A, B` becomes `[(A, bytes), (B, bytes)]`.
+pub fn coalesce_jobs(jobs: Vec<InputJob>) -> Vec<(String, Vec<u8>)> {
+    let mut merged: Vec<(String, Vec<u8>)> = Vec::new();
+    for job in jobs {
+        match merged.last_mut() {
+            Some((session_id, data)) if *session_id == job.session_id => {
+                data.extend_from_slice(&job.data);
+            }
+            _ => merged.push((job.session_id, job.data)),
+        }
+    }
+    merged
+}
+
+/// Handle to the background thread that forwards console input to the daemon.
+///
+/// The pump owns its own [`DaemonClient`] connection and coalesces queued jobs per session, so
+/// the UI thread only enqueues bytes and never blocks on `sessions.input`.
+pub struct InputPump {
+    jobs: mpsc::Sender<InputJob>,
+    errors: Receiver<ClientError>,
+}
+
+impl InputPump {
+    /// Spawns the pump thread for `socket`, reporting failures through the error channel.
+    ///
+    /// The daemon connection is established inside the pump thread; a connect failure is sent to
+    /// the error receiver and wakes `wake` instead of panicking or blocking the UI.
+    pub fn spawn(socket: PathBuf, wake: Arc<Wake>) -> Self {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        let spawn_errors = error_tx.clone();
+        let spawn_wake = Arc::clone(&wake);
+        let spawned = thread::Builder::new()
+            .name("hive-ui-input".to_owned())
+            .spawn(move || input_pump_loop(socket, job_rx, error_tx, wake));
+        if let Err(err) = spawned {
+            let _ = spawn_errors.send(ClientError::Io(err));
+            spawn_wake.notify();
+        }
+        Self {
+            jobs: job_tx,
+            errors: error_rx,
+        }
+    }
+
+    /// Queues console bytes for the pump; returns `false` when the pump thread has exited.
+    pub fn enqueue(&self, session_id: String, data: Vec<u8>) -> bool {
+        self.jobs.send(InputJob { session_id, data }).is_ok()
+    }
+
+    /// Returns the next pump error without blocking, if any.
+    pub fn try_recv_error(&self) -> Option<ClientError> {
+        self.errors.try_recv().ok()
+    }
+}
+
+fn input_pump_loop(
+    socket: PathBuf,
+    jobs: Receiver<InputJob>,
+    errors: mpsc::Sender<ClientError>,
+    wake: Arc<Wake>,
+) {
+    let mut client = match DaemonClient::connect(&socket) {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = errors.send(err);
+            wake.notify();
+            return;
+        }
+    };
+    loop {
+        let Ok(first) = jobs.recv() else {
+            return;
+        };
+        let mut batch = vec![first];
+        while let Ok(job) = jobs.try_recv() {
+            batch.push(job);
+        }
+        for (session_id, data) in coalesce_jobs(batch) {
+            if let Err(err) = client.sessions_input(&session_id, &data) {
+                let _ = errors.send(err);
+                wake.notify();
+            }
+        }
+    }
+}
+
+/// Event-driven wakeup handle for background threads and the UI tick thread.
+///
+/// [`Wake::notify`] sets a pending flag and wakes a waiter; [`Wake::wait_timeout`] blocks
+/// until the flag is set or the timeout elapses and clears the flag when it was set.
+#[derive(Debug, Default)]
+pub struct Wake {
+    flag: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Wake {
+    /// Creates a wake handle with no pending notification.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks a notification pending and wakes all waiters.
+    pub fn notify(&self) {
+        let mut flag = self
+            .flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *flag = true;
+        self.condvar.notify_all();
+    }
+
+    /// Blocks until notified or `timeout` elapses.
+    ///
+    /// Returns `true` when a notification was pending and clears it; `false` on timeout.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut flag = self
+            .flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *flag {
+            *flag = false;
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, outcome) = self
+                .condvar
+                .wait_timeout(flag, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            flag = guard;
+            if *flag {
+                *flag = false;
+                return true;
+            }
+            if outcome.timed_out() {
+                return false;
+            }
+        }
+    }
+}
 
 /// Errors of the daemon client, with a readable message and details for the UI (spec §12).
 #[derive(Debug, thiserror::Error)]
@@ -414,13 +574,14 @@ impl DaemonClient {
         self.subscribe_inner(since, None)
     }
 
-    /// Subscribes to daemon events and sets `wake` whenever a `ClientEvent` is queued.
+    /// Subscribes to daemon events and notifies `wake` whenever a `ClientEvent` is queued.
     ///
-    /// The wake flag lets an event-driven UI tick know that the receiver needs draining.
+    /// The wake handle lets an event-driven UI tick know immediately that the receiver needs
+    /// draining.
     pub fn subscribe_with_wake(
         &mut self,
         since: Option<u64>,
-        wake: Arc<AtomicBool>,
+        wake: Arc<Wake>,
     ) -> Result<EventSubscription, ClientError> {
         self.subscribe_inner(since, Some(wake))
     }
@@ -428,7 +589,7 @@ impl DaemonClient {
     fn subscribe_inner(
         &mut self,
         since: Option<u64>,
-        wake: Option<Arc<AtomicBool>>,
+        wake: Option<Arc<Wake>>,
     ) -> Result<EventSubscription, ClientError> {
         let mut conn = Connection::connect(&self.socket)?;
         conn.hello()?;
@@ -470,11 +631,11 @@ fn event_reader_loop(
     sender: mpsc::Sender<ClientEvent>,
     stop: Arc<AtomicBool>,
     mut guard: SeqGuard,
-    wake: Option<Arc<AtomicBool>>,
+    wake: Option<Arc<Wake>>,
 ) {
-    let notify = |wake: &Option<Arc<AtomicBool>>| {
+    let notify = |wake: &Option<Arc<Wake>>| {
         if let Some(wake) = wake {
-            wake.store(true, Ordering::Release);
+            wake.notify();
         }
     };
     loop {
@@ -615,5 +776,41 @@ impl Connection {
             }
             return Ok(response.result.unwrap_or(Value::Null));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(session_id: &str, data: &[u8]) -> InputJob {
+        InputJob {
+            session_id: session_id.to_owned(),
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn coalesce_jobs_merges_consecutive_same_session_in_order() {
+        let merged = coalesce_jobs(vec![
+            job("a", b"he"),
+            job("a", b"llo"),
+            job("b", b"x"),
+            job("b", b"y"),
+            job("a", b"!"),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                ("a".to_owned(), b"hello".to_vec()),
+                ("b".to_owned(), b"xy".to_vec()),
+                ("a".to_owned(), b"!".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_jobs_empty_input_gives_empty_output() {
+        assert!(coalesce_jobs(Vec::new()).is_empty());
     }
 }

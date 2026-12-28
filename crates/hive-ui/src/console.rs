@@ -187,6 +187,8 @@ pub fn grid_size(available_width: f32, available_height: f32) -> (u16, u16) {
 /// Returns `None` for key releases, modifier-only events and unmapped combinations. Printable
 /// text is forwarded as UTF-8 when no Ctrl/Alt/Super modifier is held; Ctrl and Alt follow the
 /// usual xterm encodings, and named editing/navigation/function keys emit their ANSI sequences.
+/// Plain Enter sends CR (`\r`, submit), while Ctrl+Enter / Shift+Enter send LF (`\n`), the
+/// terminal equivalent of pi's `ctrl+j` newline binding; Alt is prepended as ESC afterwards.
 pub fn encode_key(event: &KeyEvent, modifiers: Modifiers) -> Option<Vec<u8>> {
     let KeyEvent::KeyPressed {
         key,
@@ -259,12 +261,20 @@ fn ctrl_character(character: &str) -> Option<Vec<u8>> {
     Some(vec![code])
 }
 
+/// Maps a named key to its terminal bytes; modified Enter emits LF (newline) rather than CR
+/// (submit), and `encode_key` prepends ESC for Alt.
 fn named_key_bytes(named: Named, ctrl: bool, shift: bool) -> Option<Vec<u8>> {
     let sequence: &[u8] = match named {
         Named::Space => {
             return Some(if ctrl { vec![0x00] } else { vec![b' '] });
         }
-        Named::Enter => b"\r",
+        Named::Enter => {
+            if ctrl || shift {
+                b"\n"
+            } else {
+                b"\r"
+            }
+        }
         Named::Backspace => &[0x7f],
         Named::Tab => {
             if shift {
