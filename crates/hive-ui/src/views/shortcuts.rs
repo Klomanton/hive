@@ -13,7 +13,7 @@ struct Shortcut {
     description: fn() -> &'static str,
 }
 
-const SHORTCUTS: [Shortcut; 7] = [
+const SHORTCUTS: [Shortcut; 9] = [
     Shortcut {
         keys: "Ctrl+N",
         description: i18n::shortcuts_new_session,
@@ -41,6 +41,14 @@ const SHORTCUTS: [Shortcut; 7] = [
     Shortcut {
         keys: "Esc",
         description: i18n::shortcuts_close_dialog,
+    },
+    Shortcut {
+        keys: "Shift+PageUp/PageDown",
+        description: i18n::shortcuts_scroll_console,
+    },
+    Shortcut {
+        keys: "Ctrl+V",
+        description: i18n::shortcuts_paste,
     },
 ];
 

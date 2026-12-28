@@ -20,6 +20,8 @@ pub const MAX_COLS: u16 = 400;
 pub const MIN_ROWS: u16 = 5;
 /// Maximum number of terminal rows.
 pub const MAX_ROWS: u16 = 200;
+/// Number of scrollback history lines kept by the console terminal emulator.
+pub const SCROLLBACK_LINES: usize = 2000;
 
 fn nonzero(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value.max(1)).expect("value is at least 1")
@@ -57,6 +59,7 @@ impl fmt::Debug for ConsolePane {
             .field("alive", &self.alive)
             .field("state", &self.state)
             .field("last_error", &self.last_error)
+            .field("scrollback_offset", &self.scrollback_offset())
             .finish()
     }
 }
@@ -68,7 +71,7 @@ impl ConsolePane {
         let rows = rows.max(1);
         Self {
             session_id: String::new(),
-            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
+            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), SCROLLBACK_LINES),
             last_seq: 0,
             cols,
             rows,
@@ -86,8 +89,9 @@ impl ConsolePane {
         let rows = rows.max(1);
         self.cols = cols;
         self.rows = rows;
-        self.parser = vt100::Parser::new(nonzero(rows), nonzero(cols), 0);
+        self.parser = vt100::Parser::new(nonzero(rows), nonzero(cols), SCROLLBACK_LINES);
         self.parser.process(bytes);
+        self.scroll_to_bottom();
         self.last_seq = seq;
         self.attached = true;
         self.alive = true;
@@ -100,7 +104,22 @@ impl ConsolePane {
         if seq <= self.last_seq {
             return false;
         }
+        let viewing = self.scrollback_offset();
         self.parser.process(bytes);
+        if self.parser.screen().alternate_screen() {
+            self.set_scrollback_offset(0);
+        } else if viewing > 0 {
+            // `vt100` advances its own scrollback offset whenever rows are scrolled into
+            // history, including when the history is already at capacity and the length no
+            // longer grows. Trust that offset instead of recomputing an offset from the length
+            // delta, which would discard the shift at full capacity and make the view drift by
+            // one line per new output line. Clamp to the current history length as before.
+            let anchored = self.parser.screen().scrollback();
+            self.set_scrollback_offset(anchored);
+        } else {
+            // Leaving the alternate screen must not restore a stale history offset.
+            self.set_scrollback_offset(0);
+        }
         self.last_seq = seq;
         true
     }
@@ -110,11 +129,13 @@ impl ConsolePane {
         let cols = cols.max(1);
         let rows = rows.max(1);
         if cols == self.cols && rows == self.rows {
+            self.scroll_to_bottom();
             return;
         }
         self.cols = cols;
         self.rows = rows;
         self.parser.set_size(nonzero(rows), nonzero(cols));
+        self.scroll_to_bottom();
     }
 
     /// Marks a console detached (for example after losing the daemon connection).
@@ -134,6 +155,61 @@ impl ConsolePane {
     /// Sets the last error text reported by the session summary.
     pub fn set_last_error(&mut self, error: Option<String>) {
         self.last_error = error;
+    }
+
+    /// Current scrollback offset in lines from the live bottom (0 means live screen).
+    ///
+    /// The alternate screen disables history scrolling and always reports `0`.
+    pub fn scrollback_offset(&self) -> usize {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            0
+        } else {
+            screen.scrollback()
+        }
+    }
+
+    fn set_scrollback_offset(&mut self, offset: usize) {
+        let alternate = self.parser.screen().alternate_screen();
+        let clamped = if alternate {
+            0
+        } else {
+            offset.min(self.parser.screen().scrollback_len())
+        };
+        self.parser.screen_mut().set_scrollback(clamped);
+    }
+
+    /// Scrolls the history view up by `lines` toward older output (clamped to the history).
+    pub fn scroll_up(&mut self, lines: usize) {
+        let current = self.scrollback_offset();
+        self.set_scrollback_offset(current.saturating_add(lines));
+    }
+
+    /// Scrolls the history view down by `lines` toward the live screen (clamped at zero).
+    pub fn scroll_down(&mut self, lines: usize) {
+        let current = self.scrollback_offset();
+        self.set_scrollback_offset(current.saturating_sub(lines));
+    }
+
+    /// Scrolls up by one full screen page.
+    pub fn scroll_page_up(&mut self) {
+        self.scroll_up(usize::from(self.rows));
+    }
+
+    /// Scrolls down by one full screen page.
+    pub fn scroll_page_down(&mut self) {
+        self.scroll_down(usize::from(self.rows));
+    }
+
+    /// Scrolls to the oldest retained history line.
+    pub fn scroll_to_top(&mut self) {
+        let len = self.parser.screen().scrollback_len();
+        self.set_scrollback_offset(len);
+    }
+
+    /// Returns to the live screen.
+    pub fn scroll_to_bottom(&mut self) {
+        self.set_scrollback_offset(0);
     }
 
     /// Plain text contents of the visible screen (without trailing blank lines stripped).

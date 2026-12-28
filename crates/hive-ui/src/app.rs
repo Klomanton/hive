@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hive_core::subs::{load_from_agent_dir, QuotaLog, SubsStatus};
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::action_dialog::{ActionDialog, ActionDialogState};
 use crate::client::{ClientError, ClientEvent, DaemonClient, EventSubscription, InputPump, Wake};
+use crate::clipboard::{self, Clipboard, ClipboardContent, ClipboardError};
 use crate::command_palette::{Command, CommandPalette, PaletteItem};
 use crate::console::{self, ConsolePane};
 use crate::folder_picker::FolderPicker;
@@ -44,6 +45,11 @@ use crate::views;
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Sleep interval of the UI tick thread.
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
+/// Minimum interval between delivered UI ticks (30 fps cap for daemon event bursts).
+///
+/// The first tick after an idle period is delivered immediately; notifications that arrive
+/// while the interval has not elapsed yet are coalesced into one following tick.
+const MIN_TICK_INTERVAL: Duration = Duration::from_millis(33);
 /// Spacing between reconnect polls from the tick thread.
 ///
 /// Slightly wider than [`CONNECT_RETRY_INTERVAL`]: the throttling gate in `try_connect` stamps
@@ -223,6 +229,7 @@ pub enum Message {
     HistoryStateFilterChanged(Option<SessionState>),
     ClearHistoryFilters,
     OpenHistoryEntry(String),
+    ConsoleScroll(i32),
     Tick,
 }
 
@@ -231,6 +238,24 @@ struct DaemonConnection {
     client: DaemonClient,
     subscription: EventSubscription,
     input: InputPump,
+}
+
+/// Destination fixed when a clipboard paste is triggered, before the background read starts.
+///
+/// The result of the read is applied only if this target is still the active destination when
+/// the result arrives in `tick()`; switching page, session or terminal tab meanwhile drops it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PasteTarget {
+    /// Console of a specific agent session on the Workspace page.
+    Console { session_id: String },
+    /// Input field of a specific shell tab on the Terminal page.
+    Terminal { tab_id: TerminalTabId },
+}
+
+/// Result of one background clipboard read together with the target captured at key press.
+struct ClipboardReadResult {
+    target: PasteTarget,
+    result: Result<ClipboardContent, ClipboardError>,
 }
 
 /// Result of one background `subs.status` request; `request_id` discards stale responses.
@@ -309,6 +334,9 @@ pub struct App {
     update_request_id: u64,
     update_tx: Sender<UpdateCheckResult>,
     update_rx: Receiver<UpdateCheckResult>,
+    clipboard: Clipboard,
+    clipboard_tx: Sender<ClipboardReadResult>,
+    clipboard_rx: Receiver<ClipboardReadResult>,
     theme: ThemeState,
     session_tabs: SessionTabs,
     project_sessions: ProjectSessions,
@@ -357,6 +385,11 @@ pub struct App {
     known_sessions: BTreeMap<String, SessionSummary>,
     tick_wake: Arc<Wake>,
     tick_poll: Arc<AtomicBool>,
+    /// Session id of the active console shared with the daemon event reader thread.
+    ///
+    /// `session.output` of any other session is dropped in that thread without queueing or
+    /// waking the UI; see [`crate::client::DaemonClient::subscribe_with_wake_and_active`].
+    active_console_id: Arc<Mutex<Option<String>>>,
 }
 
 /// Parses a stored or submitted theme preset value; unknown values fall back to `Calm`.
@@ -440,6 +473,12 @@ impl App {
         self
     }
 
+    /// Overrides the clipboard reader used by paste (tests inject a fake `wl-paste`).
+    pub fn with_clipboard(mut self, clipboard: Clipboard) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
     fn with_optional_socket_and_theme(
         socket: Option<PathBuf>,
         focus_file: Option<PathBuf>,
@@ -466,8 +505,10 @@ impl App {
         let (subs_tx, subs_rx) = mpsc::channel();
         let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::channel();
         let tick_wake = Arc::new(Wake::new());
         let tick_poll = Arc::new(AtomicBool::new(socket.is_some()));
+        let active_console_id = Arc::new(Mutex::new(None));
         Self {
             config,
             config_file,
@@ -482,6 +523,9 @@ impl App {
             update_request_id: 0,
             update_tx,
             update_rx,
+            clipboard: Clipboard::from_env(),
+            clipboard_tx,
+            clipboard_rx,
             theme,
             session_tabs: SessionTabs::new(),
             project_sessions: ProjectSessions::new(),
@@ -530,6 +574,7 @@ impl App {
             known_sessions: BTreeMap::new(),
             tick_wake,
             tick_poll,
+            active_console_id,
         }
     }
 
@@ -707,6 +752,14 @@ impl App {
         self.action_dialog_pending
     }
 
+    /// Shared wake handle notified by background threads when the UI tick is needed.
+    ///
+    /// Exposed so headless tests can observe whether a hidden session's output scheduled a
+    /// tick without running an iced event loop.
+    pub fn tick_wake_handle(&self) -> Arc<Wake> {
+        Arc::clone(&self.tick_wake)
+    }
+
     /// Currently active session console, if attached or created.
     pub fn active_console(&self) -> Option<&ConsolePane> {
         self.session_tabs
@@ -719,6 +772,30 @@ impl App {
         self.session_panes
             .get(session_id)
             .and_then(|pane| pane.console.as_ref())
+    }
+
+    fn session_console_mut(&mut self, session_id: &str) -> Option<&mut ConsolePane> {
+        self.session_panes
+            .get_mut(session_id)
+            .and_then(|pane| pane.console.as_mut())
+    }
+
+    /// Moves the active console history by `delta` lines (positive scrolls up into history).
+    fn scroll_active_console(&mut self, delta: i32) {
+        let Some(session_id) = self.session_tabs.active().map(str::to_owned) else {
+            return;
+        };
+        let Some(console) = self.session_console_mut(&session_id) else {
+            return;
+        };
+        if !console.attached {
+            return;
+        }
+        match delta.cmp(&0) {
+            std::cmp::Ordering::Greater => console.scroll_up(delta.unsigned_abs() as usize),
+            std::cmp::Ordering::Less => console.scroll_down(delta.unsigned_abs() as usize),
+            std::cmp::Ordering::Equal => {}
+        }
     }
 
     /// Title of the active session pane, or the selected project placeholder title.
@@ -1097,6 +1174,9 @@ impl App {
             Message::OpenHistoryEntry(id) => {
                 self.open_history_entry(&id);
             }
+            Message::ConsoleScroll(delta) => {
+                self.scroll_active_console(delta);
+            }
             Message::Tick => {
                 self.tick();
             }
@@ -1407,6 +1487,19 @@ impl App {
     }
 
     fn handle_keyboard(&mut self, event: iced::keyboard::Event) -> Task<Message> {
+        if !self.overlay_open()
+            && matches!(self.page, AppPage::Workspace | AppPage::Terminal)
+            && paste_shortcut(&event)
+        {
+            let repeat = matches!(
+                &event,
+                iced::keyboard::Event::KeyPressed { repeat: true, .. }
+            );
+            if !repeat {
+                self.start_clipboard_paste();
+            }
+            return Task::none();
+        }
         if let Some(action) = raw_shortcut(&event) {
             let repeat = matches!(
                 &event,
@@ -1439,8 +1532,38 @@ impl App {
                 }
             }
         }
+        if self.handle_console_scroll_key(&event) {
+            return Task::none();
+        }
         self.forward_console_key(&event);
         Task::none()
+    }
+
+    /// Applies Shift+navigation scrollback keys to the active console without sending them to
+    /// the PTY. Returns `true` when the event was consumed for scrolling.
+    fn handle_console_scroll_key(&mut self, event: &iced::keyboard::Event) -> bool {
+        if self.page != AppPage::Workspace || self.overlay_open() {
+            return false;
+        }
+        let Some(action) = console_scroll_key(event) else {
+            return false;
+        };
+        let Some(session_id) = self.session_tabs.active().map(str::to_owned) else {
+            return false;
+        };
+        let Some(console) = self.session_console_mut(&session_id) else {
+            return false;
+        };
+        if !console.attached || !console.alive {
+            return false;
+        }
+        match action {
+            ConsoleScrollKey::PageUp => console.scroll_page_up(),
+            ConsoleScrollKey::PageDown => console.scroll_page_down(),
+            ConsoleScrollKey::Top => console.scroll_to_top(),
+            ConsoleScrollKey::Bottom => console.scroll_to_bottom(),
+        }
+        true
     }
 
     fn forward_console_key(&mut self, event: &iced::keyboard::Event) {
@@ -1463,8 +1586,118 @@ impl App {
         let Some(bytes) = console::encode_key(event, modifiers) else {
             return;
         };
+        // Any keyboard input returns the viewport to the live screen.
+        if let Some(console) = self.session_console_mut(&session_id) {
+            console.scroll_to_bottom();
+        }
         if let Some(conn) = self.daemon.as_ref() {
             let _ = conn.input.enqueue(session_id, bytes);
+        }
+    }
+
+    /// Captures the current paste destination (Workspace console or Terminal tab), or `None`
+    /// when that destination is not ready to receive a paste.
+    fn clipboard_paste_target(&self) -> Option<PasteTarget> {
+        match self.page {
+            AppPage::Workspace => {
+                let session_id = self.session_tabs.active()?.to_owned();
+                let ready = self
+                    .session_console(&session_id)
+                    .is_some_and(|console| console.attached && console.alive);
+                ready.then_some(PasteTarget::Console { session_id })
+            }
+            AppPage::Terminal => {
+                let tab_id = self.terminal_tabs.active()?;
+                Some(PasteTarget::Terminal { tab_id })
+            }
+            _ => None,
+        }
+    }
+
+    /// Starts reading the clipboard in a background thread; the result is drained in `tick`.
+    fn start_clipboard_paste(&mut self) {
+        let Some(target) = self.clipboard_paste_target() else {
+            return;
+        };
+        let clipboard = self.clipboard.clone();
+        let sender = self.clipboard_tx.clone();
+        let wake = self.tick_wake.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-clipboard".to_owned())
+            .spawn(move || {
+                let result = clipboard.read();
+                let _ = sender.send(ClipboardReadResult { target, result });
+                wake.notify();
+            });
+        if spawned.is_err() {
+            self.set_plain_status(i18n::clipboard_failed().to_owned());
+        }
+    }
+
+    fn drain_clipboard_results(&mut self) {
+        loop {
+            match self.clipboard_rx.try_recv() {
+                Ok(ClipboardReadResult {
+                    target,
+                    result: Ok(content),
+                }) => self.apply_clipboard_content(&target, content),
+                Ok(ClipboardReadResult {
+                    result: Err(err), ..
+                }) => {
+                    let status = match err {
+                        ClipboardError::Unavailable => i18n::clipboard_unavailable(),
+                        ClipboardError::Timeout => i18n::clipboard_timeout(),
+                        ClipboardError::Failed => i18n::clipboard_failed(),
+                    };
+                    self.set_plain_status(status.to_owned());
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn apply_clipboard_content(&mut self, target: &PasteTarget, content: ClipboardContent) {
+        match target {
+            PasteTarget::Console { session_id } => {
+                self.paste_into_console(session_id, content);
+            }
+            PasteTarget::Terminal { tab_id } => {
+                if self.page != AppPage::Terminal || self.terminal_tabs.active() != Some(*tab_id) {
+                    return;
+                }
+                // Text is pasted into the iced text_input by the widget itself; only images
+                // need an app-level payload (their saved file path).
+                if let ClipboardContent::Image(path) = content {
+                    let payload = format!("{} ", path.display());
+                    if !self.terminal_input.is_empty() && !self.terminal_input.ends_with(' ') {
+                        self.terminal_input.push(' ');
+                    }
+                    self.terminal_input.push_str(&payload);
+                }
+            }
+        }
+    }
+
+    fn paste_into_console(&mut self, session_id: &str, content: ClipboardContent) {
+        if self.page != AppPage::Workspace || self.session_tabs.active() != Some(session_id) {
+            return;
+        }
+        let Some(console) = self.session_console(session_id) else {
+            return;
+        };
+        if !console.attached || !console.alive {
+            return;
+        }
+        let Some(text) = content.payload_text() else {
+            return;
+        };
+        let bracketed = console.screen().bracketed_paste();
+        let bytes = clipboard::paste_bytes(&text, bracketed);
+        if let Some(console) = self.session_console_mut(session_id) {
+            console.scroll_to_bottom();
+        }
+        if let Some(conn) = self.daemon.as_ref() {
+            let _ = conn.input.enqueue(session_id.to_owned(), bytes);
         }
     }
 
@@ -1521,7 +1754,49 @@ impl App {
         }
     }
 
+    /// Publishes the active session id to the event reader filter.
+    fn sync_active_console_handle(&self) {
+        let active = self.session_tabs.active().map(str::to_owned);
+        *self
+            .active_console_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = active;
+    }
+
+    /// Detaches consoles of every inactive session (including all when no tab is active).
+    ///
+    /// Inactive consoles must not keep consuming live output; returning to the tab re-attaches
+    /// through `ensure_console_attached`, which replays the daemon's 512 KiB `sessions.terminal`
+    /// ring, so no missed output is lost.
+    fn detach_inactive_consoles(&mut self) {
+        let active = self.session_tabs.active().map(str::to_owned);
+        for (id, pane) in self.session_panes.iter_mut() {
+            if active.as_deref() != Some(id.as_str()) {
+                if let Some(console) = pane.console.as_mut() {
+                    console.detach();
+                }
+            }
+        }
+    }
+
+    /// Applies a tab switch in the required order:
+    ///
+    /// 1. publish the new active session id to the event reader filter, so output with
+    ///    `seq > snapshot.seq` arriving while the snapshot request is in flight is queued
+    ///    rather than dropped as hidden;
+    /// 2. detach inactive consoles, so revisiting them fetches a fresh `sessions.terminal`
+    ///    snapshot (replay ring) instead of relying on a stale parser;
+    /// 3. only then request the snapshot in `ensure_console_attached`.
+    ///
+    /// Reversing steps 1 and 3 would lose output produced between the snapshot and the
+    /// install of the active filter.
+    fn sync_active_tab_before_snapshot(&mut self) {
+        self.sync_active_console_handle();
+        self.detach_inactive_consoles();
+    }
+
     fn ensure_active_console_attached(&mut self) {
+        self.sync_active_tab_before_snapshot();
         if let Some(id) = self.session_tabs.active().map(str::to_owned) {
             self.ensure_console_attached(&id);
         }
@@ -1899,6 +2174,7 @@ impl App {
             console: None,
         };
         self.session_panes.insert(id, content);
+        self.sync_active_tab_before_snapshot();
         self.write_focus();
     }
 
@@ -2791,14 +3067,23 @@ impl App {
                 return;
             }
         };
-        let subscription = match client.subscribe_with_wake(Some(seq), self.tick_wake.clone()) {
+        self.detach_all_consoles();
+        self.apply_snapshot_projects(projects);
+        self.apply_snapshot(sessions);
+        // Publish the active tab before subscribing (and before the snapshot request in
+        // ensure_active_console_attached) so live output after `seq` is accepted, not dropped.
+        self.sync_active_console_handle();
+        let subscription = match client.subscribe_with_wake_and_active(
+            Some(seq),
+            self.tick_wake.clone(),
+            Arc::clone(&self.active_console_id),
+        ) {
             Ok(subscription) => subscription,
             Err(err) => {
                 self.set_unavailable_status(Some(&err.summary()));
                 return;
             }
         };
-        self.detach_all_consoles();
         let input = InputPump::spawn(socket, Arc::clone(&self.tick_wake));
         self.daemon = Some(DaemonConnection {
             client,
@@ -2807,8 +3092,6 @@ impl App {
         });
         self.tick_poll.store(false, Ordering::Release);
         self.clear_status();
-        self.apply_snapshot_projects(projects);
-        self.apply_snapshot(sessions);
         self.ensure_active_console_attached();
         self.write_focus();
     }
@@ -2853,6 +3136,7 @@ impl App {
         self.drain_subs_results();
         self.drain_module_results();
         self.drain_update_results();
+        self.drain_clipboard_results();
         self.tick_poll.store(
             self.daemon.is_none() && self.socket.is_some(),
             Ordering::Release,
@@ -2890,10 +3174,13 @@ impl App {
         self.apply_snapshot_projects(projects);
         self.apply_snapshot(sessions);
         self.write_focus();
+        let active_console_id = Arc::clone(&self.active_console_id);
         let subscription = match self.daemon.as_mut() {
-            Some(conn) => conn
-                .client
-                .subscribe_with_wake(Some(seq), self.tick_wake.clone()),
+            Some(conn) => conn.client.subscribe_with_wake_and_active(
+                Some(seq),
+                self.tick_wake.clone(),
+                active_console_id,
+            ),
             None => return,
         };
         match subscription {
@@ -2968,6 +3255,8 @@ impl App {
                 self.known_sessions.insert(id, summary);
             }
         }
+        self.sync_active_console_handle();
+        self.detach_inactive_consoles();
     }
 
     fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool) {
@@ -2994,6 +3283,9 @@ impl App {
                 self.session_tabs.activate(previous);
             }
         }
+        // Keep the event-reader filter in sync as soon as the active tab changes; detaching and
+        // snapshotting happens below (or in the caller) before any console is re-attached.
+        self.sync_active_console_handle();
         self.session_tabs.apply_state(&id, summary.state);
         self.project_sessions.apply_state(&id, summary.state);
 
@@ -3018,7 +3310,10 @@ impl App {
         }
 
         if activate {
+            self.sync_active_tab_before_snapshot();
             self.ensure_console_attached(&id);
+        } else if self.session_tabs.active() != active_before.as_deref() {
+            self.sync_active_console_handle();
         }
         if self.session_tabs.active() != active_before.as_deref() {
             self.write_focus();
@@ -3150,6 +3445,8 @@ impl App {
         }
         if self.session_tabs.active() != Some(id) {
             self.session_tabs.activate(id);
+            // Handle update -> detach old console -> snapshot for the new active tab.
+            self.sync_active_tab_before_snapshot();
             self.write_focus();
         }
         self.ensure_console_attached(id);
@@ -3212,6 +3509,8 @@ impl App {
         }
         self.session_tabs.close(id);
         self.project_sessions.close(id);
+        self.sync_active_console_handle();
+        self.detach_inactive_consoles();
         if was_active {
             self.ensure_active_console_attached();
             self.write_focus();
@@ -3725,29 +4024,97 @@ fn tick_stream(key: &TickKey) -> iced::futures::channel::mpsc::UnboundedReceiver
         .name("hive-ui-tick".to_owned())
         .spawn(move || {
             let mut last_poll: Option<Instant> = None;
+            let mut last_tick: Option<Instant> = None;
+            let mut pending = false;
             loop {
-                // Wait for a background thread notification (immediate wake for queued daemon
-                // events) or the fallback poll timeout, whichever comes first.
-                let woke = wake.wait_timeout(TICK_INTERVAL);
+                let now = Instant::now();
+                let cooldown = last_tick.and_then(|last| {
+                    let elapsed = now.saturating_duration_since(last);
+                    (elapsed < MIN_TICK_INTERVAL).then(|| MIN_TICK_INTERVAL - elapsed)
+                });
+                let poll_due = poll.load(Ordering::Acquire)
+                    && last_poll.is_none_or(|last| last.elapsed() >= RECONNECT_POLL_INTERVAL);
+                if (pending || poll_due) && cooldown.is_none() {
+                    if poll_due {
+                        last_poll = Some(now);
+                    }
+                    pending = false;
+                    last_tick = Some(now);
+                    if sender.unbounded_send(Message::Tick).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // Wait for a notification or the next check. During the cooldown a notification
+                // stays pending and is coalesced into the next allowed tick.
+                let timeout = match cooldown {
+                    Some(remaining) => remaining.min(TICK_INTERVAL),
+                    None => TICK_INTERVAL,
+                };
+                let timeout = if timeout.is_zero() {
+                    Duration::from_millis(1)
+                } else {
+                    timeout
+                };
+                let woke = wake.wait_timeout(timeout);
                 // The subscription owning the receiver may be dropped while idle; exit promptly
                 // instead of waking up every tick forever.
                 if sender.is_closed() {
                     break;
                 }
-                let poll_due = poll.load(Ordering::Acquire)
-                    && last_poll.is_none_or(|last| last.elapsed() >= RECONNECT_POLL_INTERVAL);
-                if !woke && !poll_due {
-                    continue;
-                }
-                if poll_due {
-                    last_poll = Some(Instant::now());
-                }
-                if sender.unbounded_send(Message::Tick).is_err() {
-                    break;
+                if woke {
+                    pending = true;
                 }
             }
         });
     receiver
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleScrollKey {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+fn console_scroll_key(event: &iced::keyboard::Event) -> Option<ConsoleScrollKey> {
+    let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return None;
+    };
+    if !modifiers.shift() || modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    use iced::keyboard::key::Named;
+    match key.as_ref() {
+        iced::keyboard::Key::Named(Named::PageUp) => Some(ConsoleScrollKey::PageUp),
+        iced::keyboard::Key::Named(Named::PageDown) => Some(ConsoleScrollKey::PageDown),
+        iced::keyboard::Key::Named(Named::Home) => Some(ConsoleScrollKey::Top),
+        iced::keyboard::Key::Named(Named::End) => Some(ConsoleScrollKey::Bottom),
+        _ => None,
+    }
+}
+
+fn paste_shortcut(event: &iced::keyboard::Event) -> bool {
+    let iced::keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    if !modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return false;
+    }
+    let is_v = |key: &iced::keyboard::Key| matches!(key, iced::keyboard::Key::Character(character) if character.eq_ignore_ascii_case("v"));
+    let physical_v = matches!(
+        physical_key,
+        iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyV)
+    );
+    physical_v || is_v(key) || is_v(modified_key)
 }
 
 fn raw_shortcut(event: &iced::keyboard::Event) -> Option<Action> {
@@ -4045,6 +4412,389 @@ mod tests {
             "tick must be delivered promptly after notify: {:?}",
             notified.elapsed()
         );
+    }
+
+    #[test]
+    fn tick_stream_coalesces_notify_bursts_into_bounded_ticks() {
+        let key = TickKey {
+            wake: Arc::new(Wake::new()),
+            poll: Arc::new(AtomicBool::new(false)),
+        };
+        let wake = Arc::clone(&key.wake);
+        let mut receiver = tick_stream(&key);
+
+        // First tick after idle is delivered immediately.
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        wake.notify();
+        let mut ticks = 0usize;
+        let first_deadline = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < first_deadline {
+            if receiver.try_recv().is_ok() {
+                ticks += 1;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ticks, 1, "first tick after idle must be delivered promptly");
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "first tick took {:?}",
+            started.elapsed()
+        );
+
+        // A burst of notifications spanning ~60 ms coalesces into ticks at most once per
+        // MIN_TICK_INTERVAL instead of one tick per notify.
+        let burst_start = Instant::now();
+        while burst_start.elapsed() < Duration::from_millis(60) {
+            wake.notify();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let drain_deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < drain_deadline {
+            while receiver.try_recv().is_ok() {
+                ticks += 1;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            (1..=4).contains(&ticks),
+            "burst must coalesce to a bounded number of ticks, got {ticks}"
+        );
+
+        // Once the burst is over and the pending tick was drained, the stream stays quiet.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            receiver.try_recv().is_err(),
+            "tick_stream must stay quiet after the burst is drained"
+        );
+    }
+
+    fn key_v_event(modifiers: iced::keyboard::Modifiers) -> iced::keyboard::Event {
+        let key = iced::keyboard::Key::Character("v".into());
+        iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyV),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: Some("v".into()),
+            repeat: false,
+        }
+    }
+
+    fn cyrillic_key_v_event(modifiers: iced::keyboard::Modifiers) -> iced::keyboard::Event {
+        let key = iced::keyboard::Key::Character("м".into());
+        iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyV),
+            location: iced::keyboard::Location::Standard,
+            modifiers,
+            text: Some("м".into()),
+            repeat: false,
+        }
+    }
+
+    fn scrolled_console(rows: u16, offset: usize) -> ConsolePane {
+        let mut console = ConsolePane::new(20, rows);
+        let mut output = String::new();
+        for index in 0..20 {
+            output.push_str(&format!("line-{index:02}\r\n"));
+        }
+        console.attach_replay(1, output.as_bytes(), 20, rows);
+        console.scroll_up(offset);
+        assert_eq!(console.scrollback_offset(), offset);
+        console
+    }
+
+    #[test]
+    fn paste_shortcut_detects_ctrl_v_and_ctrl_shift_v_only() {
+        use iced::keyboard::Modifiers;
+        assert!(paste_shortcut(&key_v_event(Modifiers::CTRL)));
+        assert!(paste_shortcut(&key_v_event(
+            Modifiers::CTRL | Modifiers::SHIFT
+        )));
+        assert!(!paste_shortcut(&key_v_event(Modifiers::empty())));
+        assert!(!paste_shortcut(&key_v_event(Modifiers::SHIFT)));
+        assert!(!paste_shortcut(&key_v_event(
+            Modifiers::CTRL | Modifiers::ALT
+        )));
+        assert!(!paste_shortcut(&key_v_event(
+            Modifiers::CTRL | Modifiers::LOGO
+        )));
+
+        // Russian layout reports Key::Character("м") with physical Code::KeyV.
+        assert!(paste_shortcut(&cyrillic_key_v_event(Modifiers::CTRL)));
+        assert!(paste_shortcut(&cyrillic_key_v_event(
+            Modifiers::CTRL | Modifiers::SHIFT
+        )));
+        assert!(!paste_shortcut(&cyrillic_key_v_event(Modifiers::empty())));
+        assert!(!paste_shortcut(&cyrillic_key_v_event(
+            Modifiers::CTRL | Modifiers::ALT
+        )));
+    }
+
+    #[test]
+    fn clipboard_image_on_terminal_page_appends_path_and_ignores_text() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        let project = tempfile::tempdir().expect("project tempdir");
+        app.selected_project = Some(project.path().to_path_buf());
+        let _ = app.update(Message::OpenTerminal);
+        let _ = app.update(Message::TerminalOpenTab);
+        let tab_id = app.terminal_tabs.active().expect("active terminal tab");
+        let target = PasteTarget::Terminal { tab_id };
+        app.terminal_input = "echo hi".to_owned();
+
+        app.apply_clipboard_content(&target, ClipboardContent::Text("from-clipboard".to_owned()));
+        assert_eq!(app.terminal_input(), "echo hi");
+
+        app.apply_clipboard_content(
+            &target,
+            ClipboardContent::Image(PathBuf::from("/tmp/hive-paste-20261228-120000-1.png")),
+        );
+        assert_eq!(
+            app.terminal_input(),
+            "echo hi /tmp/hive-paste-20261228-120000-1.png "
+        );
+
+        // An existing trailing space is not duplicated.
+        app.terminal_input = "echo hi ".to_owned();
+        app.apply_clipboard_content(
+            &target,
+            ClipboardContent::Image(PathBuf::from("/tmp/hive-paste-20261228-120000-2.png")),
+        );
+        assert_eq!(
+            app.terminal_input(),
+            "echo hi /tmp/hive-paste-20261228-120000-2.png "
+        );
+
+        app.apply_clipboard_content(&target, ClipboardContent::Empty);
+        assert_eq!(
+            app.terminal_input(),
+            "echo hi /tmp/hive-paste-20261228-120000-2.png "
+        );
+    }
+
+    #[test]
+    fn clipboard_errors_are_reported_via_i18n_without_contents() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        let target = PasteTarget::Console {
+            session_id: "none".to_owned(),
+        };
+        let send = |app: &App, result: ClipboardReadResult| {
+            app.clipboard_tx
+                .send(result)
+                .expect("send clipboard result");
+        };
+
+        send(
+            &app,
+            ClipboardReadResult {
+                target: target.clone(),
+                result: Err(ClipboardError::Unavailable),
+            },
+        );
+        app.drain_clipboard_results();
+        assert_eq!(app.status(), Some(i18n::clipboard_unavailable()));
+        assert!(app.error_details().is_none());
+
+        send(
+            &app,
+            ClipboardReadResult {
+                target: target.clone(),
+                result: Err(ClipboardError::Timeout),
+            },
+        );
+        app.drain_clipboard_results();
+        assert_eq!(app.status(), Some(i18n::clipboard_timeout()));
+
+        send(
+            &app,
+            ClipboardReadResult {
+                target: target.clone(),
+                result: Err(ClipboardError::Failed),
+            },
+        );
+        app.drain_clipboard_results();
+        assert_eq!(app.status(), Some(i18n::clipboard_failed()));
+
+        send(
+            &app,
+            ClipboardReadResult {
+                target,
+                result: Ok(ClipboardContent::Empty),
+            },
+        );
+        app.drain_clipboard_results();
+        assert_eq!(app.status(), Some(i18n::clipboard_failed()));
+    }
+
+    #[test]
+    fn console_paste_resets_scrollback_to_live_screen() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let session_id = app
+            .session_tabs
+            .active()
+            .expect("active session")
+            .to_owned();
+        app.session_panes
+            .get_mut(&session_id)
+            .expect("session pane")
+            .console = Some(scrolled_console(5, 2));
+        let target = app.clipboard_paste_target().expect("paste target");
+        assert_eq!(
+            target,
+            PasteTarget::Console {
+                session_id: session_id.clone()
+            }
+        );
+
+        app.apply_clipboard_content(&target, ClipboardContent::Text("pasted text".to_owned()));
+        assert_eq!(
+            app.session_console(&session_id)
+                .expect("console")
+                .scrollback_offset(),
+            0
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_target_is_fixed_at_press_and_drops_stale_page_or_session() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let session_id = app
+            .session_tabs
+            .active()
+            .expect("active session")
+            .to_owned();
+        app.session_panes
+            .get_mut(&session_id)
+            .expect("session pane")
+            .console = Some(scrolled_console(5, 2));
+        let target = app.clipboard_paste_target().expect("paste target");
+
+        // Navigating away while the clipboard read is in flight must not paste into the
+        // newly opened page (and must not reset or feed the old console).
+        let _ = app.update(Message::OpenTerminal);
+        app.clipboard_tx
+            .send(ClipboardReadResult {
+                target,
+                result: Ok(ClipboardContent::Text("late paste".to_owned())),
+            })
+            .expect("send clipboard result");
+        app.drain_clipboard_results();
+        assert_eq!(
+            app.session_console(&session_id)
+                .expect("console")
+                .scrollback_offset(),
+            2
+        );
+        assert_eq!(app.terminal_input(), "");
+
+        // Switching to another session tab during the read drops the result for the old one.
+        let mut app = App::local(Config::default());
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let first = app.session_tabs.active().expect("first session").to_owned();
+        app.session_panes
+            .get_mut(&first)
+            .expect("first pane")
+            .console = Some(scrolled_console(5, 2));
+        let stale_target = app.clipboard_paste_target().expect("paste target");
+        let _ = app.update(Message::NewSession);
+        let second = app
+            .session_tabs
+            .active()
+            .expect("second session")
+            .to_owned();
+        assert_ne!(first, second);
+        app.session_panes
+            .get_mut(&second)
+            .expect("second pane")
+            .console = Some(scrolled_console(5, 3));
+        app.clipboard_tx
+            .send(ClipboardReadResult {
+                target: stale_target,
+                result: Ok(ClipboardContent::Text("wrong session".to_owned())),
+            })
+            .expect("send clipboard result");
+        app.drain_clipboard_results();
+        assert_eq!(
+            app.session_console(&first)
+                .expect("first console")
+                .scrollback_offset(),
+            2
+        );
+        assert_eq!(
+            app.session_console(&second)
+                .expect("second console")
+                .scrollback_offset(),
+            3
+        );
+    }
+
+    #[test]
+    fn clipboard_paste_target_drops_detached_console_and_switched_terminal_tab() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let session_id = app
+            .session_tabs
+            .active()
+            .expect("active session")
+            .to_owned();
+        app.session_panes
+            .get_mut(&session_id)
+            .expect("session pane")
+            .console = Some(scrolled_console(5, 2));
+        let target = app.clipboard_paste_target().expect("paste target");
+        app.session_console_mut(&session_id)
+            .expect("console")
+            .detach();
+        app.apply_clipboard_content(&target, ClipboardContent::Text("detached".to_owned()));
+        assert_eq!(
+            app.session_console(&session_id)
+                .expect("console")
+                .scrollback_offset(),
+            2
+        );
+
+        // Terminal target is bound to the active terminal tab, not just the Terminal page.
+        let mut app = App::local(Config::default());
+        let project = tempfile::tempdir().expect("project tempdir");
+        app.selected_project = Some(project.path().to_path_buf());
+        let _ = app.update(Message::OpenTerminal);
+        let _ = app.update(Message::TerminalOpenTab);
+        let first_tab = app.terminal_tabs.active().expect("first tab");
+        let target = app.clipboard_paste_target().expect("terminal target");
+        assert_eq!(target, PasteTarget::Terminal { tab_id: first_tab });
+        let _ = app.update(Message::TerminalOpenTab);
+        let second_tab = app.terminal_tabs.active().expect("second tab");
+        assert_ne!(first_tab, second_tab);
+        app.apply_clipboard_content(
+            &target,
+            ClipboardContent::Image(PathBuf::from("/tmp/hive-paste-1.png")),
+        );
+        assert_eq!(app.terminal_input(), "");
+        app.apply_clipboard_content(
+            &PasteTarget::Terminal { tab_id: second_tab },
+            ClipboardContent::Image(PathBuf::from("/tmp/hive-paste-1.png")),
+        );
+        assert_eq!(app.terminal_input(), "/tmp/hive-paste-1.png ");
     }
 
     #[test]

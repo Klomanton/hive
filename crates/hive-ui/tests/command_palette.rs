@@ -600,7 +600,7 @@ fn ctrl_slash_toggles_shortcuts_overlay_and_escape_closes_it() {
     let shortcuts_nodes = render_nodes(views::shortcuts::view());
     assert!(
         shortcuts_nodes > 5,
-        "shortcuts overlay view must render header, seven rows and footer"
+        "shortcuts overlay view must render header, shortcut rows and footer"
     );
 
     let _ = app.update(ctrl_char("/", Code::Slash));

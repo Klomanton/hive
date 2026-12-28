@@ -4,7 +4,7 @@
 use hive_core::SessionState;
 use hive_ui::console::{
     encode_key, grid_size, ConsolePane, CELL_HEIGHT, CELL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COLS,
-    MIN_ROWS,
+    MIN_ROWS, SCROLLBACK_LINES,
 };
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
@@ -246,4 +246,177 @@ fn grid_size_uses_cell_metrics_and_clamps() {
     assert_eq!(grid_size(CELL_WIDTH * 80.0, CELL_HEIGHT * 24.0), (80, 24));
     assert_eq!(grid_size(CELL_WIDTH * 80.5, CELL_HEIGHT * 24.9), (80, 24));
     assert_eq!(grid_size(160.0, 170.0), (20, 10));
+}
+
+fn filled_console(rows: u16, lines: usize) -> ConsolePane {
+    let mut pane = ConsolePane::new(20, rows);
+    let mut output = String::new();
+    for index in 0..lines {
+        output.push_str(&format!("line-{index:03}\r\n"));
+    }
+    pane.attach_replay(1, output.as_bytes(), 20, rows);
+    pane
+}
+
+#[test]
+fn scrollback_moves_through_history_and_clamps() {
+    let mut pane = filled_console(5, 20);
+    let live = pane.screen_text();
+    let history = pane.screen().scrollback_len();
+    assert!(history > 0, "expected scrollback history");
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    pane.scroll_up(2);
+    assert_eq!(pane.scrollback_offset(), 2);
+    let scrolled = pane.screen_text();
+    assert_ne!(scrolled, live);
+    assert!(scrolled.contains("line-"));
+
+    pane.scroll_down(1);
+    assert_eq!(pane.scrollback_offset(), 1);
+    pane.scroll_down(99);
+    assert_eq!(pane.scrollback_offset(), 0);
+    assert_eq!(pane.screen_text(), live);
+
+    // Clamp at the oldest history line.
+    pane.scroll_up(usize::MAX);
+    assert_eq!(pane.scrollback_offset(), history);
+    pane.scroll_up(5);
+    assert_eq!(pane.scrollback_offset(), history);
+
+    pane.scroll_to_bottom();
+    assert_eq!(pane.scrollback_offset(), 0);
+    pane.scroll_to_top();
+    assert_eq!(pane.scrollback_offset(), history);
+
+    pane.scroll_to_bottom();
+    pane.scroll_page_up();
+    assert_eq!(
+        pane.scrollback_offset(),
+        usize::from(pane.rows).min(history)
+    );
+    pane.scroll_page_down();
+    assert_eq!(pane.scrollback_offset(), 0);
+}
+
+#[test]
+fn attach_replay_and_resize_reset_scrollback() {
+    let mut pane = filled_console(5, 20);
+    pane.scroll_up(3);
+    assert_eq!(pane.scrollback_offset(), 3);
+
+    let mut replay = String::new();
+    for index in 0..10 {
+        replay.push_str(&format!("replay-{index:03}\r\n"));
+    }
+    pane.attach_replay(2, replay.as_bytes(), 20, 5);
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    pane.scroll_up(2);
+    assert_eq!(pane.scrollback_offset(), 2);
+    pane.resize(24, 5);
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    // Even a same-size resize resets the scroll position.
+    pane.scroll_up(2);
+    assert_eq!(pane.scrollback_offset(), 2);
+    pane.resize(24, 5);
+    assert_eq!(pane.scrollback_offset(), 0);
+}
+
+#[test]
+fn feed_keeps_scrolled_history_anchored() {
+    let mut pane = filled_console(5, 25);
+    pane.scroll_up(4);
+    let viewed = pane.screen_text();
+    let offset_before = pane.scrollback_offset();
+    let len_before = pane.screen().scrollback_len();
+    assert!(offset_before > 0);
+
+    assert!(pane.feed(2, b"new output line\r\n"));
+    let len_after = pane.screen().scrollback_len();
+    assert!(len_after > len_before);
+    assert_eq!(
+        pane.scrollback_offset(),
+        offset_before + (len_after - len_before)
+    );
+    assert_eq!(pane.screen_text(), viewed);
+
+    // While at the live bottom, new output keeps the view at offset zero.
+    pane.scroll_to_bottom();
+    assert!(pane.feed(3, b"another line\r\n"));
+    assert_eq!(pane.scrollback_offset(), 0);
+    assert!(pane.screen_text().contains("another line"));
+}
+
+#[test]
+fn scrollback_is_capped_at_configured_capacity() {
+    let mut pane = ConsolePane::new(10, 3);
+    let mut output = String::new();
+    for index in 0..(SCROLLBACK_LINES + 50) {
+        output.push_str(&format!("{index}\r\n"));
+    }
+    pane.attach_replay(1, output.as_bytes(), 10, 3);
+    assert_eq!(pane.screen().scrollback_capacity(), SCROLLBACK_LINES);
+    assert_eq!(pane.screen().scrollback_len(), SCROLLBACK_LINES);
+}
+
+#[test]
+fn feed_keeps_history_anchored_when_scrollback_is_at_capacity() {
+    let mut pane = filled_console(5, SCROLLBACK_LINES + 25);
+    assert_eq!(pane.screen().scrollback_len(), SCROLLBACK_LINES);
+    pane.scroll_up(4);
+    let offset_before = pane.scrollback_offset();
+    let viewed = pane.screen_text();
+    let top_before = viewed.lines().next().map(str::to_owned);
+    assert!(offset_before > 0);
+    assert!(top_before.is_some());
+
+    // At full capacity the scrollback length does not grow, but new output still pushes one
+    // history row out; the viewed content must stay anchored instead of drifting by a line.
+    assert!(pane.feed(2, b"new output line\r\n"));
+    assert_eq!(pane.screen().scrollback_len(), SCROLLBACK_LINES);
+    assert_eq!(pane.scrollback_offset(), offset_before + 1);
+    assert_eq!(pane.screen_text(), viewed);
+    assert_eq!(
+        pane.screen_text().lines().next().map(str::to_owned),
+        top_before
+    );
+
+    // Multiple lines in one chunk shift the anchor by the same count.
+    assert!(pane.feed(3, b"two\r\nmore\r\n"));
+    assert_eq!(pane.screen().scrollback_len(), SCROLLBACK_LINES);
+    assert_eq!(pane.scrollback_offset(), offset_before + 3);
+    assert_eq!(pane.screen_text(), viewed);
+}
+
+#[test]
+fn alternate_screen_disables_scrollback() {
+    let mut pane = filled_console(5, 20);
+    assert!(pane.screen().scrollback_len() > 0);
+    pane.scroll_up(2);
+    assert_eq!(pane.scrollback_offset(), 2);
+
+    assert!(pane.feed(2, b"\x1b[?1049h"));
+    assert!(pane.screen().alternate_screen());
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    pane.scroll_up(5);
+    assert_eq!(pane.scrollback_offset(), 0);
+    pane.scroll_page_up();
+    assert_eq!(pane.scrollback_offset(), 0);
+    pane.scroll_to_top();
+    assert_eq!(pane.scrollback_offset(), 0);
+    pane.scroll_to_bottom();
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    assert!(pane.feed(3, b"alt line\r\n"));
+    assert_eq!(pane.scrollback_offset(), 0);
+
+    assert!(pane.feed(4, b"\x1b[?1049l"));
+    assert!(!pane.screen().alternate_screen());
+    assert_eq!(pane.scrollback_offset(), 0);
+    // Normal history remains scrollable after leaving the alternate screen.
+    pane.scroll_up(1);
+    assert_eq!(pane.scrollback_offset(), 1);
 }

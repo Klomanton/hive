@@ -3,6 +3,7 @@
 pub mod action_dialog;
 pub mod app;
 pub mod client;
+pub mod clipboard;
 pub mod command_palette;
 pub mod console;
 pub mod folder_picker;

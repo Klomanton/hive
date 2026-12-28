@@ -5,6 +5,44 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-28
+
+### Added
+
+- **Console scrollback**: the agent console keeps 2000 lines of history (`vt100`
+  scrollback). Scroll with the mouse wheel over the console or with `Shift+PageUp` /
+  `Shift+PageDown` (`Shift+Home` / `Shift+End` jump to the top / live screen); while viewing
+  history the cursor is hidden and new output keeps the viewed lines in place, and any console
+  input, `attach_replay` or a resize returns to the live screen. `Shift` scroll shortcuts are
+  never forwarded to the PTY, and scrolling is disabled in the alternate screen.
+- **Paste from the clipboard (text and images)**: `Ctrl+V` and `Ctrl+Shift+V` read the Wayland
+  clipboard through `wl-paste` in a background thread (3 s timeout; `HIVE_WL_PASTE` overrides
+  the binary). Text is forwarded to the console PTY (wrapped in bracketed paste when the
+  terminal enabled that mode, with embedded `\x1b[201~` stripped so pasted text cannot close
+  bracketed paste early); images (any `image/*`, PNG preferred, saved with a `.png`, `.jpg`,
+  `.webp`, `.gif`, `.bmp` or `.tiff` extension) are written to a private `0600` file
+  `/tmp/hive-paste-<YYYYMMDD-HHMMSS>-<pid>.<ext>` and the file path plus a space is inserted
+  into the console instead. On the Terminal page an image appends its path (space-separated
+  from existing input) to the input field. An empty clipboard (including `wl-paste`'s
+  "Nothing is copied") is a silent no-op; errors (missing `wl-paste`, timeout, read failure)
+  show a localized status line without leaking clipboard contents.
+- Keyboard shortcuts overlay: added rows for console scrolling (`Shift+PageUp`/`Shift+PageDown`)
+  and paste (`Ctrl+V`), localized in English and Russian.
+
+### Fixed
+
+- **GUI CPU usage**: three fixes bring idle/streaming CPU down from ~64 % of a core with three
+  sessions:
+  - the vendored `iced_tiny_skia` text `Pipeline` now owns a `cosmic_text::SwashCache` and
+    reuses it across draws instead of allocating a new cache for every text run (~120 µs each;
+    100×40 console frame in the release `draw_bench` is about 6–11 ms/frame depending on the
+    style mix, down from 27.9 ms in the initial synthetic measurement);
+  - `session.output` of inactive sessions is dropped in the daemon event reader without
+    queueing or waking the UI, and inactive consoles detach and replay the daemon ring on
+    switch;
+  - UI ticks from daemon notifications are coalesced to at most one per 33 ms (the first tick
+    after idle still fires immediately).
+
 ## [0.3.1] - 2026-12-28
 
 ### Fixed
@@ -203,6 +241,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.3.2]: https://github.com/Klomanton/hive/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Klomanton/hive/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Klomanton/hive/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Klomanton/hive/releases/tag/v0.2.0

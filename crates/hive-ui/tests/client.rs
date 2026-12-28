@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,177 @@ fn wait_for_output(
         }
     }
     false
+}
+
+fn wait_for_wake(wake: &Wake, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if wake.wait_timeout(Duration::from_millis(20)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_for_live_session(client: &mut DaemonClient, session_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = client
+            .sessions_terminal(session_id, Some(80), Some(24))
+            .expect("terminal snapshot");
+        if snapshot.alive {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session {session_id} did not become alive before timeout: {snapshot:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn hidden_session_output_does_not_wake_or_queue_and_active_switch_works() {
+    let (_env, socket_path, handle) = start_daemon();
+    let mut client = DaemonClient::connect(&socket_path).expect("connect and hello");
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+
+    let session_a = client
+        .sessions_create(
+            project_dir.path(),
+            Some("active test"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create session a")
+        .id
+        .as_str()
+        .to_owned();
+    let session_b = client
+        .sessions_create(
+            project_dir.path(),
+            Some("hidden test"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create session b")
+        .id
+        .as_str()
+        .to_owned();
+    wait_for_live_session(&mut client, &session_a);
+    wait_for_live_session(&mut client, &session_b);
+
+    // Let any startup state events settle before taking the subscription baseline.
+    std::thread::sleep(Duration::from_millis(100));
+    let seq = client
+        .state_snapshot()
+        .expect("state snapshot")
+        .get("seq")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let active = Arc::new(Mutex::new(Some(session_a.clone())));
+    let wake = Arc::new(Wake::new());
+    let subscription = client
+        .subscribe_with_wake_and_active(Some(seq), Arc::clone(&wake), Arc::clone(&active))
+        .expect("subscribe with active filter");
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer connect");
+    let observer_seq = observer
+        .state_snapshot()
+        .expect("observer snapshot")
+        .get("seq")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let observer_subscription = observer
+        .subscribe(Some(observer_seq))
+        .expect("observer subscribe");
+    while wake.wait_timeout(Duration::from_millis(10)) {}
+
+    // Hidden session B produces output: it must neither wake the UI nor enter the channel.
+    client
+        .sessions_input(&session_b, b"echo:hidden-b\r")
+        .expect("input to hidden session");
+    assert!(
+        wait_for_output(&observer_subscription, "hidden-b", Duration::from_secs(10)),
+        "hidden session output was not produced by the daemon"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !wake.wait_timeout(Duration::from_millis(250)),
+        "output of the inactive session must not set the UI wake flag"
+    );
+    assert!(
+        matches!(
+            subscription.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "output of the inactive session must not be queued in the channel"
+    );
+
+    // Active session A output wakes and is delivered.
+    client
+        .sessions_input(&session_a, b"echo:visible-a\r")
+        .expect("input to active session");
+    assert!(
+        wait_for_wake(&wake, Duration::from_secs(5)),
+        "output of the active session must wake the UI"
+    );
+    assert!(
+        wait_for_output(&subscription, "visible-a", Duration::from_secs(10)),
+        "output of the active session must be delivered"
+    );
+    while subscription.try_recv().is_ok() {}
+    while wake.wait_timeout(Duration::from_millis(10)) {}
+
+    // Switching the shared active handle makes B live and A hidden without resubscribing.
+    *active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_b.clone());
+    // Output of A that was produced before the switch was legitimately queued; drain it so the
+    // assertion below only observes output produced after the handle changed.
+    while subscription.try_recv().is_ok() {}
+    while wake.wait_timeout(Duration::from_millis(10)) {}
+    client
+        .sessions_input(&session_a, b"echo:hidden-a\r")
+        .expect("input to now-hidden session");
+    assert!(
+        wait_for_output(&observer_subscription, "hidden-a", Duration::from_secs(10)),
+        "output of the now-hidden session was not produced by the daemon"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !wake.wait_timeout(Duration::from_millis(250)),
+        "output of the previously active session must not wake after the switch"
+    );
+    assert!(
+        matches!(
+            subscription.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "output of the previously active session must not be queued after the switch"
+    );
+
+    client
+        .sessions_input(&session_b, b"echo:visible-b\r")
+        .expect("input to newly active session");
+    assert!(
+        wait_for_wake(&wake, Duration::from_secs(5)),
+        "output of the newly active session must wake the UI"
+    );
+    assert!(
+        wait_for_output(&subscription, "visible-b", Duration::from_secs(10)),
+        "output of the newly active session must be delivered"
+    );
+
+    drop(observer_subscription);
+    drop(subscription);
+    let _ = client.request("daemon.shutdown", serde_json::json!({}));
+    let result = handle.join().expect("daemon thread panicked");
+    assert!(result.is_ok(), "daemon exited with error: {result:?}");
 }
 
 #[test]

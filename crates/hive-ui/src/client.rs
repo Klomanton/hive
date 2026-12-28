@@ -571,7 +571,7 @@ impl DaemonClient {
     /// The subscription uses its own connection, so the synchronous request methods of this
     /// client stay usable while events are consumed from the returned [`EventSubscription`].
     pub fn subscribe(&mut self, since: Option<u64>) -> Result<EventSubscription, ClientError> {
-        self.subscribe_inner(since, None)
+        self.subscribe_inner(since, None, None)
     }
 
     /// Subscribes to daemon events and notifies `wake` whenever a `ClientEvent` is queued.
@@ -583,13 +583,29 @@ impl DaemonClient {
         since: Option<u64>,
         wake: Arc<Wake>,
     ) -> Result<EventSubscription, ClientError> {
-        self.subscribe_inner(since, Some(wake))
+        self.subscribe_inner(since, Some(wake), None)
+    }
+
+    /// Subscribes to daemon events and notifies `wake` for events relevant to the active console.
+    ///
+    /// `session.output` events of any other session (or of all sessions while
+    /// `active_console` holds `None`) are dropped before they enter the channel and do not wake
+    /// the UI tick thread. Non-output events are always queued and notify `wake`. The shared
+    /// handle can be updated without resubscribing, so switching tabs never loses events.
+    pub fn subscribe_with_wake_and_active(
+        &mut self,
+        since: Option<u64>,
+        wake: Arc<Wake>,
+        active_console: Arc<Mutex<Option<String>>>,
+    ) -> Result<EventSubscription, ClientError> {
+        self.subscribe_inner(since, Some(wake), Some(active_console))
     }
 
     fn subscribe_inner(
         &mut self,
         since: Option<u64>,
         wake: Option<Arc<Wake>>,
+        active_console: Option<Arc<Mutex<Option<String>>>>,
     ) -> Result<EventSubscription, ClientError> {
         let mut conn = Connection::connect(&self.socket)?;
         conn.hello()?;
@@ -611,7 +627,9 @@ impl DaemonClient {
         };
         let handle = thread::Builder::new()
             .name("hive-ui-events".to_owned())
-            .spawn(move || event_reader_loop(reader, sender, thread_stop, guard, wake))
+            .spawn(move || {
+                event_reader_loop(reader, sender, thread_stop, guard, wake, active_console)
+            })
             .map_err(ClientError::Io)?;
         Ok(EventSubscription {
             receiver,
@@ -632,6 +650,7 @@ fn event_reader_loop(
     stop: Arc<AtomicBool>,
     mut guard: SeqGuard,
     wake: Option<Arc<Wake>>,
+    active_console: Option<Arc<Mutex<Option<String>>>>,
 ) {
     let notify = |wake: &Option<Arc<Wake>>| {
         if let Some(wake) = wake {
@@ -678,10 +697,40 @@ fn event_reader_loop(
                 return;
             }
         }
+        if is_hidden_session_output(&event, active_console.as_ref()) {
+            continue;
+        }
         if sender.send(ClientEvent::SessionEvent { event }).is_err() {
             return;
         }
         notify(&wake);
+    }
+}
+
+/// Returns true when `event` is console output of a session that is not the active console.
+///
+/// Hidden output is dropped inside the reader thread: queueing it would grow the channel
+/// without bound while the UI is not draining it, and notifying `Wake` would schedule a full
+/// window redraw for a session the user cannot see.
+fn is_hidden_session_output(
+    event: &Event,
+    active_console: Option<&Arc<Mutex<Option<String>>>>,
+) -> bool {
+    if event.event != hive_ipc::event_names::SESSION_OUTPUT {
+        return false;
+    }
+    let Some(active_console) = active_console else {
+        return false;
+    };
+    let active = active_console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match active {
+        Some(active) => {
+            event.data.get("session_id").and_then(Value::as_str) != Some(active.as_str())
+        }
+        None => true,
     }
 }
 

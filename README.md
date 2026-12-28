@@ -4,7 +4,7 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.3.1), console-only sessions.** M0–M6 (T1–T24 and
+**Status: v1.0 complete and released (version 0.3.2), console-only sessions.** M0–M6 (T1–T24 and
 T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
 (`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
 supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and
@@ -40,6 +40,18 @@ The M2 GUI (Iced 0.14) provides:
   terminal profile; keyboard input is encoded and forwarded to the PTY (Enter submits, while
   Ctrl+Enter / Shift+Enter insert a newline) and window resizes update
   the terminal grid; close uses `kill_process: true`;
+- console controls: 2000 lines of scrollback, scrolled with the mouse wheel over the console or
+  with `Shift+PageUp` / `Shift+PageDown` (`Shift+Home` / `Shift+End` jump to the oldest line /
+  back to the live screen). While history is being viewed the cursor is hidden and incoming
+  output keeps the viewed lines in place; any console input, a re-attach or a resize returns to
+  the live screen, and scrolling is off in the alternate screen. `Ctrl+V` / `Ctrl+Shift+V`
+  pastes the Wayland clipboard: plain text goes into the PTY (bracketed paste when the
+  application enabled it), and a clipboard image (any `image/*`, PNG preferred: png,jpg,webp,gif,
+  bmp,tiff) is saved to a private `0600` file
+  `/tmp/hive-paste-<date>-<time>-<pid>.{png,jpg,webp,gif,bmp,tiff}` whose path (plus a space) is
+  inserted into the console, so pi receives it as a file path; on the Terminal page an image
+  appends its path (space-separated from existing input) to the input field. An empty clipboard
+  does nothing, and clipboard errors (missing `wl-paste`, timeout) appear in the status line;
 - empty states for no projects and no sessions, and a pi-missing banner when the configured
   binary cannot be found;
 - history page with search and project/state filters and resume of closed sessions (resuming
@@ -169,6 +181,9 @@ Requirements:
 - `pi` available in `PATH` with its agent directory at `~/.pi/agent` (the daemon spawns an
   interactive `pi` TUI in a PTY for each session; configure model/thinking/preset and extra flags
   through `[general]` and `[pi].extra_args`);
+- `wl-clipboard` (`wl-paste`) for pasting text and images from the Wayland clipboard into the
+  console (`Ctrl+V` / `Ctrl+Shift+V`); without it everything else still works, but paste reports
+  "clipboard is unavailable" in the status line;
 - optional: [Omarchy](https://omarchy.org/) for the bar widget (`omarchy bar put`) — the GUI works
   without it.
 
@@ -319,7 +334,10 @@ v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1
   removed with the native chat/RPC path in ADR 0014); quota-error badges appear only when the
   quota log has entries.
 - **Attachments and images are handled inside pi's TUI.** hive has no native chat renderer, so
-  image and file attachments are not displayed by hive itself.
+  image and file attachments are not displayed by hive itself; a clipboard image can be pasted
+  as a `/tmp/hive-paste-*` file path (see console controls) and pi then reads that path. Pasted
+  image files stay in `/tmp` until cleaned up by the system, and the shell tab's input field
+  receives images only (text is pasted by the widget itself).
 - **No worktree or git branch support in v1.** Agents work in the project's current working
   directory; per-task worktrees are planned for v1.1.
 - **Nexus and Trello modules are not shipped in v1.0** (planned for v1.1). Only the demo module
@@ -352,7 +370,8 @@ cargo build --workspace
 cargo test --workspace              # green test suite
 scripts/test-foundation.sh          # fmt + clippy + tests, as in CI
 scripts/test-spec.sh                # per-task ignored-skeleton summary: 0/0 for all tasks
-cargo test --workspace -- --ignored # same check directly (no ignored tests in v1.0)
+cargo test --workspace -- --ignored # runs the manual draw_bench perf benchmark (no ignored skeletons)
+cargo test -p hive-ui --test draw_bench --release -- --ignored --nocapture  # ~6–11 ms/frame console bench
 ```
 
 Standalone acceptance/debug scripts (see [docs/testing.md](docs/testing.md) for details):

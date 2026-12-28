@@ -1,7 +1,7 @@
 //! Canvas rendering of a [`ConsolePane`]'s `vt100` screen in the Orca terminal palette.
 
 use iced::widget::{canvas, container};
-use iced::{font, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{font, mouse, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 use vt100::Color as VtColor;
 
 use crate::app::Message;
@@ -170,12 +170,55 @@ fn terminal_text(_theme: &Theme) -> iced::widget::text::Style {
     }
 }
 
+/// Converts a wheel scroll delta into terminal history lines.
+///
+/// Positive values scroll toward older output (up), negative toward the live screen (down).
+pub fn wheel_scroll_lines(delta: mouse::ScrollDelta) -> i32 {
+    let lines = match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y.round(),
+        mouse::ScrollDelta::Pixels { y, .. } => {
+            let lines = (y / CELL_HEIGHT).round();
+            if lines == 0.0 && y != 0.0 {
+                // Touchpads emit small pixel deltas that would round to zero forever; keep
+                // scrolling at least one line in the wheel direction.
+                y.signum()
+            } else {
+                lines
+            }
+        }
+    };
+    lines as i32
+}
+
+/// Cursor cell to highlight, or `None` when hidden or while viewing history.
+pub fn cursor_cell(pane: &ConsolePane) -> Option<(u16, u16)> {
+    (pane.scrollback_offset() == 0 && pane.cursor_visible()).then(|| pane.cursor_position())
+}
+
 struct ConsoleProgram<'a> {
     pane: &'a ConsolePane,
 }
 
 impl canvas::Program<Message> for ConsoleProgram<'_> {
     type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        cursor.position_over(bounds)?;
+        let canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) = event else {
+            return None;
+        };
+        let lines = wheel_scroll_lines(*delta);
+        if lines == 0 {
+            return None;
+        }
+        Some(canvas::Action::publish(Message::ConsoleScroll(lines)))
+    }
 
     fn draw(
         &self,
@@ -194,10 +237,7 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
         let screen = self.pane.screen();
         let cols = self.pane.cols;
         let rows = self.pane.rows;
-        let cursor = self
-            .pane
-            .cursor_visible()
-            .then(|| self.pane.cursor_position());
+        let cursor = cursor_cell(self.pane);
 
         for row in 0..rows {
             let y = f32::from(row) * CELL_HEIGHT;
@@ -448,6 +488,56 @@ mod tests {
         assert!(runs[2].text.starts_with('B'));
         assert_eq!(runs[2].text.trim_end(), "B");
         assert!(!runs[1].text.contains(' '), "wide run = {:?}", runs[1]);
+    }
+
+    #[test]
+    fn wheel_over_canvas_publishes_console_scroll() {
+        let pane = ConsolePane::new(40, 10);
+        let program = ConsoleProgram { pane: &pane };
+        let mut state = ();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, 170.0));
+        let wheel = |y: f32| {
+            canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+            })
+        };
+
+        let inside = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        let action =
+            canvas::Program::<Message>::update(&program, &mut state, &wheel(3.0), bounds, inside)
+                .expect("wheel over canvas publishes a message");
+        let (message, _, _) = action.into_inner();
+        assert!(matches!(message, Some(Message::ConsoleScroll(3))));
+
+        let pixels = canvas::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: -CELL_HEIGHT * 2.0,
+            },
+        });
+        let action =
+            canvas::Program::<Message>::update(&program, &mut state, &pixels, bounds, inside)
+                .expect("pixel wheel over canvas publishes a message");
+        let (message, _, _) = action.into_inner();
+        assert!(matches!(message, Some(Message::ConsoleScroll(-2))));
+
+        let outside = mouse::Cursor::Available(Point::new(999.0, 999.0));
+        assert!(canvas::Program::<Message>::update(
+            &program,
+            &mut state,
+            &wheel(1.0),
+            bounds,
+            outside,
+        )
+        .is_none());
+        assert!(canvas::Program::<Message>::update(
+            &program,
+            &mut state,
+            &wheel(0.0),
+            bounds,
+            inside,
+        )
+        .is_none());
     }
 
     #[test]

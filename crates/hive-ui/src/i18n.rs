@@ -341,6 +341,12 @@ messages! {
     terminal_pane_unavailable => ("Terminal pane is not available.", "Терминал недоступен.");
     /// Prefix for an error shown when sending input to the terminal fails.
     terminal_input_failed => ("Terminal input failed", "Не удалось отправить ввод в терминал");
+    /// Status line when `wl-paste` is not installed or cannot be spawned.
+    clipboard_unavailable => ("Clipboard is unavailable: wl-paste is not installed", "Буфер обмена недоступен: не установлен wl-paste");
+    /// Status line when reading the clipboard timed out.
+    clipboard_timeout => ("Could not read the clipboard: timeout", "Не удалось прочитать буфер обмена: превышено время ожидания");
+    /// Status line when reading the clipboard failed for another reason.
+    clipboard_failed => ("Could not read the clipboard", "Не удалось прочитать буфер обмена");
     /// Button that navigates to the parent folder in the folder picker.
     folder_up => ("Up", "Вверх");
     /// Empty state when the current folder has no subfolders.
@@ -435,6 +441,10 @@ messages! {
     shortcuts_shortcuts => ("Show keyboard shortcuts", "Показать горячие клавиши");
     /// Shortcuts help row: close the active dialog/overlay.
     shortcuts_close_dialog => ("Close the active dialog", "Закрыть активное окно");
+    /// Shortcuts help row: scroll the console history.
+    shortcuts_scroll_console => ("Scroll the console history", "Прокрутить историю консоли");
+    /// Shortcuts help row: paste text or an image from the clipboard.
+    shortcuts_paste => ("Paste text or an image from the clipboard", "Вставить текст или изображение из буфера");
     /// Footer hint of the keyboard shortcuts help overlay.
     shortcuts_footer => ("Press Esc to close", "Нажмите Esc, чтобы закрыть");
     /// Inline word used in the session header meta line before the preset name.

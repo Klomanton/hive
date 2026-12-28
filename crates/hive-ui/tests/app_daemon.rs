@@ -8,7 +8,7 @@ use hive_ui::app::{
     App, Message, CONTEXT_PANEL_WIDTH, SESSION_HEADER_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT,
     TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, WORKSPACE_CHROME,
 };
-use hive_ui::client::DaemonClient;
+use hive_ui::client::{ClientEvent, DaemonClient, EventSubscription};
 use hive_ui::console;
 use hive_ui::i18n;
 use hive_ui::sessions::StatusBadge;
@@ -110,6 +110,186 @@ fn shutdown_daemon(socket_path: &std::path::Path, handle: JoinHandle<Result<(), 
     let _ = client.request("daemon.shutdown", serde_json::json!({}));
     let result = handle.join().expect("daemon thread panicked");
     assert!(result.is_ok(), "daemon exited with error: {result:?}");
+}
+
+fn wait_for_subscription_output(
+    subscription: &EventSubscription,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match subscription.recv_timeout(Duration::from_millis(200)) {
+            Ok(ClientEvent::SessionEvent { event }) => {
+                if event.event == hive_ipc::event_names::SESSION_OUTPUT {
+                    if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                        if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                            if String::from_utf8_lossy(&bytes).contains(needle) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(ClientEvent::ResyncRequired) => panic!("unexpected resync_required signal"),
+            Ok(ClientEvent::Closed) => panic!("subscription closed before output arrived"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(err) => panic!("subscription channel failed: {err}"),
+        }
+    }
+    false
+}
+
+#[test]
+fn hidden_session_output_does_not_tick_and_is_replayed_on_switch() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_a = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_a).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(
+        attached,
+        "active console did not attach with the banner; status={:?}",
+        app.status()
+    );
+
+    let mut client = DaemonClient::connect(&socket_path).expect("connect to daemon");
+    let session_b = client
+        .sessions_create(
+            &project_path,
+            Some("hidden session"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create second session")
+        .id
+        .as_str()
+        .to_owned();
+    let b_tab_open = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .any(|tab| tab.id == session_b)
+            && app.session_tabs().active() == Some(session_a.as_str())
+    });
+    assert!(
+        b_tab_open,
+        "second session tab did not open while keeping first session active: {:?}, active={:?}",
+        app.session_tabs().tabs(),
+        app.session_tabs().active()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = client
+            .sessions_terminal(&session_b, None, None)
+            .expect("second session snapshot");
+        if snapshot.alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second session did not become alive: {snapshot:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Let startup events settle, then clear any pending wake from them.
+    std::thread::sleep(Duration::from_millis(150));
+    let wake = app.tick_wake_handle();
+    while wake.wait_timeout(Duration::from_millis(10)) {}
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer connect");
+    let observer_seq = observer
+        .state_snapshot()
+        .expect("observer snapshot")
+        .get("seq")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let observer_subscription = observer
+        .subscribe(Some(observer_seq))
+        .expect("observer subscribe");
+
+    // Output of the inactive session B arrives from the daemon, but must not wake the UI.
+    client
+        .sessions_input(&session_b, b"echo:missed-hidden\r")
+        .expect("input to inactive session");
+    assert!(
+        wait_for_subscription_output(
+            &observer_subscription,
+            "missed-hidden",
+            Duration::from_secs(10)
+        ),
+        "inactive session output was not produced"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !wake.wait_timeout(Duration::from_millis(300)),
+        "output of the inactive session must not schedule a UI tick"
+    );
+    assert!(
+        app.session_console(&session_b)
+            .is_none_or(|console| !console.attached),
+        "inactive console must stay detached"
+    );
+    assert!(
+        app.session_console(&session_a)
+            .is_some_and(|console| console.attached),
+        "active console must stay attached"
+    );
+
+    // Switching to B detaches A and re-attaches B from the daemon replay snapshot, which
+    // contains the output missed while B was hidden.
+    let _ = app.update(Message::ActivateTab(session_b.clone()));
+    assert_eq!(app.session_tabs().active(), Some(session_b.as_str()));
+    assert!(
+        app.session_console(&session_a)
+            .is_some_and(|console| !console.attached),
+        "previous active console must be detached after switching"
+    );
+    let replayed = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_b).is_some_and(|console| {
+            console.attached && console.screen_text().contains("echo:missed-hidden")
+        })
+    });
+    assert!(
+        replayed,
+        "console replay after switching must contain the missed output; screen={:?}, status={:?}",
+        app.session_console(&session_b).map(|c| c.screen_text()),
+        app.status()
+    );
+
+    // Switching back to A also replays its banner and detaches B.
+    let _ = app.update(Message::ActivateTab(session_a.clone()));
+    let reattached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_a).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(
+        reattached,
+        "switching back must re-attach the first console from replay"
+    );
+    assert!(
+        app.session_console(&session_b)
+            .is_some_and(|console| !console.attached),
+        "second console must be detached after switching back"
+    );
+
+    drop(observer_subscription);
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
 }
 
 #[test]
@@ -506,6 +686,266 @@ fn app_reports_pump_error_when_session_is_not_live() {
         "pump error was not reported on the status line; status={:?}, details={:?}",
         app.status(),
         app.error_details()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn console_scroll_messages_and_shift_keys_move_history_and_input_resets() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    // Generate enough output to fill the scrollback history.
+    for index in 0..60 {
+        type_text(&mut app, &format!("line-{index:02}"));
+    }
+    let filled = pump_until(&mut app, Duration::from_secs(10), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.screen_text().contains("echo:line-59") && console.screen().scrollback_len() > 0
+        })
+    });
+    assert!(
+        filled,
+        "console did not accumulate history: screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+
+    let offset = |app: &App| {
+        app.session_console(&session_id)
+            .map(|console| console.scrollback_offset())
+            .unwrap_or(usize::MAX)
+    };
+    let history = app
+        .session_console(&session_id)
+        .expect("console")
+        .screen()
+        .scrollback_len();
+    assert!(
+        history >= 3,
+        "expected at least 3 history lines, got {history}"
+    );
+
+    let _ = app.update(Message::ConsoleScroll(3));
+    assert_eq!(offset(&app), 3);
+    let _ = app.update(Message::ConsoleScroll(-1));
+    assert_eq!(offset(&app), 2);
+    let _ = app.update(Message::ConsoleScroll(-1000));
+    assert_eq!(offset(&app), 0);
+    let _ = app.update(Message::ConsoleScroll(i32::MAX));
+    assert_eq!(offset(&app), history);
+    let _ = app.update(Message::ConsoleScroll(i32::MIN));
+    assert_eq!(offset(&app), 0);
+
+    // Observe raw daemon output to make sure scroll shortcuts never reach the PTY.
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer client");
+    let subscription = observer.subscribe(None).expect("observer subscribe");
+    while subscription.try_recv().is_ok() {}
+
+    let shift = Modifiers::SHIFT;
+    let _ = app.update(pressed(Key::Named(Named::PageUp), None, shift));
+    assert!(offset(&app) > 0);
+    let _ = app.update(pressed(Key::Named(Named::PageDown), None, shift));
+    assert_eq!(offset(&app), 0);
+    let _ = app.update(pressed(Key::Named(Named::PageUp), None, shift));
+    assert!(offset(&app) > 0);
+    let _ = app.update(pressed(Key::Named(Named::Home), None, shift));
+    assert_eq!(offset(&app), history);
+    let _ = app.update(pressed(Key::Named(Named::End), None, shift));
+    assert_eq!(offset(&app), 0);
+    let _ = app.update(pressed(Key::Named(Named::PageUp), None, shift));
+    assert!(offset(&app) > 0);
+
+    // A plain key resets the scroll and reaches the PTY as part of the typed command.
+    let _ = app.update(pressed(
+        Key::Character("p".into()),
+        Some("p"),
+        Modifiers::empty(),
+    ));
+    assert_eq!(offset(&app), 0);
+    for character in "robe".chars() {
+        let text = character.to_string();
+        let _ = app.update(pressed(
+            Key::Character(text.clone().into()),
+            Some(&text),
+            Modifiers::empty(),
+        ));
+    }
+    let _ = app.update(pressed(Key::Named(Named::Enter), None, Modifiers::empty()));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    let mut echoed = false;
+    while Instant::now() < deadline {
+        let _ = app.update(Message::Tick);
+        while let Ok(hive_ui::client::ClientEvent::SessionEvent { event }) = subscription.try_recv()
+        {
+            if event.event == hive_ipc::event_names::SESSION_OUTPUT
+                && event
+                    .data
+                    .get("session_id")
+                    .and_then(|value| value.as_str())
+                    == Some(session_id.as_str())
+            {
+                if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                    if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                        raw.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        if app
+            .session_console(&session_id)
+            .is_some_and(|console| console.screen_text().contains("echo:probe"))
+            && raw
+                .windows(b"echo:probe".len())
+                .any(|window| window == b"echo:probe")
+        {
+            echoed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        echoed,
+        "console did not echo the probe command; status={:?}, raw={:?}",
+        app.status(),
+        String::from_utf8_lossy(&raw)
+    );
+    for forbidden in [
+        &b"\x1b[5~"[..],
+        &b"\x1b[6~"[..],
+        &b"\x1b[H"[..],
+        &b"\x1b[F"[..],
+    ] {
+        assert!(
+            !raw.windows(forbidden.len())
+                .any(|window| window == forbidden),
+            "scroll shortcut leaked into PTY input: raw={:?}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+#[test]
+fn clipboard_paste_text_reaches_console_and_ctrl_v_does_not_send_0x16() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+    let clipboard_dir = tempfile::tempdir().expect("clipboard tempdir");
+    let script = clipboard_dir.path().join("wl-paste");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncase \"$1\" in\n  --list-types) printf 'text/plain;charset=utf-8\\n' ;;\n  --no-newline) printf 'echo:from-paste\\n' ;;\n  *) exit 9 ;;\nesac\n",
+    )
+    .expect("write fake wl-paste");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake wl-paste");
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config).with_clipboard(
+        hive_ui::clipboard::Clipboard::new(&script, clipboard_dir.path().to_path_buf()),
+    );
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(
+        attached,
+        "console did not attach with the banner; status={:?}",
+        app.status()
+    );
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer client");
+    let subscription = observer.subscribe(None).expect("observer subscribe");
+    while subscription.try_recv().is_ok() {}
+
+    let _ = app.update(pressed(
+        Key::Character("v".into()),
+        Some("v"),
+        Modifiers::CTRL,
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    let mut echoed = false;
+    while Instant::now() < deadline {
+        let _ = app.update(Message::Tick);
+        while let Ok(hive_ui::client::ClientEvent::SessionEvent { event }) = subscription.try_recv()
+        {
+            if event.event == hive_ipc::event_names::SESSION_OUTPUT
+                && event
+                    .data
+                    .get("session_id")
+                    .and_then(|value| value.as_str())
+                    == Some(session_id.as_str())
+            {
+                if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                    if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                        raw.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        if app
+            .session_console(&session_id)
+            .is_some_and(|console| console.screen_text().contains("echo:from-paste"))
+        {
+            echoed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        echoed,
+        "pasted text did not reach fake-console; screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+    assert!(
+        app.status().is_none(),
+        "unexpected status after paste: {:?}",
+        app.status()
+    );
+    assert!(
+        !raw.contains(&0x16),
+        "Ctrl+V leaked 0x16 into the PTY: raw={:?}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(
+        !raw.windows(2).any(|window| window == b"^V"),
+        "Ctrl+V leaked an echoed ^V into the PTY: raw={:?}",
+        String::from_utf8_lossy(&raw)
     );
 
     drop(app);
