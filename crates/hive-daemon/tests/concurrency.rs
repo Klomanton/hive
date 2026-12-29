@@ -289,3 +289,116 @@ fn closing_queued_session_marks_stopped_and_never_spawns() {
     );
     runtime.shutdown();
 }
+
+#[test]
+fn settings_apply_raising_limit_starts_queued_sessions_without_restart() {
+    let env = SandboxEnv::new();
+    write_limit_config(&env, 1, None);
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("settings-raise");
+    let project = tempfile::tempdir().expect("project");
+    let project_path = project.path().to_string_lossy().into_owned();
+
+    let a = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &a, "running");
+    let b = create_session(&mut conn, &project_path, json!({}));
+    let c = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &b, "queued");
+    wait_for_state(&mut conn, &c, "queued");
+
+    let applied = conn.call_ok("settings.apply", json!({"max_concurrent_sessions": 3}));
+    assert_eq!(applied, json!({"max_concurrent_sessions": 3}));
+
+    wait_for_state(&mut conn, &b, "running");
+    wait_for_state(&mut conn, &c, "running");
+    let listed = conn.call_ok("sessions.list", json!({}));
+    let active_slots = listed
+        .as_array()
+        .expect("sessions list")
+        .iter()
+        .filter(|session| occupies_slot(session_state_of(session)))
+        .count();
+    assert_eq!(active_slots, 3, "three sessions must hold slots: {listed}");
+
+    for id in [&a, &b, &c] {
+        conn.call_ok("sessions.abort", json!({"session_id": id}));
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn settings_apply_lowering_limit_keeps_running_sessions_and_queues_new_ones() {
+    let env = SandboxEnv::new();
+    write_limit_config(&env, 2, None);
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("settings-lower");
+    let project = tempfile::tempdir().expect("project");
+    let project_path = project.path().to_string_lossy().into_owned();
+
+    let a = create_session(&mut conn, &project_path, json!({}));
+    let b = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &a, "running");
+    wait_for_state(&mut conn, &b, "running");
+
+    let applied = conn.call_ok("settings.apply", json!({"max_concurrent_sessions": 1}));
+    assert_eq!(applied, json!({"max_concurrent_sessions": 1}));
+
+    let listed = conn.call_ok("sessions.list", json!({}));
+    let sessions = listed.as_array().expect("sessions list");
+    for id in [&a, &b] {
+        let session = sessions
+            .iter()
+            .find(|session| session["id"] == id.as_str())
+            .expect("running session still listed");
+        assert_eq!(session_state_of(session), "running");
+        assert!(occupies_slot(session_state_of(session)));
+    }
+
+    let c = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &c, "queued");
+
+    for id in [&a, &b] {
+        conn.call_ok("sessions.abort", json!({"session_id": id}));
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn settings_apply_rejects_zero_and_keeps_the_old_limit() {
+    let env = SandboxEnv::new();
+    write_limit_config(&env, 1, None);
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("settings-zero");
+    let project = tempfile::tempdir().expect("project");
+    let project_path = project.path().to_string_lossy().into_owned();
+
+    let response = conn.call("settings.apply", json!({"max_concurrent_sessions": 0}));
+    let error = response.error.as_ref().expect("zero limit must fail");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+
+    let a = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &a, "running");
+    let b = create_session(&mut conn, &project_path, json!({}));
+    wait_for_state(&mut conn, &b, "queued");
+
+    conn.call_ok("sessions.abort", json!({"session_id": a}));
+    runtime.shutdown();
+}
+
+#[test]
+fn settings_apply_with_empty_queue_is_a_noop() {
+    let env = SandboxEnv::new();
+    write_limit_config(&env, 2, None);
+    let mut runtime = DaemonRuntime::start(env, Vec::new());
+    let mut conn = runtime.connect("settings-noop");
+
+    let applied = conn.call_ok("settings.apply", json!({"max_concurrent_sessions": 5}));
+    assert_eq!(applied, json!({"max_concurrent_sessions": 5}));
+
+    let snapshot = conn.call_ok("state.snapshot", json!({}));
+    assert_eq!(snapshot["counts"]["queued"], 0);
+    let listed = conn.call_ok("sessions.list", json!({}));
+    assert_eq!(listed, json!([]));
+
+    runtime.shutdown();
+}

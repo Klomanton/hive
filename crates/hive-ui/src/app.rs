@@ -2286,6 +2286,22 @@ impl App {
         }
         let mut next = self.config.clone();
         draft.apply(&mut next);
+        if next.general.max_concurrent_sessions != self.config.general.max_concurrent_sessions {
+            if let Some(conn) = self.daemon.as_mut() {
+                if let Err(err) = conn
+                    .client
+                    .settings_apply(next.general.max_concurrent_sessions)
+                {
+                    let message = format!(
+                        "{}: {}",
+                        i18n::settings_apply_failed(),
+                        one_line(&err.summary())
+                    );
+                    draft.set_error(message);
+                    return;
+                }
+            }
+        }
         if let Some(path) = self.config_file.clone() {
             if let Err(err) = Config::save(&next, &path) {
                 let message = format!(

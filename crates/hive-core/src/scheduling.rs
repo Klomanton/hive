@@ -83,7 +83,10 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// Creates a scheduler with the given concurrency limit.
-    pub fn new(config: SchedulingConfig) -> Self {
+    ///
+    /// Values below `1` are clamped to `1`, same as [`Scheduler::set_max_concurrent`].
+    pub fn new(mut config: SchedulingConfig) -> Self {
+        config.max_concurrent = config.max_concurrent.max(1);
         Self {
             config,
             active: Vec::new(),
@@ -169,24 +172,38 @@ impl Scheduler {
         }
     }
 
-    /// Frees the concurrency slot held by `id` and starts the next queued request.
-    ///
-    /// The next request is taken from the front of the FIFO queue (never skipping requests) and
-    /// started only when a subscription can be assigned to it. Returns `None` when `id` was not
-    /// active, the queue is empty, or the queue head has no available subscription; in the last
-    /// case the request stays queued.
-    pub fn on_finished(&mut self, id: &SessionId) -> Option<StartDecision> {
-        let position = self.active.iter().position(|session| &session.id == id)?;
-        self.active.remove(position);
+    /// Current concurrency limit, i.e. the maximum number of sessions that may hold a slot.
+    pub fn max_concurrent(&self) -> u32 {
+        self.config.max_concurrent
+    }
 
-        let active_coders = self.active_coders();
+    /// Updates the concurrency limit at runtime.
+    ///
+    /// Values below `1` are clamped to `1`. Active slots and the FIFO queue are left untouched;
+    /// use [`Scheduler::try_start_queued`] afterwards to start queued requests when the raised
+    /// limit leaves free capacity.
+    pub fn set_max_concurrent(&mut self, max_concurrent: u32) {
+        self.config.max_concurrent = max_concurrent.max(1);
+    }
+
+    /// Tries to start the FIFO queue head without a session finishing.
+    ///
+    /// Returns `None` when the concurrency limit is already reached, the queue is empty, or
+    /// [`assign_choice`] returns `None` for the queue head (evaluated with the availability flags
+    /// stored at submit time, the current active Coder count and the current limit); in every
+    /// case the head stays queued and is never skipped. Otherwise pops the head, reserves a slot
+    /// for it and returns `Some(StartDecision)`.
+    pub fn try_start_queued(&mut self) -> Option<StartDecision> {
+        if self.active.len() as u32 >= self.config.max_concurrent {
+            return None;
+        }
         let head = self.queue.front()?;
         let choice = assign_choice(
             head.request.role,
             head.active_available,
             head.fallback_available,
             head.request.override_choice,
-            active_coders,
+            self.active_coders(),
             self.config.max_concurrent,
         )?;
 
@@ -198,6 +215,19 @@ impl Scheduler {
             choice,
         });
         Some(StartDecision { id, choice })
+    }
+
+    /// Frees the concurrency slot held by `id` and starts the next queued request.
+    ///
+    /// Returns `None` when `id` is not active. Otherwise the slot is released and the result of
+    /// [`Scheduler::try_start_queued`] is returned: the FIFO head starts only when the limit
+    /// allows it and a subscription can be assigned to it, otherwise the head stays queued and
+    /// `None` is returned.
+    pub fn on_finished(&mut self, id: &SessionId) -> Option<StartDecision> {
+        let position = self.active.iter().position(|session| &session.id == id)?;
+        self.active.remove(position);
+
+        self.try_start_queued()
     }
 
     /// Number of sessions currently holding a concurrency slot.

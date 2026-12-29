@@ -27,6 +27,7 @@ pub const METHOD_MODULES_ITEMS: &str = "modules.items";
 pub const METHOD_MODULES_ITEM: &str = "modules.item";
 pub const METHOD_MODULES_ACT: &str = "modules.act";
 pub const METHOD_MODULES_CONFIGURE: &str = "modules.configure";
+pub const METHOD_SETTINGS_APPLY: &str = "settings.apply";
 pub const METHOD_NOTIFY_TEST: &str = "notify.test";
 pub const METHOD_DAEMON_SHUTDOWN: &str = "daemon.shutdown";
 
@@ -59,6 +60,7 @@ pub const METHODS: &[&str] = &[
     METHOD_MODULES_ITEM,
     METHOD_MODULES_ACT,
     METHOD_MODULES_CONFIGURE,
+    METHOD_SETTINGS_APPLY,
     METHOD_NOTIFY_TEST,
     METHOD_DAEMON_SHUTDOWN,
 ];

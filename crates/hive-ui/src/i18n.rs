@@ -398,11 +398,13 @@ messages! {
     /// Placeholder of the concurrent session limit field.
     settings_concurrency_placeholder => ("e.g. 3", "напр. 3");
     /// Hint shown below the concurrent session limit field.
-    settings_concurrency_hint => ("Maximum sessions running at once; extra sessions wait in the queue (queued). Takes effect after the daemon restarts: hive-cli down && hive-cli up.", "Максимум одновременно работающих сессий; остальные ждут в очереди (queued). Применяется после перезапуска демона: hive-cli down && hive-cli up.");
+    settings_concurrency_hint => ("Maximum sessions running at once; extra sessions wait in the queue (queued). Applies immediately, including sessions already queued.", "Максимум одновременно работающих сессий; остальные ждут в очереди (queued). Применяется сразу, в том числе к сессиям в очереди.");
     /// Validation error shown when the concurrent session limit is invalid.
     settings_concurrency_invalid => ("Concurrent sessions must be a whole number of at least 1", "Число одновременных сессий должно быть целым числом не меньше 1");
     /// Error shown when saving settings fails.
     settings_write_failed => ("Cannot save settings", "Не удалось сохранить настройки");
+    /// Error shown when the daemon rejects applying settings.
+    settings_apply_failed => ("Cannot apply settings to the daemon", "Не удалось применить настройки в демоне");
     /// Option label for English in the language selector.
     language_english => ("English", "English");
     /// Option label for Russian in the language selector.

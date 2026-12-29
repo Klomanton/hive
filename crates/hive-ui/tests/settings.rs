@@ -1,8 +1,11 @@
 //! Settings window tests: draft validation, option loading, modal flow, config persistence and
 //! new-session defaults passed to the daemon.
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -187,6 +190,91 @@ fn shutdown_daemon(socket_path: &Path, handle: JoinHandle<Result<(), DaemonError
     let _ = client.request("daemon.shutdown", serde_json::json!({}));
     let result = handle.join().expect("daemon thread panicked");
     assert!(result.is_ok(), "daemon exited with error: {result:?}");
+}
+
+fn serve_stub_connection(stream: UnixStream) {
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut writer = stream;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let id = request
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let method = request
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let response = match method {
+            hive_ipc::METHOD_HELLO => hive_ipc::Response::ok(
+                id,
+                serde_json::to_value(hive_ipc::HelloResult::current())
+                    .expect("serialize HelloResult"),
+            ),
+            hive_ipc::METHOD_STATE_SNAPSHOT => hive_ipc::Response::ok(
+                id,
+                serde_json::json!({"seq": 0, "sessions": [], "projects": []}),
+            ),
+            hive_ipc::METHOD_EVENTS_SUBSCRIBE => hive_ipc::Response::ok(id, serde_json::json!({})),
+            _ => {
+                hive_ipc::Response::error(id, hive_ipc::IpcError::invalid_request("stub rejection"))
+            }
+        };
+        let Ok(encoded) = hive_ipc::encode_line(&response) else {
+            return;
+        };
+        if writer
+            .write_all(encoded.as_bytes())
+            .and_then(|_| writer.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Minimal daemon stub: answers the handshake, snapshot and subscribe requests so `App`
+/// connects, and rejects every other request (including `settings.apply`).
+fn spawn_rejecting_stub_daemon(socket_path: &Path) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let listener = UnixListener::bind(socket_path).expect("bind stub daemon socket");
+    listener
+        .set_nonblocking(true)
+        .expect("set stub listener nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    std::thread::spawn(move || serve_stub_connection(stream));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (stop, handle)
+}
+
+fn stop_stub_daemon(stop: Arc<AtomicBool>, handle: JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("stub daemon listener thread");
 }
 
 fn add_project(app: &mut App, path: &Path) {
@@ -793,4 +881,207 @@ fn settings_view_renders_concurrency_field_and_hint() {
             .any(|text| text == i18n::settings_concurrency_hint()),
         "expected concurrency hint in {texts:?}"
     );
+    let en_hint = i18n::settings_concurrency_hint();
+    assert!(
+        !en_hint.to_lowercase().contains("restart"),
+        "EN hint must not mention a restart: {en_hint:?}"
+    );
+    i18n::set_language(Language::Ru);
+    let ru_hint = i18n::settings_concurrency_hint();
+    assert!(
+        !ru_hint.to_lowercase().contains("перезапуск"),
+        "RU hint must not mention a restart: {ru_hint:?}"
+    );
+}
+
+fn occupies_slot(state: &str) -> bool {
+    matches!(
+        state,
+        "starting" | "idle" | "running" | "waiting_user" | "compacting"
+    )
+}
+
+fn wait_for_session_state(
+    client: &mut DaemonClient,
+    session_id: &str,
+    expected: &str,
+    deadline: Instant,
+) {
+    loop {
+        let listed = client.sessions_list().expect("sessions.list");
+        let state = listed
+            .iter()
+            .find(|summary| summary.id.as_str() == session_id)
+            .map(|summary| summary.state.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if state == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session {session_id} stayed in state {state:?}, expected {expected:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn settings_save_applies_concurrency_limit_to_running_daemon_without_restart() {
+    let (_serial, _lang) = lock();
+    let env = SandboxEnv::new();
+    std::fs::create_dir_all(env.config_dir()).expect("create sandbox config dir");
+    std::fs::write(
+        env.config_dir().join("config.toml"),
+        "[general]\nmax_concurrent_sessions = 1\n",
+    )
+    .expect("write daemon config.toml");
+    let (socket_path, handle) = start_daemon(&env);
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let agent_dir = write_agent_fixture(project_dir.path());
+
+    let mut config = with_agent_dir(config_with("provider/model-a", ""), &agent_dir);
+    config.general.max_concurrent_sessions = 1;
+    let mut app = App::with_socket(socket_path.clone(), config);
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    add_project(&mut app, project_dir.path());
+    let first = create_session_and_find(&mut app, &socket_path);
+
+    let before: Vec<String> = app
+        .session_tabs()
+        .tabs()
+        .iter()
+        .map(|tab| tab.id.clone())
+        .collect();
+    let _ = app.update(Message::NewSession);
+    let second_id = app
+        .session_tabs()
+        .tabs()
+        .iter()
+        .find(|tab| !before.contains(&tab.id))
+        .expect("second session tab")
+        .id
+        .clone();
+
+    let mut client = DaemonClient::connect(&socket_path).expect("connect for sessions.list");
+    wait_for_session_state(
+        &mut client,
+        &second_id,
+        "queued",
+        Instant::now() + Duration::from_secs(5),
+    );
+    let listed = client.sessions_list().expect("sessions.list");
+    let first_state = listed
+        .iter()
+        .find(|summary| summary.id == first.id)
+        .map(|summary| summary.state.as_str())
+        .expect("first session in daemon list");
+    assert!(
+        occupies_slot(first_state),
+        "first session must occupy the only slot, got {first_state:?}"
+    );
+
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsConcurrencyChanged("2".to_owned()));
+    let _ = app.update(Message::SettingsSave);
+    assert!(!app.settings_open());
+    assert_eq!(app.config().general.max_concurrent_sessions, 2);
+
+    wait_for_session_state(
+        &mut client,
+        &second_id,
+        "running",
+        Instant::now() + Duration::from_secs(8),
+    );
+    assert!(
+        !handle.is_finished(),
+        "daemon must stay running without a restart"
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn settings_save_keeps_dialog_open_when_daemon_rejects_concurrency_limit() {
+    let (_serial, _lang) = lock();
+    let env = SandboxEnv::new();
+    let socket_path = env.socket_file();
+    let (stub_stop, stub_handle) = spawn_rejecting_stub_daemon(&socket_path);
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let agent_dir = write_agent_fixture(project_dir.path());
+    let config = with_agent_dir(config_with("provider/model-a", ""), &agent_dir);
+    let old_limit = config.general.max_concurrent_sessions;
+    let config_file = env.config_dir().join("config.toml");
+
+    let mut app = App::with_socket(socket_path, config.clone());
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsConcurrencyChanged("9".to_owned()));
+    let _ = app.update(Message::SettingsSave);
+
+    assert!(app.settings_open(), "settings dialog must stay open");
+    let draft = app.settings().expect("settings draft remains open");
+    let expected_prefix = format!("{}: ", i18n::settings_apply_failed());
+    assert!(
+        draft
+            .error()
+            .is_some_and(|error| error.starts_with(&expected_prefix)),
+        "unexpected settings error: {:?}",
+        draft.error()
+    );
+    assert_eq!(
+        app.config().general.max_concurrent_sessions,
+        old_limit,
+        "failed apply must not update the in-memory limit"
+    );
+    assert_eq!(app.config(), &config);
+    assert!(
+        !config_file.exists(),
+        "failed apply must not write the config file"
+    );
+
+    drop(app);
+    stop_stub_daemon(stub_stop, stub_handle);
+    drop(env);
+}
+
+#[test]
+fn settings_save_with_unchanged_concurrency_skips_daemon_apply() {
+    let (_serial, _lang) = lock();
+    let env = SandboxEnv::new();
+    let socket_path = env.socket_file();
+    let (stub_stop, stub_handle) = spawn_rejecting_stub_daemon(&socket_path);
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let agent_dir = write_agent_fixture(project_dir.path());
+    let config = with_agent_dir(config_with("provider/model-a", ""), &agent_dir);
+
+    let mut app = App::with_socket(socket_path, config);
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsLanguageChanged(Language::Ru));
+    let _ = app.update(Message::SettingsSave);
+
+    assert!(!app.settings_open());
+    assert_eq!(app.config().general.language, Language::Ru);
+
+    drop(app);
+    stop_stub_daemon(stub_stop, stub_handle);
+    drop(env);
 }

@@ -5,7 +5,7 @@ use hive_ipc::methods::*;
 use hive_ipc::{decode_line, encode_line, is_known_method, Request, METHODS};
 use serde_json::json;
 
-/// The console protocol exposes exactly these 29 methods.
+/// The console protocol exposes exactly these 30 methods.
 const SPEC_METHODS: &[&str] = &[
     "hello",
     "projects.list",
@@ -34,6 +34,7 @@ const SPEC_METHODS: &[&str] = &[
     "modules.item",
     "modules.act",
     "modules.configure",
+    "settings.apply",
     "notify.test",
     "daemon.shutdown",
 ];
@@ -54,7 +55,7 @@ const SPEC_EVENTS: &[&str] = &[
 
 #[test]
 fn methods_match_spec_section_6_1_exactly() {
-    assert_eq!(METHODS.len(), 29, "METHODS must contain 29 methods");
+    assert_eq!(METHODS.len(), 30, "METHODS must contain 30 methods");
     let known: BTreeSet<&str> = METHODS.iter().copied().collect();
     assert_eq!(
         known.len(),
@@ -85,6 +86,7 @@ fn method_constants_equal_their_wire_names() {
     assert_eq!(METHOD_SUBS_STATUS, "subs.status");
     assert_eq!(METHOD_MODULES_ACT, "modules.act");
     assert_eq!(METHOD_MODULES_CONFIGURE, "modules.configure");
+    assert_eq!(METHOD_SETTINGS_APPLY, "settings.apply");
     assert_eq!(METHOD_NOTIFY_TEST, "notify.test");
     assert_eq!(METHOD_DAEMON_SHUTDOWN, "daemon.shutdown");
 }

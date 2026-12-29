@@ -4,7 +4,7 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.4.2), console-only sessions.** M0–M6 (T1–T24 and
+**Status: v1.0 complete and released (version 0.4.3), console-only sessions.** M0–M6 (T1–T24 and
 T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
 (`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
 supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and
@@ -59,8 +59,10 @@ The M2 GUI (Iced 0.14) provides:
 - Settings window from the topbar Settings button: interface language (English/Русский), Theme
   (Calm / Orca Neon), default model and default preset, selected from searchable dropdowns, plus
   Concurrent sessions (the `[general] max_concurrent_sessions` limit, default 3) as a numeric
-  field; saved to `~/.config/hive/config.toml`. Language, theme, default model and preset apply
-  immediately, while the concurrency limit applies after a daemon restart;
+  field; saved to `~/.config/hive/config.toml`. All settings — language, theme, default model,
+  default preset and the concurrency limit — apply immediately: the GUI sends the limit to the
+  running daemon via `settings.apply`, raising it starts queued sessions at once, and lowering it
+  keeps running sessions and queues new ones;
 - 28 px bottom status bar with shortcut key chips (Ctrl+K, Ctrl+N, Ctrl+P) and the
   daemon/local-mode indicator, plus one-line status areas with expandable error details
   (`Details`) on History and Sources; light/dark is toggled by the icon button in the topbar next
@@ -152,10 +154,12 @@ The M5 additions provide concurrency and subscriptions (pipeline stepper and hiv
 orchestration were removed in console-only mode):
 
 - `Scheduler` enforces `general.max_concurrent_sessions` (default
-  3, editable in Settings → Concurrent sessions and applied after a daemon restart) with a FIFO
+  3, editable in Settings → Concurrent sessions and changeable live from Settings or via
+  `settings.apply` without restarting the daemon) with a FIFO
   queue of `queued` sessions that start when a slot frees (terminal state, abort or
   close), and prompt/resume of an inactive session are refused with a readable error when the
-  limit is full; role/subscription routing (`Planner`/`Reviewer` prefer active, coders spread
+  limit is full; raising the live limit starts queued sessions, lowering it keeps running ones;
+  role/subscription routing (`Planner`/`Reviewer` prefer active, coders spread
   active/fallback by the documented threshold, manual `subscription` override) is routing metadata
   only in v1 (no automatic model switch, spec §10); `state.snapshot` includes `counts` with
   `queued`; `sessions.create` accepts an optional `subscription: "active"|"fallback"`.

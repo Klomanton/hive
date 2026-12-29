@@ -23,7 +23,7 @@ use hive_ipc::{
     METHOD_MODULES_LIST, METHOD_PROJECTS_ADD, METHOD_PROJECTS_LIST, METHOD_PROJECTS_REMOVE,
     METHOD_SESSIONS_CLOSE, METHOD_SESSIONS_CREATE, METHOD_SESSIONS_INPUT, METHOD_SESSIONS_LIST,
     METHOD_SESSIONS_RESIZE, METHOD_SESSIONS_RESUME, METHOD_SESSIONS_TERMINAL,
-    METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
+    METHOD_SETTINGS_APPLY, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
 };
 use hive_mod_api::Filter;
 use serde_json::{json, Value};
@@ -532,6 +532,14 @@ impl DaemonClient {
         self.request(
             METHOD_MODULES_CONFIGURE,
             json!({ "module": module, "config": config }),
+        )
+    }
+
+    /// `settings.apply`: updates the daemon's `max_concurrent_sessions` at runtime.
+    pub fn settings_apply(&mut self, max_concurrent_sessions: u32) -> Result<Value, ClientError> {
+        self.request(
+            METHOD_SETTINGS_APPLY,
+            json!({ "max_concurrent_sessions": max_concurrent_sessions }),
         )
     }
 

@@ -21,7 +21,7 @@ use hive_ipc::{
     METHOD_SESSIONS_MESSAGES, METHOD_SESSIONS_PROMPT, METHOD_SESSIONS_RENAME,
     METHOD_SESSIONS_RESIZE, METHOD_SESSIONS_RESUME, METHOD_SESSIONS_SET_MODEL,
     METHOD_SESSIONS_SET_THINKING, METHOD_SESSIONS_STEER, METHOD_SESSIONS_TERMINAL,
-    METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
+    METHOD_SETTINGS_APPLY, METHOD_STATE_SNAPSHOT, METHOD_SUBS_STATUS, PROTOCOL_VERSION,
 };
 use hive_mod_api::{Filter, Health, ItemDetail, ModuleError};
 use hive_store::SessionFilter;
@@ -666,6 +666,7 @@ async fn handle_method(
         METHOD_MODULES_ITEM => Ok(modules_item(daemon, request).await?.into()),
         METHOD_MODULES_ACT => Ok(modules_act(daemon, request).await?.into()),
         METHOD_MODULES_CONFIGURE => Ok(modules_configure(daemon, request).await?.into()),
+        METHOD_SETTINGS_APPLY => Ok(settings_apply(daemon, request)?.into()),
         METHOD_NOTIFY_TEST => Ok(crate::notify_test(daemon).into()),
         METHOD_DAEMON_SHUTDOWN => Ok(json!({}).into()),
         other => {
@@ -814,6 +815,11 @@ struct SubscribeParams {
 struct SubsStatusParams {
     #[serde(default)]
     refresh: bool,
+}
+
+#[derive(Deserialize)]
+struct SettingsApplyParams {
+    max_concurrent_sessions: u32,
 }
 
 fn parse_params<T: for<'de> Deserialize<'de>>(request: &Request) -> Result<T, IpcError> {
@@ -1100,6 +1106,45 @@ fn modules_configure_sync(
         .call_configure(&params.module, &config, DEFAULT_TIMEOUT)
         .map_err(module_error_ipc)?;
     Ok(json!({}))
+}
+
+/// `settings.apply`: updates the running daemon's concurrency limit and starts queued sessions
+/// if the new limit leaves free capacity. Lowering the limit never kills running sessions.
+fn settings_apply(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, IpcError> {
+    let params: SettingsApplyParams = parse_params(request)?;
+    if params.max_concurrent_sessions == 0 {
+        return Err(IpcError::invalid_request(
+            "max_concurrent_sessions must be at least 1",
+        ));
+    }
+    lock(&daemon.scheduler).set_max_concurrent(params.max_concurrent_sessions);
+    drain_queued_starts(daemon);
+    Ok(json!({ "max_concurrent_sessions": params.max_concurrent_sessions }))
+}
+
+/// Starts queued sessions while the scheduler has free slots, e.g. after the concurrency limit
+/// was raised via `settings.apply`. Never holds the scheduler lock while spawning.
+fn drain_queued_starts(daemon: &Arc<Daemon>) {
+    loop {
+        let Some(start) = lock(&daemon.scheduler).try_start_queued() else {
+            break;
+        };
+        let start_id = start.id;
+        let Some(pending) = lock(&daemon.pending_starts).remove(&start_id) else {
+            // No spawn data: the session was closed while queued; pass the slot on.
+            release_slot_and_maybe_start_next(daemon, &start_id);
+            continue;
+        };
+        let daemon = Arc::clone(daemon);
+        tokio::spawn(async move {
+            if let Err(err) = start_queued_session(&daemon, &start_id, pending).await {
+                daemon.log(
+                    "warn",
+                    &format!("cannot start queued session {}: {err}", start_id.as_str()),
+                );
+            }
+        });
+    }
 }
 
 // -- projects -------------------------------------------------------------------------------

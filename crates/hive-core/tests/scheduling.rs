@@ -363,3 +363,153 @@ fn is_active_tracks_slot_holders_only() {
     assert!(scheduler.is_active(&b));
     assert!(scheduler.is_active(&SessionId::new("c")));
 }
+
+/// Raising the concurrency limit lets queued requests start without any session finishing, in
+/// FIFO order and within the new limit.
+#[test]
+fn set_max_concurrent_raising_limit_then_try_start_queued_starts_fifo_head() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 1 });
+    let b = SessionId::new("b");
+    let c = SessionId::new("c");
+
+    assert!(matches!(
+        scheduler.submit(request("a", Role::Coder), true, true),
+        Decision::Start(_)
+    ));
+    assert_eq!(
+        scheduler.submit(request("b", Role::Coder), true, true),
+        Decision::Queue
+    );
+    assert_eq!(
+        scheduler.submit(request("c", Role::Coder), true, true),
+        Decision::Queue
+    );
+    assert_eq!(scheduler.active_count(), 1);
+    assert_eq!(scheduler.queued_len(), 2);
+    assert_eq!(scheduler.try_start_queued(), None);
+
+    scheduler.set_max_concurrent(2);
+    assert_eq!(scheduler.max_concurrent(), 2);
+    let expected = StartDecision {
+        id: b,
+        choice: assign_choice(Role::Coder, true, true, None, 1, 2)
+            .expect("a Coder with both subscriptions available must get a choice"),
+    };
+    assert_eq!(scheduler.try_start_queued(), Some(expected));
+    assert_eq!(scheduler.active_count(), 2);
+    assert_eq!(scheduler.queued_len(), 1);
+    assert!(scheduler.is_active(&SessionId::new("a")));
+    assert!(scheduler.is_active(&SessionId::new("b")));
+    assert!(scheduler.is_queued(&SessionId::new("c")));
+    assert_eq!(scheduler.try_start_queued(), None);
+
+    scheduler.set_max_concurrent(3);
+    let next = scheduler
+        .try_start_queued()
+        .expect("raising the limit to 3 must start the last queued request");
+    assert_eq!(next.id, c);
+    assert_eq!(scheduler.active_count(), 3);
+    assert_eq!(scheduler.queued_len(), 0);
+    assert_eq!(scheduler.try_start_queued(), None);
+}
+
+/// Lowering the limit below the number of active sessions keeps the active slots untouched,
+/// queues new requests, and waits until active sessions fall below the new limit.
+#[test]
+fn set_max_concurrent_lowering_keeps_active_and_queues_new_requests() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
+    let a = SessionId::new("a");
+    let b = SessionId::new("b");
+    let c = SessionId::new("c");
+    let d = SessionId::new("d");
+    assert!(matches!(
+        scheduler.submit(request("a", Role::Coder), true, true),
+        Decision::Start(_)
+    ));
+    assert!(matches!(
+        scheduler.submit(request("b", Role::Coder), true, true),
+        Decision::Start(_)
+    ));
+    assert!(matches!(
+        scheduler.submit(request("c", Role::Coder), true, true),
+        Decision::Start(_)
+    ));
+
+    scheduler.set_max_concurrent(1);
+    assert_eq!(scheduler.max_concurrent(), 1);
+    assert_eq!(scheduler.active_count(), 3);
+    assert_eq!(
+        scheduler.submit(request("d", Role::Coder), true, true),
+        Decision::Queue
+    );
+    assert!(scheduler.is_queued(&d));
+
+    // Two active sessions are still at or above the limit of 1, so `d` stays queued.
+    assert_eq!(scheduler.on_finished(&a), None);
+    assert_eq!(scheduler.active_count(), 2);
+    assert_eq!(scheduler.queued_len(), 1);
+    assert!(scheduler.is_queued(&d));
+
+    assert_eq!(scheduler.on_finished(&b), None);
+    assert_eq!(scheduler.active_count(), 1);
+    assert_eq!(scheduler.queued_len(), 1);
+    assert!(scheduler.is_queued(&d));
+
+    let next = scheduler
+        .on_finished(&c)
+        .expect("the last finish frees capacity under the new limit");
+    assert_eq!(next.id, d);
+    assert_eq!(scheduler.active_count(), 1);
+    assert_eq!(scheduler.queued_len(), 0);
+}
+
+/// A limit below 1 is clamped to 1 so the scheduler never reports a zero limit.
+#[test]
+fn set_max_concurrent_clamps_zero_and_reports_value() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
+    assert_eq!(scheduler.max_concurrent(), 3);
+
+    scheduler.set_max_concurrent(0);
+    assert_eq!(scheduler.max_concurrent(), 1);
+
+    scheduler.set_max_concurrent(5);
+    assert_eq!(scheduler.max_concurrent(), 5);
+}
+
+/// `try_start_queued` is a no-op with an empty queue and leaves a head queued when no
+/// subscription is available for it.
+#[test]
+fn try_start_queued_returns_none_with_empty_queue_or_unavailable_subscription() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 3 });
+    assert_eq!(scheduler.try_start_queued(), None);
+    assert_eq!(scheduler.active_count(), 0);
+    assert_eq!(scheduler.queued_len(), 0);
+
+    let blocked = SessionId::new("blocked");
+    assert_eq!(
+        scheduler.submit(request("blocked", Role::Planner), false, false),
+        Decision::Queue
+    );
+    assert_eq!(scheduler.queued_len(), 1);
+    assert_eq!(scheduler.try_start_queued(), None);
+    assert_eq!(scheduler.active_count(), 0);
+    assert_eq!(scheduler.queued_len(), 1);
+    assert!(scheduler.is_queued(&blocked));
+}
+
+/// A limit below 1 passed to the constructor is clamped to 1, so one request can start.
+#[test]
+fn new_clamps_zero_limit_to_one() {
+    let mut scheduler = Scheduler::new(SchedulingConfig { max_concurrent: 0 });
+    assert_eq!(scheduler.max_concurrent(), 1);
+    assert!(matches!(
+        scheduler.submit(request("a", Role::Coder), true, true),
+        Decision::Start(_)
+    ));
+    assert_eq!(scheduler.active_count(), 1);
+    assert_eq!(
+        scheduler.submit(request("b", Role::Coder), true, true),
+        Decision::Queue
+    );
+    assert_eq!(scheduler.queued_len(), 1);
+}

@@ -5,6 +5,14 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-29
+
+### Changed
+
+- **Live concurrency limit**: the Settings concurrency limit is now applied to the running daemon
+  immediately via the new `settings.apply` IPC method (raising the limit starts queued sessions,
+  lowering it keeps running ones; no daemon restart required).
+
 ## [0.4.2] - 2026-12-29
 
 ### Fixed
@@ -366,6 +374,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.3]: https://github.com/Klomanton/hive/releases/tag/v0.4.3
 [0.4.2]: https://github.com/Klomanton/hive/releases/tag/v0.4.2
 [0.4.1]: https://github.com/Klomanton/hive/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Klomanton/hive/releases/tag/v0.4.0
