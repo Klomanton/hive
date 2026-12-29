@@ -3556,6 +3556,9 @@ impl App {
                     return;
                 };
                 let active_before = self.session_tabs.active().map(str::to_owned);
+                if self.page == AppPage::History {
+                    self.history.upsert(summary.clone());
+                }
                 self.upsert_daemon_session(summary, false);
                 if self.session_tabs.active() != active_before.as_deref() {
                     self.ensure_active_console_attached();

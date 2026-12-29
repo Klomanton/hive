@@ -168,6 +168,31 @@ pub struct SessionSummary {
     pub last_error: Option<String>,
 }
 
+/// Whether a session title is only the GUI's auto placeholder (`Session 7`, `Сессия 7`, empty).
+/// Such titles may be replaced by a generated title; any other title was chosen by the user or
+/// by a caller (for example a module item title) and must never be overwritten.
+pub fn is_auto_session_title(title: Option<&str>) -> bool {
+    let Some(title) = title else {
+        return true;
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return true;
+    }
+    let Some(rest) = title
+        .strip_prefix("Session")
+        .or_else(|| title.strip_prefix("Сессия"))
+    else {
+        return false;
+    };
+    let spaces = rest.len() - rest.trim_start_matches(' ').len();
+    if spaces == 0 {
+        return false;
+    }
+    let digits = &rest[spaces..];
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Current Unix time in seconds.
 pub fn now_unix() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};

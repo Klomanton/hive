@@ -1,6 +1,6 @@
 # Maintainer: hive contributors
 pkgname=hive
-pkgver=0.4.3
+pkgver=0.4.4
 pkgrel=1
 pkgdesc='Desktop workspace for pi agents: projects, long-lived sessions, history, notifications and trackers'
 arch=('x86_64')

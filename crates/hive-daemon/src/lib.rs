@@ -10,8 +10,9 @@ pub mod program_status;
 pub mod server;
 pub mod subs;
 pub mod supervisor;
+pub mod titles;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
@@ -212,6 +213,7 @@ pub struct Daemon {
     pub sessions: Mutex<HashMap<SessionId, Arc<ConsoleSession>>>,
     pub scheduler: Mutex<Scheduler>,
     pub(crate) pending_starts: Mutex<HashMap<SessionId, PendingStart>>,
+    pub(crate) title_tasks: Mutex<HashSet<SessionId>>,
     /// Serializes claiming a queued session for spawn against closing it while still queued.
     pub(crate) queued_start_gate: Mutex<()>,
     pub bus: Mutex<EventBus>,
@@ -356,6 +358,7 @@ impl Daemon {
                 sessions: Mutex::new(HashMap::new()),
                 scheduler,
                 pending_starts,
+                title_tasks: Mutex::new(HashSet::new()),
                 queued_start_gate: Mutex::new(()),
                 bus: Mutex::new(EventBus::new()),
                 updates,

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use hive_core::{Project, SessionId, SessionState, SessionSummary};
+use hive_core::{is_auto_session_title, Project, SessionId, SessionState, SessionSummary};
 
 #[test]
 fn project_round_trips_through_json() {
@@ -61,4 +61,34 @@ fn session_summary_round_trips_through_json() {
     assert!(json.contains("\"waiting_user\""));
     let back: SessionSummary = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back, summary);
+}
+
+#[test]
+fn is_auto_session_title_matches_gui_placeholders_and_rejects_custom_titles() {
+    for title in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("Session 1"),
+        Some("Session 42"),
+        Some("  Сессия 12  "),
+    ] {
+        assert!(
+            is_auto_session_title(title),
+            "expected auto title: {title:?}"
+        );
+    }
+    for title in [
+        "Session",
+        "Session x",
+        "Session 7 extra",
+        "Fix login",
+        "Сессия",
+        "7",
+    ] {
+        assert!(
+            !is_auto_session_title(Some(title)),
+            "expected custom title: {title:?}"
+        );
+    }
 }

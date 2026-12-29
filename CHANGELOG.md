@@ -5,6 +5,20 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-29
+
+### Added
+
+- **Automatic session titles**: a session that starts with an auto placeholder title (`Session N` /
+  `Сессия N`, or empty) gets a short title generated from the first user message in pi's session
+  JSONL file by a one-shot `pi --print` call (restricted flags, `general.default_model`, 30 s
+  timeout, detached thread); when the call fails, the title falls back to the first line of that
+  message. Custom titles (module item titles, `sessions.rename`) are never replaced and a session
+  is never re-titled twice (ADR 0019).
+- **Live History refresh**: `sessions.updated` now also updates an already-open History view
+  (`HistoryView::upsert`), so generated titles (and other summary changes) appear in the open
+  tab, the session header and the history list without reopening the page.
+
 ## [0.4.3] - 2026-12-29
 
 ### Changed
@@ -374,6 +388,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.4]: https://github.com/Klomanton/hive/releases/tag/v0.4.4
 [0.4.3]: https://github.com/Klomanton/hive/releases/tag/v0.4.3
 [0.4.2]: https://github.com/Klomanton/hive/releases/tag/v0.4.2
 [0.4.1]: https://github.com/Klomanton/hive/releases/tag/v0.4.1

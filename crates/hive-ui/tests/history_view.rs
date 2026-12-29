@@ -130,3 +130,91 @@ fn missing_search_returns_empty_list_and_empty_text() {
     assert!(ids(&view).is_empty());
     assert!(!view.empty_text().is_empty());
 }
+
+/// Upserting an existing session replaces its fields in place without duplicating the row.
+#[test]
+fn upsert_replaces_existing_entry_without_duplicate() {
+    let mut view = HistoryView::new(sample_sessions());
+    let mut updated = session(
+        "s-2",
+        "/work/hive",
+        SessionState::Running,
+        "Generated title",
+        "coder",
+        "qwen/deepseek",
+    );
+    updated.updated_at = 1_765_000_200;
+    view.upsert(updated);
+
+    assert_eq!(view.sessions().len(), 3);
+    assert_eq!(ids(&view), vec!["s-2", "s-1", "s-3"]);
+    let matches: Vec<_> = view
+        .entries()
+        .iter()
+        .filter(|entry| entry.id.as_str() == "s-2")
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].title.as_deref(), Some("Generated title"));
+}
+
+/// Upserting a new matching session adds it while keeping active filters and search.
+#[test]
+fn upsert_inserts_matching_entry_and_preserves_filters_and_search() {
+    let mut view = HistoryView::new(sample_sessions());
+    view.filter_by_project(Some("/work/hive"));
+    view.filter_by_state(Some(SessionState::Done));
+    view.search("fix");
+    assert_eq!(ids(&view), vec!["s-1"]);
+
+    let mut matching = session(
+        "s-4",
+        "/work/hive",
+        SessionState::Done,
+        "Fix another PVZ bug",
+        "planner",
+        "qwen/deepseek",
+    );
+    matching.updated_at = 1_765_000_300;
+    view.upsert(matching);
+    assert_eq!(ids(&view), vec!["s-4", "s-1"]);
+
+    let mut other_project = session(
+        "s-5",
+        "/work/salistica",
+        SessionState::Done,
+        "Fix PVZ elsewhere",
+        "planner",
+        "glm/glm",
+    );
+    other_project.updated_at = 1_765_000_400;
+    view.upsert(other_project);
+    assert_eq!(ids(&view), vec!["s-4", "s-1"]);
+    assert_eq!(view.sessions().len(), 5);
+    assert_eq!(view.project_filter(), Some("/work/hive"));
+    assert_eq!(view.state_filter(), Some(SessionState::Done));
+    assert_eq!(view.search_query(), "fix");
+}
+
+/// Entries keep the store order `updated_at DESC, id ASC` after upserts.
+#[test]
+fn upsert_orders_entries_by_updated_at_desc_then_id() {
+    let mut first = session("b", "/work/hive", SessionState::Done, "B", "coder", "m");
+    first.updated_at = 300;
+    let mut second = session("a", "/work/hive", SessionState::Done, "A", "coder", "m");
+    second.updated_at = 300;
+    let mut third = session("c", "/work/hive", SessionState::Done, "C", "coder", "m");
+    third.updated_at = 200;
+
+    let mut view = HistoryView::new(vec![first, second, third]);
+    assert_eq!(ids(&view), vec!["a", "b", "c"]);
+
+    let mut promoted = session("c", "/work/hive", SessionState::Done, "C2", "coder", "m");
+    promoted.updated_at = 400;
+    view.upsert(promoted);
+    assert_eq!(ids(&view), vec!["c", "a", "b"]);
+
+    let mut added = session("aa", "/work/hive", SessionState::Done, "AA", "coder", "m");
+    added.updated_at = 400;
+    view.upsert(added);
+    assert_eq!(ids(&view), vec!["aa", "c", "a", "b"]);
+}

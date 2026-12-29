@@ -1407,6 +1407,7 @@ async fn start_queued_session(
     persist_state(daemon, id, SessionState::Starting, None);
     publish_state(daemon, id, SessionState::Starting);
 
+    let project_path = pending.project_path.clone();
     let spec = ConsoleSpawn {
         binary: pi_binary(daemon),
         cwd: pending.project_path,
@@ -1433,7 +1434,9 @@ async fn start_queued_session(
     lock(&daemon.sessions).insert(id.clone(), Arc::clone(&session));
     drop(gate);
 
-    activate_console_session(daemon, id, &session)
+    activate_console_session(daemon, id, &session)?;
+    crate::titles::spawn_if_auto_title(daemon, id, &project_path, None);
+    Ok(())
 }
 
 fn non_empty(value: Option<&str>) -> Option<String> {
@@ -1554,7 +1557,7 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
 
     let spec = ConsoleSpawn {
         binary: pi_binary(daemon),
-        cwd: project_path,
+        cwd: project_path.clone(),
         session_id: id.clone(),
         session_file: None,
         name: params.name,
@@ -1580,6 +1583,7 @@ async fn sessions_create(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
     if let Err(message) = activate_console_session(daemon, &id, &session) {
         return Err(internal(message));
     }
+    crate::titles::spawn_if_auto_title(daemon, &id, &project_path, None);
 
     summary_json(daemon, &id)
 }
@@ -1679,6 +1683,12 @@ async fn sessions_resume(daemon: &Arc<Daemon>, request: &Request) -> Result<Valu
     if let Err(message) = activate_console_session(daemon, &summary.id, &session) {
         return Err(internal(message));
     }
+    crate::titles::spawn_if_auto_title(
+        daemon,
+        &summary.id,
+        &summary.project_path,
+        summary.pi_session_file.clone(),
+    );
     summary_json(daemon, &summary.id)
 }
 

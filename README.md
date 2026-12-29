@@ -4,7 +4,7 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.4.3), console-only sessions.** M0–M6 (T1–T24 and
+**Status: v1.0 complete and released (version 0.4.4), console-only sessions.** M0–M6 (T1–T24 and
 T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
 (`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
 supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and
@@ -56,6 +56,14 @@ The M2 GUI (Iced 0.14) provides:
   binary cannot be found;
 - history page with search and project/state filters and resume of closed sessions (resuming
   reattaches the console, which continues pi's session file when present);
+- automatic session titles: when a session starts with an auto placeholder title (`Session N` /
+  `Сессия N`, or no title), the daemon watches pi's session JSONL file for the first user message
+  and asks a one-shot `pi --print` call (no tools, extensions, skills, MCP, context files or
+  thinking; model `[general] default_model`, 30 s timeout) for a short 3–8 word title in the
+  message's language, falling back to the first line of the message when the call fails; custom
+  titles (a module item title, `sessions.rename`) are never replaced, and the new title arrives as
+  `sessions.updated` so the open tab, the session header and an open History page update live
+  ([ADR 0019](docs/adr/0019-session-title-generation.md));
 - Settings window from the topbar Settings button: interface language (English/Русский), Theme
   (Calm / Orca Neon), default model and default preset, selected from searchable dropdowns, plus
   Concurrent sessions (the `[general] max_concurrent_sessions` limit, default 3) as a numeric
@@ -187,7 +195,7 @@ The M6 additions provide the terminal tab, bar widget and packaging:
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0018)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0019)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
@@ -400,6 +408,11 @@ v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1
 - **Nexus and Trello modules are not shipped in v1.0** (planned for v1.1). Only the demo module
   (`hive-mod-demo`) ships and is enabled by default.
 - **No in-app diff review, commit or push.** Use the shell tab or your own git tooling.
+- **Automatic session titles cost one extra model request.** Sessions started with an auto
+  placeholder title (`Session N` / `Сессия N`) make one short `pi --print` request using
+  `general.default_model` (pi's default when it is empty) in a detached thread with a 30 s
+  timeout; sessions created with a custom title make no request, and a failed call falls back to
+  the first line of the first user message (ADR 0019).
 - **No full-text search across history and no export.** History search covers the session list;
   session text remains in pi's session files.
 - **Two built-in theme presets (Calm / Orca Neon) plus light/dark appearance.** Choose the preset

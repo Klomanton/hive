@@ -7,7 +7,9 @@ pub mod scheduling;
 pub mod subs;
 
 pub use config::{Config, ConfigError, Language, ThemePreset};
-pub use domain::{Project, SessionId, SessionState, SessionSummary, UnknownSessionState};
+pub use domain::{
+    is_auto_session_title, Project, SessionId, SessionState, SessionSummary, UnknownSessionState,
+};
 pub use paths::{Paths, PathsError};
 
 /// hive version, taken from the crate package version.

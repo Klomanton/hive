@@ -5,8 +5,8 @@ use hive_core::{Config, SessionState};
 use hive_daemon::DaemonError;
 use hive_testkit::{console_binary_path, SandboxEnv, CONSOLE_BANNER};
 use hive_ui::app::{
-    App, Message, CONTEXT_PANEL_WIDTH, SESSION_HEADER_HEIGHT, SIDEBAR_WIDTH, STATUS_BAR_HEIGHT,
-    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, WORKSPACE_CHROME,
+    App, AppPage, Message, CONTEXT_PANEL_WIDTH, SESSION_HEADER_HEIGHT, SIDEBAR_WIDTH,
+    STATUS_BAR_HEIGHT, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, WORKSPACE_CHROME,
 };
 use hive_ui::client::{ClientEvent, DaemonClient, EventSubscription};
 use hive_ui::clipboard::ClipboardError;
@@ -1312,6 +1312,82 @@ fn console_mouse_messages_are_ignored_and_selection_cleared_while_overlay_open()
         !output.contains("raw:1b5b3c"),
         "wheel over an open overlay must not reach the PTY: {output:?}"
     );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn generated_title_updates_open_tab_header_and_history() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_path = env.root().join("project");
+    std::fs::create_dir_all(&project_path).expect("create project dir");
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+
+    let session_id = connect_and_create(&mut app, &project_path);
+    let tab_title = |app: &App| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .find(|tab| tab.id == session_id)
+            .map(|tab| tab.title.clone())
+    };
+    let history_title = |app: &App| {
+        app.history()
+            .entries()
+            .iter()
+            .find(|entry| entry.id.as_str() == session_id)
+            .and_then(|entry| entry.title.clone())
+    };
+
+    let placeholder = format!("{} 1", i18n::session_default_title());
+    assert_eq!(tab_title(&app).as_deref(), Some(placeholder.as_str()));
+
+    // Open History before the pi session file appears so the test covers an already open view.
+    let _ = app.update(Message::OpenHistory);
+    assert_eq!(app.page(), AppPage::History);
+    assert!(
+        app.status().is_none(),
+        "sessions.list failed: {:?}",
+        app.status()
+    );
+    assert_eq!(history_title(&app).as_deref(), Some(placeholder.as_str()));
+
+    let sessions_dir = env.root().join(".pi/agent/sessions/--title-test--");
+    std::fs::create_dir_all(&sessions_dir).expect("create pi session dir");
+    let session_file = sessions_dir.join(format!("2026-12-29T00-00-00-000Z_{session_id}.jsonl"));
+    let jsonl = concat!(
+        r#"{"type":"session","version":3,"id":"x","timestamp":"2026-12-29T00:00:00.000Z","cwd":"/tmp/p"}"#,
+        "\n",
+        r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-29T00:00:01.000Z","message":{"role":"user","content":"Please fix the login bug","timestamp":1}}"#,
+        "\n",
+    );
+    std::fs::write(&session_file, jsonl).expect("write pi session file");
+
+    let updated = pump_until(&mut app, Duration::from_secs(8), |app| {
+        tab_title(app).as_deref() == Some("Fake generated title")
+    });
+    assert!(
+        updated,
+        "tab title did not update: {:?}, status={:?}",
+        tab_title(&app),
+        app.status()
+    );
+    assert_eq!(app.active_pane_title(), Some("Fake generated title"));
+
+    let history_updated = pump_until(&mut app, Duration::from_secs(2), |app| {
+        history_title(app).as_deref() == Some("Fake generated title")
+    });
+    assert!(
+        history_updated,
+        "open history entry did not update: {:?}",
+        history_title(&app)
+    );
+    assert_eq!(app.page(), AppPage::History);
 
     drop(app);
     shutdown_daemon(&socket_path, handle);

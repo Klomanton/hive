@@ -15,6 +15,14 @@
 //! the normal line protocol.
 //! `--exit-code <n>` / `FAKE_CONSOLE_EXIT_CODE` exit immediately; `FAKE_CONSOLE_HOLD_MS` keeps
 //! the process alive (and still processing lines) until the hold elapses or it is killed.
+//!
+//! Print mode: when any argument before the first `--` is `--print` or `-p`, it acts as a
+//! one-shot stand-in for `pi --print` (for example daemon title generation). It prints
+//! `FAKE_CONSOLE_TITLE` (or `Fake generated title` when unset) followed by a newline and exits 0,
+//! without printing the banner or entering the line loop; `FAKE_CONSOLE_TITLE_FAIL=1` instead
+//! exits 1 with no stdout. `FAKE_CONSOLE_TITLE_DELAY_MS` sleeps that many milliseconds before
+//! printing or failing. Argv is still recorded first, so `FAKE_CONSOLE_ARGV_FILE` captures the
+//! print-mode arguments.
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
@@ -35,6 +43,14 @@ fn main() {
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     record_argv(&args);
+    let print_mode = args
+        .iter()
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--print" || arg == "-p");
+    if print_mode {
+        return run_print_mode();
+    }
     print_banner();
 
     if let Some(code) = exit_code(&args) {
@@ -92,6 +108,22 @@ fn run() -> i32 {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+fn run_print_mode() -> i32 {
+    if let Some(delay_ms) = std::env::var("FAKE_CONSOLE_TITLE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+    if std::env::var("FAKE_CONSOLE_TITLE_FAIL").as_deref() == Ok("1") {
+        return 1;
+    }
+    let title =
+        std::env::var("FAKE_CONSOLE_TITLE").unwrap_or_else(|_| "Fake generated title".to_owned());
+    write_raw(&format!("{title}\n"));
+    0
 }
 
 enum LineOutcome {

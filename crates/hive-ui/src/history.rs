@@ -17,7 +17,8 @@ pub struct HistoryView {
 
 impl HistoryView {
     /// Builds the history view from session summaries loaded from `hive.db`.
-    pub fn new(sessions: Vec<SessionSummary>) -> Self {
+    pub fn new(mut sessions: Vec<SessionSummary>) -> Self {
+        sort_sessions(&mut sessions);
         let mut view = Self {
             sessions,
             ..Self::default()
@@ -35,6 +36,23 @@ impl HistoryView {
     /// Restricts the visible entries to one session state (`None` clears the state filter).
     pub fn filter_by_state(&mut self, state: Option<SessionState>) {
         self.state_filter = state;
+        self.refresh();
+    }
+
+    /// Inserts or replaces a session summary and re-applies the active filters and search.
+    ///
+    /// Keeps the store order (`updated_at DESC, id ASC`) that [`HistoryView::new`] receives.
+    pub fn upsert(&mut self, session: SessionSummary) {
+        if let Some(existing) = self
+            .sessions
+            .iter_mut()
+            .find(|entry| entry.id.as_str() == session.id.as_str())
+        {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+        sort_sessions(&mut self.sessions);
         self.refresh();
     }
 
@@ -111,4 +129,13 @@ impl HistoryView {
             .cloned()
             .collect();
     }
+}
+
+/// Sorts session summaries the same way `hive-store` lists them: `updated_at DESC, id ASC`.
+fn sort_sessions(sessions: &mut [SessionSummary]) {
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
 }
