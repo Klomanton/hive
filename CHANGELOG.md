@@ -5,7 +5,17 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.3] - 2026-12-29
+
+### Added
+
+- **External module processes (T78)**: `[modules.external.<id>]` loads any executable that
+  speaks the JSON-lines stdio protocol ([docs/module-protocol.md](docs/module-protocol.md),
+  [ADR 0017](docs/adr/0017-external-module-processes.md)) with a lazy start, a `hello`
+  handshake (`apiVersion: 1`), a 3 s per-call timeout and kill + lazy respawn after a timeout
+  or crash; secrets stay in the module's own CLI config and are rejected in hive's config.
+  Ships with the `fake-module` test fixture; the Nexus/Trello module processes themselves are
+  v1.1 (T79-T81).
 
 ### Fixed
 
@@ -270,6 +280,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.3.3]: https://github.com/Klomanton/hive/releases/tag/v0.3.3
 [0.3.2]: https://github.com/Klomanton/hive/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Klomanton/hive/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Klomanton/hive/releases/tag/v0.3.0

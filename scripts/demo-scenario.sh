@@ -22,7 +22,7 @@ fake-console and print a PASS/FAIL line per step plus a final `RESULT: PASS|FAIL
 
 phases (spec §17.1, §3 UC-1..UC-9):
   1. install/binaries sanity: `hived --version` and `hive-cli --version`
-     print 0.3.2; `hive-cli doctor --json` in a fresh sandbox reports
+     print 0.3.3; `hive-cli doctor --json` in a fresh sandbox reports
      ok=true with 0 failed checks
   2. daemon + project + session (UC-1/UC-2, console fake-console):
      projects.add, sessions.create, sessions.created event,
@@ -460,7 +460,7 @@ class Client:
             "hello",
             {
                 "client": "demo-scenario.sh",
-                "version": "0.3.2",
+                "version": "0.3.3",
                 "protocol": PROTOCOL_VERSION,
             },
         )
@@ -1172,7 +1172,7 @@ def phase7(socket_path, project_dir, db_path):
         )
         snapshot = control.request("state.snapshot", {})
         check(
-            isinstance(snapshot, dict) and snapshot.get("daemon_version") == "0.3.2",
+            isinstance(snapshot, dict) and snapshot.get("daemon_version") == "0.3.3",
             "daemon still answers state.snapshot after module failure",
             "state.snapshot = %r" % (snapshot,),
         )
@@ -1263,8 +1263,8 @@ def check_cli_status(json_path):
     check(
         isinstance(daemon, dict)
         and daemon.get("running") is True
-        and daemon.get("version") == "0.3.2",
-        "hive-cli status --json shows the daemon running with version 0.3.2",
+        and daemon.get("version") == "0.3.3",
+        "hive-cli status --json shows the daemon running with version 0.3.3",
         "hive-cli status --json daemon = %r" % (daemon,),
     )
     check(
@@ -1315,15 +1315,15 @@ phase_1() {
     echo
     echo "== Phase 1: install/binaries sanity =="
     local version
-    if version=$("$HIVED_BIN" --version 2>&1) && [ "$version" = "hived 0.3.2" ]; then
-        step_pass "hived --version prints hived 0.3.2"
+    if version=$("$HIVED_BIN" --version 2>&1) && [ "$version" = "hived 0.3.3" ]; then
+        step_pass "hived --version prints hived 0.3.3"
     else
-        step_fail "hived --version: expected 'hived 0.3.2', got '${version:-}'"
+        step_fail "hived --version: expected 'hived 0.3.3', got '${version:-}'"
     fi
-    if version=$("$HIVE_CLI" --version 2>&1) && [ "$version" = "hive-cli 0.3.2" ]; then
-        step_pass "hive-cli --version prints hive-cli 0.3.2"
+    if version=$("$HIVE_CLI" --version 2>&1) && [ "$version" = "hive-cli 0.3.3" ]; then
+        step_pass "hive-cli --version prints hive-cli 0.3.3"
     else
-        step_fail "hive-cli --version: expected 'hive-cli 0.3.2', got '${version:-}'"
+        step_fail "hive-cli --version: expected 'hive-cli 0.3.3', got '${version:-}'"
     fi
 
     create_sandbox p1-install
