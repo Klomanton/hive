@@ -17,6 +17,10 @@ path = "src/bin/fake-pi.rs"
 name = "fake-console"
 path = "src/bin/fake-console.rs"
 
+[[bin]]
+name = "fake-module"
+path = "src/bin/fake-module.rs"
+
 [dependencies]
 base64 = { workspace = true }
 serde = { workspace = true }

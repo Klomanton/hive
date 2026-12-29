@@ -94,20 +94,30 @@ impl ModuleHost {
     }
 
     /// Lists registered modules with metadata, enabled flag, health and last error.
+    ///
+    /// Disabled modules are not probed (an external module process would be started lazily by
+    /// its health check), and the health probe runs before reading version/display name so the
+    /// first `modules.list` reports the metadata from the module handshake.
     pub fn list(&self) -> Vec<ModuleInfo> {
         self.registry
             .list()
             .into_iter()
             .map(|module| {
                 let id = module.id().to_owned();
+                let enabled = self.enabled.iter().any(|enabled| enabled == &id);
                 let last_error = crate::lock(&self.state)
                     .get(&id)
                     .and_then(|state| state.last_error.clone());
+                let health = if enabled {
+                    safe_health(Arc::clone(&module))
+                } else {
+                    Health::Unavailable(format!("module `{id}` is disabled"))
+                };
                 ModuleInfo {
-                    enabled: self.enabled.iter().any(|enabled| enabled == &id),
+                    enabled,
                     version: module.version().to_owned(),
                     display_name: module.display_name().to_owned(),
-                    health: safe_health(Arc::clone(&module)),
+                    health,
                     id,
                     last_error,
                 }

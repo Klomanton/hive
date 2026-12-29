@@ -59,8 +59,8 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   stream used by `hived` for interactive `pi` console sessions) and `TerminalPane` (shell tab with
   plain-text screen output, see ADR 0010).
 - `hive-testkit` provides `fake-console` (interactive PTY stand-in for `pi`), the legacy
-  `fake-pi` JSONL binary, fixture/JSON helpers and `SandboxEnv` for isolated tests; only test
-  targets use it.
+  `fake-pi` JSONL binary, `fake-module` (external module process fixture), fixture/JSON helpers
+  and `SandboxEnv` for isolated tests; only test targets use it.
 
 ## 2. Process and IPC model
 
@@ -125,7 +125,8 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   `[general]` (`project_roots`, `max_concurrent_sessions`, `default_model`, `default_thinking`,
   `default_preset`, `ui_policy`), `[pi]` (`binary`, `agent_dir`, `extra_args`),
   `[notifications]` (`enabled`, `only_when_unfocused`, `on`), `[bar]` (`status_file`),
-  `[modules]` (`enabled`, per-module tables such as `[modules.demo]`), `[pipelines]` (parsed for
+  `[modules]` (`enabled`, per-module tables such as `[modules.demo]`, and external module launch
+  tables `[modules.external.<id>]` with `command`, `args`, `env`), `[pipelines]` (parsed for
   compatibility; hive-side orchestration is removed). Config validation rejects secret-like keys
   (token/password/secret/key with a value); credentials stay in external files and only their
   paths are known.
@@ -182,9 +183,15 @@ config compatibility. A planner preset can still be used by setting `[general] d
 
 - Kernel code never branches on a concrete tracker id. External sources implement the
   `hive-mod-api::Module` contract (`id`, `version`, `display_name`, `capabilities`, `fetch`,
-  `describe`, `actions`, `perform`, `configure`, `health`) and are registered in a `Registry`;
-  v1 statically registers only `hive-mod-demo`, and `[modules] enabled` selects active modules.
-  Nexus/Trello modules are planned for v1.1.
+  `describe`, `actions`, `perform`, `configure`, `health`) and are registered in a `Registry`.
+  The daemon statically registers only `hive-mod-demo`; in addition it loads external module
+  processes from `[modules.external.<id>]` (`command`, `args`, `env`) through the JSON-lines
+  stdio adapter `ExternalModule` (`hive-daemon/src/modules/external.rs`): lazy process start,
+  `hello` handshake with `apiVersion` matching, a 3 s deadline per call, and kill + lazy respawn
+  on timeout/crash. `[modules] enabled` selects active modules; disabled modules are never
+  spawned. The wire protocol is documented in [module-protocol.md](module-protocol.md), with the
+  decision in [ADR 0017](adr/0017-external-module-processes.md); Nexus and Trello are v1.1
+  modules built on it.
 - Isolation: `ModuleHost` runs every module call off the daemon task with a hard 3 s timeout and
   panic recovery (`catch_unwind`). A hanging, failing or panicking module marks only its own tab
   as `Error`, records `last_error` in memory and the `modules` table, and publishes a
@@ -266,7 +273,8 @@ independent of the app light/dark theme.
 
 - `hive-testkit` provides `fake-console` (PTY stand-in for interactive `pi`: ANSI banner,
   `echo:<line>`/`exit`/`fail`/`size`, optional argv/cwd/TERM recording), the older `fake-pi`
-  JSONL binary kept for testkit scenario tests, fixture files and `SandboxEnv`. `SandboxEnv` sets
+  JSONL binary kept for testkit scenario tests, `fake-module` (external module process speaking
+  `docs/module-protocol.md`), fixture files and `SandboxEnv`. `SandboxEnv` sets
   `HIVE_CONFIG_DIR`, `HIVE_DATA_DIR`, `HIVE_STATE_DIR`, `HIVE_RUNTIME_DIR`, `HOME` and XDG
   variables to a temporary directory and serializes environment mutation, so daemon/CLI/UI tests
   never touch real user state.

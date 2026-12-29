@@ -185,6 +185,8 @@ impl Default for TrelloTracker {
 pub struct Modules {
     pub enabled: Vec<String>,
     pub demo: DemoModuleConfig,
+    #[serde(default)]
+    pub external: std::collections::BTreeMap<String, ExternalModuleConfig>,
 }
 
 impl Default for Modules {
@@ -192,8 +194,18 @@ impl Default for Modules {
         Self {
             enabled: vec!["demo".to_owned()],
             demo: DemoModuleConfig::default(),
+            external: std::collections::BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ExternalModuleConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    /// Environment entries of the form `KEY=VALUE`.
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -286,6 +298,8 @@ pub enum ConfigError {
     Toml(TomlError),
     #[error("secret key `{key}` must not carry a value; hive does not store secrets")]
     SecretKey { key: String },
+    #[error("invalid env entry for external module `{module}`: {reason}")]
+    InvalidEnv { module: String, reason: String },
 }
 
 fn toml_error(error: toml::de::Error, source: &str) -> ConfigError {
@@ -357,6 +371,7 @@ impl Config {
         let value: toml::Value = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         reject_secrets(&value)?;
         let config: Config = toml::from_str(text).map_err(|error| toml_error(error, text))?;
+        validate_external_module_env(&config)?;
         Ok(config)
     }
 
@@ -449,4 +464,40 @@ fn carries_value(value: &toml::Value) -> bool {
         toml::Value::Table(table) => !table.is_empty(),
         _ => true,
     }
+}
+
+fn validate_external_module_env(config: &Config) -> Result<(), ConfigError> {
+    for (module_id, module) in &config.modules.external {
+        for entry in &module.env {
+            validate_env_entry(module_id, entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_env_entry(module_id: &str, entry: &str) -> Result<(), ConfigError> {
+    let Some((key, value)) = entry.split_once('=') else {
+        return Err(ConfigError::InvalidEnv {
+            module: module_id.to_owned(),
+            reason: "expected KEY=VALUE".to_owned(),
+        });
+    };
+    if key.is_empty() {
+        return Err(ConfigError::InvalidEnv {
+            module: module_id.to_owned(),
+            reason: "key must not be empty".to_owned(),
+        });
+    }
+    if key.contains('\0') || value.contains('\0') {
+        return Err(ConfigError::InvalidEnv {
+            module: module_id.to_owned(),
+            reason: "key and value must not contain NUL".to_owned(),
+        });
+    }
+    if is_secret_key(key) && !value.is_empty() {
+        return Err(ConfigError::SecretKey {
+            key: key.to_owned(),
+        });
+    }
+    Ok(())
 }

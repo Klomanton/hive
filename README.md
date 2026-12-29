@@ -122,6 +122,21 @@ The M4 additions provide the source-module system (v1):
 - the demo module (`hive-mod-demo`): 20 fixture items (including `demo-error` for intentional
   degradation), three write actions (`status.in_progress`, `status.review`, `comment`) with
   dry-run support, per-action rate limit 5/min and daily idempotency;
+- external module processes (v1.1, [ADR 0017](docs/adr/0017-external-module-processes.md)): any
+  executable speaking the JSON-lines stdio protocol ([docs/module-protocol.md](docs/module-protocol.md))
+  is loaded from `[modules.external.<id>]` with a lazy start, a `hello` handshake (`apiVersion: 1`),
+  a 3 s per-call timeout and kill + lazy respawn after a timeout or crash; secrets stay in the
+  module's own CLI config, never in hive's config. Example:
+
+  ```toml
+  [modules]
+  enabled = ["demo", "nexus"]
+
+  [modules.external.nexus]
+  command = "hive-mod-nexus"
+  args = []
+  env = ["PATH=/home/me/.local/bin:/usr/bin:/bin"]
+  ```
 - the action confirmation flow: an `ActionDialog` built from `ActionSpec` (text, duration and
   select fields), a dry-run payload preview, explicit confirmation, cancel that never mutates, and
   a sequential `ActionQueue` with rate-limit pausing and writes audited in `module_actions` with
@@ -165,7 +180,7 @@ The M6 additions provide the terminal tab, bar widget and packaging:
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0016)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0017)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
@@ -338,8 +353,9 @@ v1.0 deliberately ships a focused scope (see spec §1.2/§18 and `docs/plan-v1.1
   as a `/tmp/hive-paste-*` file path (see console controls) and pi then reads that path. Pasted
   image files stay in `/tmp` until cleaned up by the system, and the shell tab's input field
   receives images only (text is pasted by the widget itself).
-- **No worktree or git branch support in v1.** Agents work in the project's current working
-  directory; per-task worktrees are planned for v1.1.
+- **No worktree or git branch support (ADR 0009).** Agents work in the project's current working
+  directory; per-task worktrees and branches are not planned — the v1.1 plan of 2026-12-28
+  cancelled the worktree tasks (T28–T31) and the no-worktree rule stands.
 - **Nexus and Trello modules are not shipped in v1.0** (planned for v1.1). Only the demo module
   (`hive-mod-demo`) ships and is enabled by default.
 - **No in-app diff review, commit or push.** Use the shell tab or your own git tooling.

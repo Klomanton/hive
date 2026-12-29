@@ -29,8 +29,8 @@ use tokio::sync::mpsc;
 
 use crate::logging::Logger;
 use crate::modules::{
-    builtin_registry, ActionQueue, EventPublisher, LogHook, ModuleCache, ModuleHost, SystemClock,
-    WriteHook, DEFAULT_TIMEOUT,
+    registry_from_config, ActionQueue, EventPublisher, LogHook, ModuleCache, ModuleHost,
+    SystemClock, WriteHook, DEFAULT_TIMEOUT,
 };
 use crate::notify::{
     write_status_file, DaemonInfo, Notification, Notifier, NotifyEvent, StatusCounts, StatusFile,
@@ -292,7 +292,7 @@ impl Daemon {
         let pending_starts = Mutex::new(HashMap::new());
         let (updates, updates_rx) = mpsc::unbounded_channel();
         let (worker_tx, worker_rx) = std_mpsc::channel();
-        let module_registry = builtin_registry();
+        let (module_registry, module_warnings) = registry_from_config(&config);
         let enabled_modules = config.modules.enabled.clone();
         let daemon = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let publisher_weak = weak.clone();
@@ -377,6 +377,9 @@ impl Daemon {
                 },
             }
         });
+        for warning in &module_warnings {
+            daemon.log("warn", warning);
+        }
         apply_module_config(&daemon);
         let worker_daemon = Arc::downgrade(&daemon);
         let worker_handle = std::thread::Builder::new()
