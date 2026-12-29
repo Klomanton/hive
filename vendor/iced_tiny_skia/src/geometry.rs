@@ -180,45 +180,53 @@ impl geometry::frame::Backend for Frame {
             && scale_x > 0.0
             && scale_y > 0.0
         {
-            let (bounds, size, line_height) = if self.transform.is_identity() {
-                (
-                    Rectangle::new(
+            let (position, width, size, line_height) =
+                if self.transform.is_identity() {
+                    (
                         text.position,
-                        Size::new(text.max_width, f32::INFINITY),
-                    ),
-                    text.size,
-                    text.line_height,
-                )
-            } else {
-                let mut position = [tiny_skia::Point {
-                    x: text.position.x,
-                    y: text.position.y,
-                }];
+                        text.max_width,
+                        text.size,
+                        text.line_height,
+                    )
+                } else {
+                    let mut position = [tiny_skia::Point {
+                        x: text.position.x,
+                        y: text.position.y,
+                    }];
 
-                self.transform.map_points(&mut position);
+                    self.transform.map_points(&mut position);
 
-                let size = text.size.0 * scale_y;
+                    let size = text.size.0 * scale_y;
 
-                let line_height = match text.line_height {
-                    LineHeight::Absolute(size) => {
-                        LineHeight::Absolute(Pixels(size.0 * scale_y))
-                    }
-                    LineHeight::Relative(factor) => {
-                        LineHeight::Relative(factor)
-                    }
+                    let line_height = match text.line_height {
+                        LineHeight::Absolute(size) => {
+                            LineHeight::Absolute(Pixels(size.0 * scale_y))
+                        }
+                        LineHeight::Relative(factor) => {
+                            LineHeight::Relative(factor)
+                        }
+                    };
+
+                    (
+                        Point::new(position[0].x, position[0].y),
+                        text.max_width * scale_x,
+                        size.into(),
+                        line_height,
+                    )
                 };
 
-                (
-                    Rectangle {
-                        x: position[0].x,
-                        y: position[0].y,
-                        width: text.max_width * scale_x,
-                        height: f32::INFINITY,
-                    },
-                    size.into(),
-                    line_height,
-                )
-            };
+            let line_height = line_height.to_absolute(size);
+            // `split('\n')` counts a trailing newline as an extra (empty) line,
+            // unlike `lines()` which drops it.
+            let lines = text.content.split('\n').count() as f32;
+            // Local hive patch: keep canvas text bounds finite so `visible_bounds`
+            // and damage stay local to the text instead of covering the clip area.
+            // A small reserve keeps descenders/overhang inside the bounds even for
+            // single-line text; rounding up to whole pixels keeps damage rects
+            // pixel-aligned so the solid-quad fast path in `engine::draw_quad`
+            // stays available on partial repaints.
+            let height = (f32::from(line_height) * lines + 2.0).ceil();
+            let bounds = Rectangle::new(position, Size::new(width, height));
 
             // TODO: Honor layering!
             self.text.push(Text::Cached {
@@ -226,12 +234,12 @@ impl geometry::frame::Backend for Frame {
                 bounds,
                 color: text.color,
                 size,
-                line_height: line_height.to_absolute(size),
+                line_height,
                 font: text.font,
                 align_x: text.align_x,
                 align_y: text.align_y,
                 shaping: text.shaping,
-                clip_bounds: Rectangle::with_size(Size::INFINITE),
+                clip_bounds: self.clip_bounds,
             });
         } else {
             text.draw_with(|path, color| self.fill(&path, color));

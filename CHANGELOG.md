@@ -5,6 +5,35 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **GUI CPU usage in the console**: the console canvas now fills the viewport (`Length::Fill`;
+  the default was 100x100 and clipped the cursor and underlines), and the terminal background
+  is painted by the surrounding container (the full-canvas background fill primitive in
+  `ConsoleProgram::draw` is gone). In vendored `iced_tiny_skia`, canvas text moved from
+  infinite to finite bounds and frame clip bounds: the height and visible bounds are finite
+  now, while a canvas run still carries `max_width = inf` and clamps non-finite extents to
+  `1.0e9` when culling against damage. `draw_text` computes conservative ink bounds honouring
+  text alignment, reuses the already-installed clip mask whenever the element clip matches
+  it instead of clearing/refilling the whole mask for every text run, and damage diffing
+  compares `Item::Group` primitives deeply (with a 1 px text damage margin) so unchanged
+  canvas geometry and unchanged console rows no longer trigger full-canvas repaints. Empty
+  (zero-area) glyphs such as spaces are remembered in a negative glyph cache instead of
+  re-rasterizing through swash every frame, the console view drops invisible trailing spaces
+  from text runs (keeping inner spaces and underlined blank cells), and plain solid quads
+  without shadow, border or rounded corners are cropped to the damage region and filled
+  without the full-canvas path under a clip mask when the cropped rect is pixel-aligned
+  (fractional quads keep the anti-aliased path). Text groups now store
+  `clip_bounds * transformation` like primitive groups, so canvas text shifted
+  by a translation is clipped to its real frame; the clip mask is adjusted
+  once per text group only when its clip differs from the layer (never per
+  ordinary text widget), `Layer::damage` uses the same alignment-aware ink
+  bounds and considers changed item transformation/clip bounds, and damage for
+  primitives is padded by 1 px (strokes also include half their width). The
+  solid-quad fast path requires a pure uniform non-negative scale.
+
 ## [0.3.2] - 2026-12-28
 
 ### Added

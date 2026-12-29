@@ -132,14 +132,20 @@ impl Renderer {
                     let render_span = debug::render(debug::Primitive::Triangle);
 
                     for group in &layer.primitives {
-                        let Some(group_bounds) = (group.clip_bounds()
-                            * scale_factor)
-                            .intersection(&layer_bounds)
-                        else {
-                            continue;
+                        let group_bounds = match group {
+                            layer::Item::Live(_) => layer_bounds,
+                            _ => match (group.clip_bounds() * scale_factor)
+                                .intersection(&layer_bounds)
+                            {
+                                Some(bounds) => bounds,
+                                None => continue,
+                            },
                         };
 
-                        engine::adjust_clip_mask(clip_mask, group_bounds);
+                        let changed_mask = group_bounds != layer_bounds;
+                        if changed_mask {
+                            engine::adjust_clip_mask(clip_mask, group_bounds);
+                        }
 
                         for primitive in group.as_slice() {
                             self.engine.draw_primitive(
@@ -152,7 +158,9 @@ impl Renderer {
                             );
                         }
 
-                        engine::adjust_clip_mask(clip_mask, layer_bounds);
+                        if changed_mask {
+                            engine::adjust_clip_mask(clip_mask, layer_bounds);
+                        }
                     }
 
                     render_span.finish();
@@ -178,6 +186,28 @@ impl Renderer {
                     let render_span = debug::render(debug::Primitive::Image);
 
                     for group in &layer.text {
+                        // `Item::Live` has `clip_bounds() == Rectangle::INFINITE`;
+                        // do not rely on arithmetic with infinities (`-inf + inf`
+                        // is NaN) — its clip is the whole layer. Canvas/sub-layer
+                        // groups carry `clip_bounds * transformation` already.
+                        let group_bounds = match group {
+                            layer::Item::Live(_) => layer_bounds,
+                            _ => match (group.clip_bounds() * scale_factor)
+                                .intersection(&layer_bounds)
+                            {
+                                Some(bounds) => bounds,
+                                None => continue,
+                            },
+                        };
+
+                        // The mask already equals `layer_bounds`; only touch it
+                        // when this group's clip actually differs (canvas/sublayer),
+                        // never per ordinary text widget.
+                        let changed_mask = group_bounds != layer_bounds;
+                        if changed_mask {
+                            engine::adjust_clip_mask(clip_mask, group_bounds);
+                        }
+
                         for text in group.as_slice() {
                             self.engine.draw_text(
                                 text,
@@ -185,8 +215,12 @@ impl Renderer {
                                     * group.transformation(),
                                 pixels,
                                 clip_mask,
-                                layer_bounds,
+                                group_bounds,
                             );
+                        }
+
+                        if changed_mask {
+                            engine::adjust_clip_mask(clip_mask, layer_bounds);
                         }
                     }
 

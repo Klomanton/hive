@@ -1,7 +1,9 @@
 use crate::Primitive;
 use crate::core::renderer::Quad;
+use crate::core::text::Alignment;
 use crate::core::{
-    Background, Color, Gradient, Rectangle, Size, Transformation, Vector,
+    alignment, Background, Color, Gradient, Point, Rectangle, Size,
+    Transformation, Vector,
 };
 use crate::graphics::{Image, Text};
 use crate::text;
@@ -60,6 +62,67 @@ impl Engine {
             *radius = (*radius)
                 .min(quad.bounds.width / 2.0)
                 .min(quad.bounds.height / 2.0);
+        }
+
+        // Local hive patch: plain solid quads (no shadow, border or rounded
+        // corners) do not need a full-canvas path rasterized under the clip
+        // mask. Crop the physical rect to the clip/damage region and fill it
+        // directly with an identity transform and no mask; everything outside
+        // `clip_bounds` must stay untouched anyway. This fast path is only
+        // valid when the cropped rect is pixel-aligned: a quad with fractional
+        // edges would otherwise lose its anti-aliased edges (and partial
+        // damage would no longer match a full frame), so fractional quads fall
+        // through to the regular anti-aliased path below. It also requires a
+        // pure uniform (non-negative) scale plus translation, so a rotated or
+        // skewed transform can never be cropped as an axis-aligned rectangle.
+        if quad.shadow.color.a <= 0.0
+            && quad.border.width <= 0.0
+            && fill_border_radius.iter().all(|&radius| radius == 0.0)
+            && is_axis_aligned_scale(transformation)
+        {
+            if let Background::Color(color) = background {
+                let Some(visible) =
+                    physical_bounds.intersection(&clip_bounds)
+                else {
+                    return;
+                };
+
+                let pixel_aligned = [
+                    visible.x,
+                    visible.y,
+                    visible.width,
+                    visible.height,
+                ]
+                .into_iter()
+                .all(|value| (value - value.round()).abs() <= 1.0e-3);
+
+                if pixel_aligned {
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(
+                        visible.x,
+                        visible.y,
+                        visible.width,
+                        visible.height,
+                    ) {
+                        let path = tiny_skia::PathBuilder::from_rect(rect);
+
+                        pixels.fill_path(
+                            &path,
+                            &tiny_skia::Paint {
+                                shader: tiny_skia::Shader::SolidColor(
+                                    into_color(*color),
+                                ),
+                                anti_alias: false,
+                                ..tiny_skia::Paint::default()
+                            },
+                            tiny_skia::FillRule::default(),
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
+
+                    return;
+                }
+            }
         }
 
         let path = rounded_rectangle(quad.bounds, fill_border_radius);
@@ -329,6 +392,11 @@ impl Engine {
         clip_mask: &mut tiny_skia::Mask,
         clip_bounds: Rectangle,
     ) {
+        // Invariant: the caller (`lib.rs`) has already set `clip_mask` equal
+        // to `clip_bounds` for every text element before calling `draw_text`
+        // (per text group it installs `group.clip_bounds() ∩ layer_bounds`;
+        // top-level `Item::Live` text has `clip_bounds() == INFINITE`, so its
+        // group bounds are `layer_bounds`).
         match text {
             Text::Paragraph {
                 paragraph,
@@ -338,36 +406,35 @@ impl Engine {
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
-                let Some(clip_bounds) = clip_bounds
+                let Some(effective) = clip_bounds
                     .intersection(&(*local_clip_bounds * transformation))
                 else {
                     return;
                 };
 
-                let physical_bounds =
+                let ink =
                     Rectangle::new(*position, paragraph.min_bounds)
                         * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                if !effective.intersects(&ink) {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
+                let (mask, restore) =
+                    clip_mask_for(clip_mask, ink, effective, clip_bounds);
 
                 self.text_pipeline.draw_paragraph(
                     paragraph,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    mask,
                     transformation,
                 );
+
+                if restore {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Editor {
                 editor,
@@ -377,35 +444,34 @@ impl Engine {
                 transformation: local_transformation,
             } => {
                 let transformation = transformation * *local_transformation;
-                let Some(clip_bounds) = clip_bounds
+                let Some(effective) = clip_bounds
                     .intersection(&(*local_clip_bounds * transformation))
                 else {
                     return;
                 };
 
-                let physical_bounds =
+                let ink =
                     Rectangle::new(*position, editor.bounds) * transformation;
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                if !effective.intersects(&ink) {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
+                let (mask, restore) =
+                    clip_mask_for(clip_mask, ink, effective, clip_bounds);
 
                 self.text_pipeline.draw_editor(
                     editor,
                     *position,
                     *color,
                     pixels,
-                    clip_mask,
+                    mask,
                     transformation,
                 );
+
+                if restore {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Cached {
                 content,
@@ -419,19 +485,23 @@ impl Engine {
                 shaping,
                 clip_bounds: local_clip_bounds,
             } => {
-                let physical_bounds = *local_clip_bounds * transformation;
+                let Some(effective) = (*local_clip_bounds * transformation)
+                    .intersection(&clip_bounds)
+                else {
+                    return;
+                };
 
-                if !clip_bounds.intersects(&physical_bounds) {
+                // Conservative ink rectangle of the run (alignment, padded
+                // for glyph overhang), then transformed to screen space.
+                let ink = cached_ink_bounds(*bounds, *align_x, *align_y)
+                    * transformation;
+
+                if !effective.intersects(&ink) {
                     return;
                 }
 
-                let clip_mask = match physical_bounds.is_within(&clip_bounds) {
-                    true => None,
-                    false => {
-                        adjust_clip_mask(clip_mask, clip_bounds);
-                        Some(clip_mask as &_)
-                    }
-                };
+                let (mask, restore) =
+                    clip_mask_for(clip_mask, ink, effective, clip_bounds);
 
                 self.text_pipeline.draw_cached(
                     content,
@@ -444,9 +514,14 @@ impl Engine {
                     *align_y,
                     *shaping,
                     pixels,
-                    clip_mask,
+                    mask,
+                    effective,
                     transformation,
                 );
+
+                if restore {
+                    adjust_clip_mask(clip_mask, clip_bounds);
+                }
             }
             Text::Raw {
                 raw,
@@ -835,6 +910,120 @@ fn rounded_box_sdf(
     let y = (to_center.y.abs() - size.height() + radius).max(0.0);
 
     (x.powf(2.0) + y.powf(2.0)).sqrt() - radius
+}
+
+/// Conservative ink rectangle of a cached text run in the run's local space.
+///
+/// Takes the anchor rectangle (`bounds`), shifts it the same way
+/// `text::draw_cached` does for alignment (Center/Right shift left,
+/// Center/Bottom shift up), clamps non-finite extents (canvas runs carry
+/// `max_width = INFINITY`, and transforming a rectangle with an infinite
+/// extent can yield `0.0 * inf = NaN`, breaking `intersection`) and pads by
+/// 4 px for glyph overhang (italics, tight line heights, multiple lines) and
+/// anti-aliasing. Shared by `Engine::draw_text` culling and `Layer::damage`.
+pub(crate) fn cached_ink_bounds(
+    bounds: Rectangle,
+    align_x: Alignment,
+    align_y: alignment::Vertical,
+) -> Rectangle {
+    let mut run_size = bounds.size();
+
+    if !run_size.width.is_finite() {
+        run_size.width = 1.0e9;
+    }
+
+    if !run_size.height.is_finite() {
+        run_size.height = 1.0e9;
+    }
+
+    let run_x = match align_x {
+        Alignment::Center => bounds.x - run_size.width / 2.0,
+        Alignment::Right => bounds.x - run_size.width,
+        Alignment::Default | Alignment::Left | Alignment::Justified => {
+            bounds.x
+        }
+    };
+
+    let run_y = match align_y {
+        alignment::Vertical::Center => bounds.y - run_size.height / 2.0,
+        alignment::Vertical::Bottom => bounds.y - run_size.height,
+        alignment::Vertical::Top => bounds.y,
+    };
+
+    Rectangle::new(Point::new(run_x, run_y), run_size).expand(4.0)
+}
+
+/// Ink bounds of a text primitive in its local space, honouring alignment for
+/// cached runs (unlike `Text::visible_bounds`, which uses the anchor rect and
+/// misses ink shifted left/up by Center/Right/Bottom alignment).
+pub(crate) fn text_ink_bounds(text: &Text) -> Option<Rectangle> {
+    match text {
+        Text::Cached {
+            bounds,
+            clip_bounds,
+            align_x,
+            align_y,
+            ..
+        } => {
+            let ink = cached_ink_bounds(*bounds, *align_x, *align_y);
+
+            if *clip_bounds == Rectangle::INFINITE {
+                Some(ink)
+            } else {
+                ink.intersection(clip_bounds)
+            }
+        }
+        _ => text.visible_bounds(),
+    }
+}
+
+/// Whether `transformation` is a pure uniform non-negative scale plus
+/// translation (no rotation, skew or reflection).
+fn is_axis_aligned_scale(transformation: Transformation) -> bool {
+    let scale = transformation.scale_factor();
+
+    if !(scale > 0.0 && scale.is_finite()) {
+        return false;
+    }
+
+    let matrix: [f32; 16] = transformation.into();
+    let expected: [f32; 16] = Transformation::scale(scale).into();
+
+    // Translation lives in the last column (indices 12..15); compare the
+    // linear part and the homogeneous bottom row.
+    (0..12)
+        .chain(15..16)
+        .all(|index| (matrix[index] - expected[index]).abs() <= 1.0e-6)
+}
+
+/// Picks the clip mask for a text element and reports whether it must be
+/// restored afterwards.
+///
+/// Invariant: the caller (`lib.rs`) has set `clip_mask` equal to
+/// `clip_bounds` before every text element (per group it installs
+/// `group.clip_bounds() ∩ layer_bounds`; top-level `Item::Live` text has
+/// infinite group clip bounds, so its `clip_bounds` is `layer_bounds`).
+///
+/// - `ink` fully inside `effective` (the element's own clip ∩ `clip_bounds`):
+///   no mask is needed at all (`None`);
+/// - `effective == clip_bounds`: the already-installed mask is exactly right
+///   and is reused untouched (`Some(&*clip_mask)`, no restore);
+/// - otherwise: narrow the mask to `effective` (`Some(&*clip_mask)`) and
+///   restore it to `clip_bounds` after drawing the element.
+fn clip_mask_for<'a>(
+    clip_mask: &'a mut tiny_skia::Mask,
+    ink: Rectangle,
+    effective: Rectangle,
+    clip_bounds: Rectangle,
+) -> (Option<&'a tiny_skia::Mask>, bool) {
+    if ink.is_within(&effective) {
+        (None, false)
+    } else if effective == clip_bounds {
+        (Some(clip_mask), false)
+    } else {
+        adjust_clip_mask(clip_mask, effective);
+        (Some(clip_mask), true)
+    }
 }
 
 pub fn adjust_clip_mask(clip_mask: &mut tiny_skia::Mask, bounds: Rectangle) {

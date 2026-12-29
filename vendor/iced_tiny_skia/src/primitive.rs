@@ -27,7 +27,18 @@ impl Primitive {
     pub fn visible_bounds(&self) -> Rectangle {
         let bounds = match self {
             Primitive::Fill { path, .. } => path.bounds(),
-            Primitive::Stroke { path, .. } => path.bounds(),
+            Primitive::Stroke { path, stroke, .. } => {
+                let bounds = path.bounds();
+                let half_width = stroke.width / 2.0;
+
+                tiny_skia::Rect::from_ltrb(
+                    bounds.left() - half_width,
+                    bounds.top() - half_width,
+                    bounds.right() + half_width,
+                    bounds.bottom() + half_width,
+                )
+                .unwrap_or(bounds)
+            }
         };
 
         Rectangle {

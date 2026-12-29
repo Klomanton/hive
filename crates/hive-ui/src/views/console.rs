@@ -73,14 +73,18 @@ pub fn view<'a>(pane: &'a ConsolePane) -> Element<'a, Message> {
     if !pane.attached {
         return disconnected();
     }
-    let surface = container(canvas(ConsoleProgram { pane }))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(0)
-        .style(|_theme: &Theme| container::Style {
-            background: Some(TERMINAL_BG.into()),
-            ..container::Style::default()
-        });
+    let surface = container(
+        canvas(ConsoleProgram { pane })
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(0)
+    .style(|_theme: &Theme| container::Style {
+        background: Some(TERMINAL_BG.into()),
+        ..container::Style::default()
+    });
     if pane.alive {
         return surface.into();
     }
@@ -229,9 +233,10 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        // The terminal keeps its own colors independent of the app light/dark theme: paint the
-        // whole pane (including any area beyond the grid) with the Orca terminal background.
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), TERMINAL_BG);
+        // The terminal keeps its own colors independent of the app light/dark theme: the
+        // surrounding container paints the Orca terminal background over the whole pane, so
+        // this canvas only fills cells that differ from `TERMINAL_BG` (cell background, cursor,
+        // underline). A full-size fill here would repaint the entire viewport on every frame.
         let default_fg = TERMINAL_FG;
         let default_bg = TERMINAL_BG;
         let screen = self.pane.screen();
@@ -324,7 +329,7 @@ fn collect_text_runs(
         );
         if cell.is_wide() {
             if let Some(run) = current.take() {
-                runs.push(run);
+                push_trimmed_run(&mut runs, run);
             }
             let span = if col + 1 < cols { 2 } else { 1 };
             runs.push(TextRun {
@@ -346,7 +351,7 @@ fn collect_text_runs(
                 continue;
             }
             if let Some(run) = current.take() {
-                runs.push(run);
+                push_trimmed_run(&mut runs, run);
             }
         }
         current = Some(TextRun {
@@ -359,9 +364,34 @@ fn collect_text_runs(
         col += 1;
     }
     if let Some(run) = current.take() {
-        runs.push(run);
+        push_trimmed_run(&mut runs, run);
     }
     runs
+}
+
+/// Pushes a finished run, dropping invisible trailing space cells.
+///
+/// A terminal row is padded with spaces up to `cols`, so without this almost
+/// every row emitted a text run containing mostly empty space glyphs. Inner
+/// spaces stay (they position later words), and underlined runs keep trailing
+/// spaces because blank underlined cells paint a visible underline in
+/// `draw_text_run`.
+fn push_trimmed_run(runs: &mut Vec<TextRun>, mut run: TextRun) {
+    if run.wide || run.style.underline {
+        runs.push(run);
+        return;
+    }
+    let trimmed = run.text.trim_end_matches(' ');
+    let removed = run.text.len() - trimmed.len();
+    if removed == 0 {
+        runs.push(run);
+        return;
+    }
+    run.text.truncate(trimmed.len());
+    run.cols = run.cols.saturating_sub(removed as u16);
+    if run.cols > 0 && !run.text.is_empty() {
+        runs.push(run);
+    }
 }
 
 fn cell_contents(cell: Option<&vt100::Cell>) -> String {
@@ -538,6 +568,44 @@ mod tests {
             inside,
         )
         .is_none());
+    }
+
+    #[test]
+    fn collect_text_runs_trims_trailing_spaces_but_keeps_inner_and_underlined() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(1).expect("rows"),
+            NonZeroU16::new(12).expect("cols"),
+            0,
+        );
+        parser.process(b"a b   ");
+        let runs = collect_text_runs(parser.screen(), 0, 12, TERMINAL_FG, TERMINAL_BG, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "a b");
+        assert_eq!(runs[0].cols, 3);
+
+        let mut blank = vt100::Parser::new(
+            NonZeroU16::new(1).expect("rows"),
+            NonZeroU16::new(8).expect("cols"),
+            0,
+        );
+        blank.process(b"        ");
+        let runs = collect_text_runs(blank.screen(), 0, 8, TERMINAL_FG, TERMINAL_BG, None);
+        assert!(
+            runs.is_empty(),
+            "all-space row must not emit text runs: {runs:?}"
+        );
+
+        // Underlined blank cells paint a visible underline, so keep their spaces.
+        let mut underlined = vt100::Parser::new(
+            NonZeroU16::new(1).expect("rows"),
+            NonZeroU16::new(6).expect("cols"),
+            0,
+        );
+        underlined.process(b"\x1b[4mhi   ");
+        let runs = collect_text_runs(underlined.screen(), 0, 6, TERMINAL_FG, TERMINAL_BG, None);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "hi   ");
+        assert_eq!(runs[0].cols, 5);
     }
 
     #[test]

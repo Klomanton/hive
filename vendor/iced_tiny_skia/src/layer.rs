@@ -1,4 +1,5 @@
 use crate::Primitive;
+use crate::engine;
 use crate::core::renderer::Quad;
 use crate::core::{
     self, Background, Color, Point, Rectangle, Svg, Transformation,
@@ -114,8 +115,11 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        self.text
-            .push(Item::Group(text, clip_bounds, transformation));
+        self.text.push(Item::Group(
+            text,
+            clip_bounds * transformation,
+            transformation,
+        ));
     }
 
     pub fn draw_text_cache(
@@ -124,8 +128,11 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        self.text
-            .push(Item::Cached(text, clip_bounds, transformation));
+        self.text.push(Item::Cached(
+            text,
+            clip_bounds * transformation,
+            transformation,
+        ));
     }
 
     pub fn draw_image(&mut self, image: Image, transformation: Transformation) {
@@ -232,21 +239,29 @@ impl Layer {
         let text = damage::diff(
             &previous.text,
             &current.text,
-            |item| {
-                item.as_slice()
-                    .iter()
-                    .filter_map(Text::visible_bounds)
-                    .map(|bounds| bounds * item.transformation())
-                    .collect()
-            },
+            text_item_bounds,
             |text_a, text_b| {
+                // A moved or re-clipped text group/run changes every text
+                // primitive in it even when the text contents are identical
+                // (e.g. a canvas shifted by a translation).
+                if text_a.transformation() != text_b.transformation()
+                    || text_a.clip_bounds() != text_b.clip_bounds()
+                {
+                    return text_item_bounds(text_a)
+                        .into_iter()
+                        .chain(text_item_bounds(text_b))
+                        .collect();
+                }
+
                 damage::list(
                     text_a.as_slice(),
                     text_b.as_slice(),
                     |text| {
-                        text.visible_bounds()
+                        engine::text_ink_bounds(text)
                             .into_iter()
-                            .map(|bounds| bounds * text_a.transformation())
+                            .map(|bounds| {
+                                (bounds * text_a.transformation()).expand(1.0)
+                            })
                             .collect()
                     },
                     |text_a, text_b| text_a == text_b,
@@ -258,18 +273,23 @@ impl Layer {
             &previous.primitives,
             &current.primitives,
             |item| match item {
-                Item::Live(primitive) => vec![primitive.visible_bounds()],
+                Item::Live(primitive) => {
+                    vec![primitive.visible_bounds().expand(1.0)]
+                }
                 Item::Group(primitives, group_bounds, transformation) => {
+                    let group_bounds = group_bounds.expand(1.0);
+
                     primitives
                         .as_slice()
                         .iter()
                         .map(Primitive::visible_bounds)
                         .map(|bounds| bounds * *transformation)
-                        .filter_map(|bounds| bounds.intersection(group_bounds))
+                        .map(|bounds| bounds.expand(1.0))
+                        .filter_map(|bounds| bounds.intersection(&group_bounds))
                         .collect()
                 }
                 Item::Cached(_primitives, bounds, _transformation) => {
-                    vec![*bounds]
+                    vec![bounds.expand(1.0)]
                 }
             },
             |primitive_a, primitive_b| match (primitive_a, primitive_b) {
@@ -278,6 +298,14 @@ impl Layer {
                     Item::Cached(cache_b, bounds_b, transformation_b),
                 ) => {
                     Arc::ptr_eq(cache_a, cache_b)
+                        && bounds_a == bounds_b
+                        && transformation_a == transformation_b
+                }
+                (
+                    Item::Group(primitives_a, bounds_a, transformation_a),
+                    Item::Group(primitives_b, bounds_b, transformation_b),
+                ) => {
+                    primitives_a == primitives_b
                         && bounds_a == bounds_b
                         && transformation_a == transformation_b
                 }
@@ -297,6 +325,14 @@ impl Layer {
         damage.extend(images);
         damage
     }
+}
+
+fn text_item_bounds(item: &Item<Text>) -> Vec<Rectangle> {
+    item.as_slice()
+        .iter()
+        .filter_map(engine::text_ink_bounds)
+        .map(|bounds| (bounds * item.transformation()).expand(1.0))
+        .collect()
 }
 
 impl Default for Layer {

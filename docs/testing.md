@@ -22,6 +22,7 @@ cargo test -p hive-term console -- --list  # list tests in one binary
 - `scripts/test-foundation.sh` runs `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
   It must stay green at every commit.
+- Vendored renderer tests: `cargo test -p iced_tiny_skia` runs the `vendor/iced_tiny_skia` unit tests, including the `text::tests::empty_glyphs_are_negatively_cached` regression test for the negative cache of empty (zero-area) glyphs such as spaces.
 - `cargo test --workspace` runs the whole suite (0 ignored except the manual
   `hive-ui/tests/draw_bench.rs` perf benchmark, which is `#[ignore = "manual perf bench"]`); the
   exact test count changes over time, so do not hard-code expectations in docs or CI.

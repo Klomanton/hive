@@ -1,6 +1,6 @@
 use crate::core::alignment;
 use crate::core::text::{Alignment, Shaping};
-use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
+use crate::core::{Color, Font, Pixels, Point, Rectangle, Size, Transformation};
 use crate::graphics::text::cache::{self, Cache};
 use crate::graphics::text::editor;
 use crate::graphics::text::font_system;
@@ -67,6 +67,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
@@ -95,10 +96,12 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_cached(
         &mut self,
         content: &str,
@@ -112,6 +115,7 @@ impl Pipeline {
         shaping: Shaping,
         pixels: &mut tiny_skia::PixmapMut<'_>,
         clip_mask: Option<&tiny_skia::Mask>,
+        effective_clip: Rectangle,
         transformation: Transformation,
     ) {
         let line_height = f32::from(line_height);
@@ -157,6 +161,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            Some(effective_clip),
             transformation,
         );
     }
@@ -181,6 +186,7 @@ impl Pipeline {
             color,
             pixels,
             clip_mask,
+            None,
             transformation,
         );
     }
@@ -191,6 +197,7 @@ impl Pipeline {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     font_system: &mut cosmic_text::FontSystem,
     glyph_cache: &mut GlyphCache,
@@ -200,6 +207,7 @@ fn draw(
     color: Color,
     pixels: &mut tiny_skia::PixmapMut<'_>,
     clip_mask: Option<&tiny_skia::Mask>,
+    effective_clip: Option<Rectangle>,
     transformation: Transformation,
 ) {
     let position = position * transformation;
@@ -231,18 +239,46 @@ fn draw(
                         .map(|c| c.a() as f32 / 255.0)
                         .unwrap_or(1.0);
 
+                let dest_x = physical_glyph.x + placement.left;
+                let dest_y = physical_glyph.y - placement.top
+                    + (run.line_y * transformation.scale_factor()).round()
+                        as i32;
+
+                // Local hive patch: a canvas text run carries
+                // `max_width = inf` (so its conservative anchor bounds are
+                // clamped to `1e9`), which would keep a clip mask alive for
+                // every run on a full frame. Now that the glyph bitmap's
+                // destination rect is known, drop the mask per glyph when the
+                // glyph already lies inside the effective clip.
+                let glyph_clip_mask = match (clip_mask, effective_clip) {
+                    (Some(mask), Some(bounds)) => {
+                        let destination = Rectangle::new(
+                            Point::new(dest_x as f32, dest_y as f32),
+                            Size::new(
+                                placement.width as f32,
+                                placement.height as f32,
+                            ),
+                        );
+
+                        if destination.is_within(&bounds) {
+                            None
+                        } else {
+                            Some(mask)
+                        }
+                    }
+                    (mask, _) => mask,
+                };
+
                 pixels.draw_pixmap(
-                    physical_glyph.x + placement.left,
-                    physical_glyph.y - placement.top
-                        + (run.line_y * transformation.scale_factor()).round()
-                            as i32,
+                    dest_x,
+                    dest_y,
                     pixmap,
                     &tiny_skia::PixmapPaint {
                         opacity,
                         ..tiny_skia::PixmapPaint::default()
                     },
                     tiny_skia::Transform::identity(),
-                    clip_mask,
+                    glyph_clip_mask,
                 );
             }
         }
@@ -261,8 +297,18 @@ struct GlyphCache {
         (cosmic_text::CacheKey, [u8; 3]),
         (Vec<u32>, cosmic_text::Placement),
     >,
+    // Local hive patch: negative cache for glyphs with zero-area images
+    // (spaces and other empty glyphs). `swash.get_image_uncached` returns an
+    // image with `placement.width * height == 0` and `allocate` used to return
+    // `None` without remembering it, so every space in every text run paid for
+    // a fresh swash lookup on every frame. Bounded and pruned like `entries`.
+    empty: FxHashSet<(cosmic_text::CacheKey, [u8; 3])>,
     recently_used: FxHashSet<(cosmic_text::CacheKey, [u8; 3])>,
     trim_count: usize,
+    // Test-only counter of actual `swash.get_image_uncached` lookups, used to
+    // prove the negative cache skips swash on repeated draws.
+    #[cfg(test)]
+    swash_calls: usize,
 }
 
 impl GlyphCache {
@@ -283,14 +329,27 @@ impl GlyphCache {
         let [r, g, b, _a] = color.into_rgba8();
         let key = (cache_key, [r, g, b]);
 
+        if self.empty.contains(&key) {
+            let _ = self.recently_used.insert(key);
+            return None;
+        }
+
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
             // TODO: Outline support
+            #[cfg(test)]
+            {
+                self.swash_calls += 1;
+            }
+
             let image = swash.get_image_uncached(font_system, cache_key)?;
 
             let glyph_size = image.placement.width as usize
                 * image.placement.height as usize;
 
             if glyph_size == 0 {
+                drop(entry);
+                let _ = self.empty.insert(key);
+                let _ = self.recently_used.insert(key);
                 return None;
             }
 
@@ -359,15 +418,69 @@ impl GlyphCache {
         {
             self.entries
                 .retain(|key, _| self.recently_used.contains(key));
+            self.empty
+                .retain(|key| self.recently_used.contains(key));
 
             self.recently_used.clear();
 
             self.entries.shrink_to(Self::CAPACITY_LIMIT);
+            self.empty.shrink_to(Self::CAPACITY_LIMIT);
             self.recently_used.shrink_to(Self::CAPACITY_LIMIT);
 
             self.trim_count = 0;
         } else {
             self.trim_count += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::alignment;
+    use crate::core::text::{Alignment, Shaping};
+    use crate::core::{Font, Pixels, Point, Size, Transformation};
+
+    #[test]
+    fn empty_glyphs_are_negatively_cached() {
+        let mut pipeline = Pipeline::new();
+        let mut pixmap =
+            tiny_skia::Pixmap::new(160, 48).expect("create pixmap");
+
+        let draw = |pipeline: &mut Pipeline, pixmap: &mut tiny_skia::Pixmap| {
+            let mut pixels = pixmap.as_mut();
+            pipeline.draw_cached(
+                "a b  c",
+                Rectangle::new(Point::ORIGIN, Size::new(160.0, 48.0)),
+                Color::BLACK,
+                Pixels(14.0),
+                Pixels(18.0),
+                Font::default(),
+                Alignment::Left,
+                alignment::Vertical::Top,
+                Shaping::Advanced,
+                &mut pixels,
+                None,
+                Rectangle::new(Point::ORIGIN, Size::new(160.0, 48.0)),
+                Transformation::IDENTITY,
+            );
+            pipeline.glyph_cache.swash_calls
+        };
+
+        let first = draw(&mut pipeline, &mut pixmap);
+        assert!(
+            first > 0,
+            "first draw must rasterize glyphs through swash"
+        );
+        assert!(
+            !pipeline.glyph_cache.empty.is_empty(),
+            "space glyphs must be recorded in the negative cache"
+        );
+
+        let second = draw(&mut pipeline, &mut pixmap);
+        assert_eq!(
+            second, first,
+            "repeated draw must not call swash again for cached empty glyphs"
+        );
     }
 }
