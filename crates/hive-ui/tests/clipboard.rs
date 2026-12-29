@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hive_ui::clipboard::{paste_bytes, Clipboard, ClipboardContent, ClipboardError};
+use hive_ui::clipboard::{paste_bytes, Clipboard, ClipboardContent, ClipboardError, WL_COPY_ENV};
 use hive_ui::console::ConsolePane;
 
 /// Serializes tests that create executable scripts while other tests spawn processes: on Linux a
@@ -21,9 +21,13 @@ fn lock() -> MutexGuard<'static, ()> {
 }
 
 fn write_script(dir: &Path, body: &str) -> PathBuf {
-    let path = dir.join("wl-paste");
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake wl-paste");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake wl-paste");
+    write_named_script(dir, "wl-paste", body)
+}
+
+fn write_named_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake script");
     path
 }
 
@@ -290,5 +294,64 @@ fn image_payload_is_path_plus_space_and_empty_has_none() {
             .payload_text()
             .as_deref(),
         Some("a\nb")
+    );
+}
+
+#[test]
+fn write_text_uses_hive_wl_copy_override_and_copies_exact_text() {
+    let _guard = lock();
+    let scripts = tempfile::tempdir().expect("script dir");
+    let copied = scripts.path().join("copied.txt");
+    let binary = write_named_script(
+        scripts.path(),
+        "wl-copy",
+        &format!("cat > '{}'", copied.display()),
+    );
+    let text = "  hello world\nsecond\tline é  ";
+    let previous = std::env::var_os(WL_COPY_ENV);
+    std::env::set_var(WL_COPY_ENV, &binary);
+    let result = Clipboard::from_env().write_text(text);
+    match previous {
+        Some(value) => std::env::set_var(WL_COPY_ENV, value),
+        None => std::env::remove_var(WL_COPY_ENV),
+    }
+    assert_eq!(result, Ok(()));
+    assert_eq!(fs::read_to_string(&copied).expect("read copied text"), text);
+}
+
+#[test]
+fn missing_wl_copy_is_unavailable() {
+    let _guard = lock();
+    let scripts = tempfile::tempdir().expect("script dir");
+    let outdir = tempfile::tempdir().expect("output dir");
+    let clipboard = Clipboard::new(
+        scripts.path().join("missing-wl-paste"),
+        outdir.path().to_path_buf(),
+    )
+    .with_copy_binary(scripts.path().join("missing-wl-copy"));
+    assert_eq!(
+        clipboard.write_text("data"),
+        Err(ClipboardError::Unavailable)
+    );
+}
+
+#[test]
+fn hanging_wl_copy_is_killed_on_timeout() {
+    let _guard = lock();
+    let scripts = tempfile::tempdir().expect("script dir");
+    let outdir = tempfile::tempdir().expect("output dir");
+    let binary = write_named_script(scripts.path(), "wl-copy", "exec sleep 30");
+    let clipboard = Clipboard::new(outdir.path().join("wl-paste"), outdir.path().to_path_buf())
+        .with_copy_binary(&binary)
+        .with_timeout(Duration::from_millis(150));
+    let started = Instant::now();
+    assert_eq!(
+        clipboard.write_text("secret-buffer-text"),
+        Err(ClipboardError::Timeout)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout must kill the hung process promptly: {:?}",
+        started.elapsed()
     );
 }

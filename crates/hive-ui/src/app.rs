@@ -233,6 +233,21 @@ pub enum Message {
     ClearHistoryFilters,
     OpenHistoryEntry(String),
     ConsoleScroll(i32),
+    ConsoleMouseWheel {
+        col: u16,
+        row: u16,
+        up: bool,
+    },
+    ConsoleSelectionStart {
+        row: u16,
+        col: u16,
+    },
+    ConsoleSelectionUpdate {
+        row: u16,
+        col: u16,
+    },
+    ConsoleSelectionEnd,
+    ConsoleCopied(Result<(), ClipboardError>),
     Tick,
 }
 
@@ -807,7 +822,16 @@ impl App {
             .and_then(|pane| pane.console.as_mut())
     }
 
+    /// Active console, provided it is attached and its session is alive.
+    fn active_live_console_mut(&mut self) -> Option<&mut ConsolePane> {
+        let session_id = self.session_tabs.active()?.to_owned();
+        let console = self.session_console_mut(&session_id)?;
+        (console.attached && console.alive).then_some(console)
+    }
+
     /// Moves the active console history by `delta` lines (positive scrolls up into history).
+    ///
+    /// Scrolling changes which cells the screen shows, so any active selection is cleared.
     fn scroll_active_console(&mut self, delta: i32) {
         let Some(session_id) = self.session_tabs.active().map(str::to_owned) else {
             return;
@@ -819,9 +843,37 @@ impl App {
             return;
         }
         match delta.cmp(&0) {
-            std::cmp::Ordering::Greater => console.scroll_up(delta.unsigned_abs() as usize),
-            std::cmp::Ordering::Less => console.scroll_down(delta.unsigned_abs() as usize),
+            std::cmp::Ordering::Greater => {
+                console.clear_selection();
+                console.scroll_up(delta.unsigned_abs() as usize);
+            }
+            std::cmp::Ordering::Less => {
+                console.clear_selection();
+                console.scroll_down(delta.unsigned_abs() as usize);
+            }
             std::cmp::Ordering::Equal => {}
+        }
+    }
+
+    /// Forwards a mouse wheel event to the active console's PTY when the child application has
+    /// mouse reporting enabled. Local scrollback is left untouched; any selection is cleared
+    /// because the child owns the wheel.
+    fn forward_console_wheel(&mut self, col: u16, row: u16, up: bool) {
+        let Some(session_id) = self.session_tabs.active().map(str::to_owned) else {
+            return;
+        };
+        let Some(console) = self.session_console_mut(&session_id) else {
+            return;
+        };
+        if !console.attached || !console.alive {
+            return;
+        }
+        let Some(bytes) = console::encode_mouse_wheel(console.screen(), col, row, up) else {
+            return;
+        };
+        console.clear_selection();
+        if let Some(conn) = self.daemon.as_ref() {
+            let _ = conn.input.enqueue(session_id, bytes);
         }
     }
 
@@ -1219,6 +1271,43 @@ impl App {
             Message::ConsoleScroll(delta) => {
                 self.scroll_active_console(delta);
             }
+            Message::ConsoleMouseWheel { col, row, up } => {
+                self.forward_console_wheel(col, row, up);
+            }
+            Message::ConsoleSelectionStart { row, col } => {
+                if let Some(console) = self.active_live_console_mut() {
+                    console.begin_selection(row, col);
+                }
+            }
+            Message::ConsoleSelectionUpdate { row, col } => {
+                if let Some(console) = self.active_live_console_mut() {
+                    console.update_selection(row, col);
+                }
+            }
+            Message::ConsoleSelectionEnd => {
+                // Keep the highlight painted after a copy; only its text is read here.
+                let Some(text) = self
+                    .active_live_console_mut()
+                    .and_then(|console| console.selection_text())
+                else {
+                    return Task::none();
+                };
+                let clipboard = self.clipboard.clone();
+                return Task::perform(
+                    async move { clipboard.write_text(&text) },
+                    Message::ConsoleCopied,
+                );
+            }
+            Message::ConsoleCopied(result) => {
+                if let Err(err) = result {
+                    let status = match err {
+                        ClipboardError::Unavailable => i18n::clipboard_write_unavailable(),
+                        ClipboardError::Timeout => i18n::clipboard_write_timeout(),
+                        ClipboardError::Failed => i18n::clipboard_write_failed(),
+                    };
+                    self.set_plain_status(status.to_owned());
+                }
+            }
             Message::Tick => {
                 self.tick();
             }
@@ -1608,6 +1697,7 @@ impl App {
         if !console.attached || !console.alive {
             return false;
         }
+        console.clear_selection();
         match action {
             ConsoleScrollKey::PageUp => console.scroll_page_up(),
             ConsoleScrollKey::PageDown => console.scroll_page_down(),
@@ -1637,9 +1727,10 @@ impl App {
         let Some(bytes) = console::encode_key(event, modifiers) else {
             return;
         };
-        // Any keyboard input returns the viewport to the live screen.
+        // Any keyboard input returns the viewport to the live screen and drops the selection.
         if let Some(console) = self.session_console_mut(&session_id) {
             console.scroll_to_bottom();
+            console.clear_selection();
         }
         if let Some(conn) = self.daemon.as_ref() {
             let _ = conn.input.enqueue(session_id, bytes);
@@ -1746,6 +1837,7 @@ impl App {
         let bytes = clipboard::paste_bytes(&text, bracketed);
         if let Some(console) = self.session_console_mut(session_id) {
             console.scroll_to_bottom();
+            console.clear_selection();
         }
         if let Some(conn) = self.daemon.as_ref() {
             let _ = conn.input.enqueue(session_id.to_owned(), bytes);
@@ -1890,6 +1982,9 @@ impl App {
                 });
                 console.session_id = session_id.to_owned();
                 console.attach_replay(snapshot.seq, &snapshot.data, snapshot.cols, snapshot.rows);
+                // Re-attachment replaces the screen (also on connect/resync triggered from
+                // `tick`), so any stale selection must go with the old contents.
+                console.clear_selection();
                 console.alive = snapshot.alive;
                 console.state = state;
                 console.set_last_error(last_error);
@@ -3147,6 +3242,11 @@ impl App {
         self.write_focus();
     }
 
+    /// Polls the daemon subscription and drains background results.
+    ///
+    /// Connecting, resyncing or switching tabs may re-attach the active console
+    /// (`ensure_active_console_attached`); re-attachment replaces the screen and clears any
+    /// active selection so it cannot point at stale cells.
     fn tick(&mut self) {
         if self.daemon.is_none() && self.socket.is_some() {
             self.try_connect();

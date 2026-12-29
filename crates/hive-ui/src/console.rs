@@ -27,6 +27,37 @@ fn nonzero(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value.max(1)).expect("value is at least 1")
 }
 
+/// Mouse-selection range over the visible terminal grid.
+///
+/// Both endpoints are 0-based screen cells `(row, col)` in the currently displayed view, so a
+/// selection made while scrolled back addresses the history rows on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    /// Cell where the drag started.
+    pub anchor: (u16, u16),
+    /// Cell currently under the pointer.
+    pub focus: (u16, u16),
+}
+
+impl Selection {
+    /// Returns the endpoints in row-major order as `(start, end)`, where `start` is the earlier
+    /// cell and `end` the later one; both are inclusive.
+    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    /// Whether the cell `(row, col)` lies inside the selection, including both endpoints.
+    pub fn contains(&self, row: u16, col: u16) -> bool {
+        let (start, end) = self.normalized();
+        let cell = (row, col);
+        cell >= start && cell <= end
+    }
+}
+
 /// Live terminal state of one session: parser, replay/live sequence dedupe and attachment flags.
 pub struct ConsolePane {
     /// Session this console belongs to.
@@ -46,6 +77,8 @@ pub struct ConsolePane {
     pub state: SessionState,
     /// Last error reported for the session, shown when the console is not alive.
     pub last_error: Option<String>,
+    /// Active mouse selection over the displayed screen cells, if any.
+    selection: Option<Selection>,
 }
 
 impl fmt::Debug for ConsolePane {
@@ -59,6 +92,7 @@ impl fmt::Debug for ConsolePane {
             .field("alive", &self.alive)
             .field("state", &self.state)
             .field("last_error", &self.last_error)
+            .field("selection", &self.selection)
             .field("scrollback_offset", &self.scrollback_offset())
             .finish()
     }
@@ -79,11 +113,13 @@ impl ConsolePane {
             alive: false,
             state: SessionState::Starting,
             last_error: None,
+            selection: None,
         }
     }
 
     /// Applies a `sessions.terminal` snapshot: recreates the parser at the reported size, feeds
-    /// the replay ring and resets the sequence watermark.
+    /// the replay ring and resets the sequence watermark. Any active selection is cleared
+    /// because the screen contents are replaced.
     pub fn attach_replay(&mut self, seq: u64, bytes: &[u8], cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -92,6 +128,7 @@ impl ConsolePane {
         self.parser = vt100::Parser::new(nonzero(rows), nonzero(cols), SCROLLBACK_LINES);
         self.parser.process(bytes);
         self.scroll_to_bottom();
+        self.clear_selection();
         self.last_seq = seq;
         self.attached = true;
         self.alive = true;
@@ -124,10 +161,13 @@ impl ConsolePane {
         true
     }
 
-    /// Resizes the terminal emulator when the size actually changed.
+    /// Resizes the terminal emulator when the size actually changed. Any active selection is
+    /// cleared, even on a same-size resize, matching how every resize resets the scrollback
+    /// position.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        self.clear_selection();
         if cols == self.cols && rows == self.rows {
             self.scroll_to_bottom();
             return;
@@ -138,10 +178,12 @@ impl ConsolePane {
         self.scroll_to_bottom();
     }
 
-    /// Marks a console detached (for example after losing the daemon connection).
+    /// Marks a console detached (for example after losing the daemon connection) and clears any
+    /// active selection.
     pub fn detach(&mut self) {
         self.attached = false;
         self.alive = false;
+        self.clear_selection();
     }
 
     /// Applies a session state update; terminal states also mark the console not alive.
@@ -212,6 +254,61 @@ impl ConsolePane {
         self.set_scrollback_offset(0);
     }
 
+    /// Starts a new selection anchored at the cell `(row, col)` with the focus on the same cell.
+    pub fn begin_selection(&mut self, row: u16, col: u16) {
+        let cell = (row, col);
+        self.selection = Some(Selection {
+            anchor: cell,
+            focus: cell,
+        });
+    }
+
+    /// Moves the focus of the active selection to `(row, col)`; a no-op without a selection.
+    pub fn update_selection(&mut self, row: u16, col: u16) {
+        if let Some(selection) = &mut self.selection {
+            selection.focus = (row, col);
+        }
+    }
+
+    /// Clears the active selection, if any.
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Active selection over the displayed screen cells, if any.
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection
+    }
+
+    /// Plain text of the active selection, or `None` when there is no selection, when the
+    /// selection is a single cell (`anchor == focus`) or when the selected cells are blank.
+    ///
+    /// The endpoints are normalized, clamped to the current grid and read from the displayed
+    /// screen (including scrolled-back history) through
+    /// [`vt100::Screen::contents_between`], whose exclusive `end_col` is passed as
+    /// `end_col + 1`. Hard-wrapped rows contribute no newline; the text is returned as-is.
+    pub fn selection_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let (start, end) = selection.normalized();
+        if start == end {
+            return None;
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let max_row = rows.get().saturating_sub(1);
+        let max_col = cols.get().saturating_sub(1);
+        let start_row = start.0.min(max_row);
+        let end_row = end.0.min(max_row);
+        let start_col = start.1.min(max_col);
+        let end_col = end.1.min(max_col);
+        let text = screen.contents_between(start_row, start_col, end_row, end_col + 1);
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
     /// Plain text contents of the visible screen (without trailing blank lines stripped).
     pub fn screen_text(&self) -> String {
         self.parser.screen().contents()
@@ -256,6 +353,46 @@ pub fn grid_size(available_width: f32, available_height: f32) -> (u16, u16) {
         cols.clamp(MIN_COLS, MAX_COLS),
         rows.clamp(MIN_ROWS, MAX_ROWS),
     )
+}
+
+/// Mouse wheel-up button code as reported in xterm mouse protocol reports.
+pub const MOUSE_WHEEL_UP: u8 = 64;
+/// Mouse wheel-down button code as reported in xterm mouse protocol reports.
+pub const MOUSE_WHEEL_DOWN: u8 = 65;
+
+/// Encodes one mouse wheel event as a terminal mouse report.
+///
+/// Returns `None` when the child application has not enabled mouse reporting
+/// ([`vt100::MouseProtocolMode::None`]). `col` and `row` are 0-based screen cells clamped to the
+/// current terminal grid; the report carries 1-based coordinates plus [`MOUSE_WHEEL_UP`] or
+/// [`MOUSE_WHEEL_DOWN`] and follows the screen's active [`vt100::MouseProtocolEncoding`].
+pub fn encode_mouse_wheel(screen: &vt100::Screen, col: u16, row: u16, up: bool) -> Option<Vec<u8>> {
+    if screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None {
+        return None;
+    }
+    let (rows, cols) = screen.size();
+    let max_col = cols.get().saturating_sub(1);
+    let max_row = rows.get().saturating_sub(1);
+    let x = u32::from(col.min(max_col)) + 1;
+    let y = u32::from(row.min(max_row)) + 1;
+    let code = u32::from(if up { MOUSE_WHEEL_UP } else { MOUSE_WHEEL_DOWN });
+    match screen.mouse_protocol_encoding() {
+        vt100::MouseProtocolEncoding::Sgr => Some(format!("\x1b[<{code};{x};{y}M").into_bytes()),
+        vt100::MouseProtocolEncoding::Default => {
+            // Default (X10-style) reports carry raw bytes, so clamp the offset values to u8.
+            let byte = |value: u32| value.saturating_add(32).min(u32::from(u8::MAX)) as u8;
+            Some(vec![0x1b, b'[', b'M', byte(code), byte(x), byte(y)])
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let mut bytes = b"\x1b[M".to_vec();
+            for value in [code, x, y] {
+                let character = char::from_u32(value + 32).unwrap_or('\u{fffd}');
+                let mut buffer = [0u8; 4];
+                bytes.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+            }
+            Some(bytes)
+        }
+    }
 }
 
 /// Maps an Iced key event (with the active modifiers) to terminal input bytes.

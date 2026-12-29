@@ -2,7 +2,7 @@
 
 use hive_core::SessionState;
 use hive_ui::app::Message;
-use hive_ui::console::{ConsolePane, CELL_HEIGHT};
+use hive_ui::console::{ConsolePane, CELL_HEIGHT, CELL_WIDTH};
 use hive_ui::views::console as console_view;
 use iced::advanced::widget::Tree;
 use iced::Color;
@@ -248,6 +248,86 @@ fn wheel_delta_converts_to_scroll_lines() {
         console_view::wheel_scroll_lines(ScrollDelta::Pixels { x: 0.0, y: 0.0 }),
         0
     );
+}
+
+#[test]
+fn console_font_advance_matches_cell_grid_without_row_bleed() {
+    let text = "ab cd ef gh ij kl mn op qr st uv wx yz 01 23 45 67";
+    let cols = text.len() as u16;
+    let rows = 3u16;
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "font-grid".to_owned();
+    let mut output = b"\x1b[?25l".to_vec();
+    output.extend_from_slice(text.as_bytes());
+    pane.attach_replay(1, &output, cols, rows);
+    assert!(pane.attached && pane.alive);
+    assert!(pane.screen().hide_cursor());
+
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let pixmap = render_console(&pane, size);
+    let bg = rgb(console_view::TERMINAL_BG);
+    let terminal_bg = (bg.2, bg.1, bg.0);
+    let text_row_end = CELL_HEIGHT as u32;
+
+    let mut ink_columns = vec![false; pixmap.width() as usize];
+    for y in 0..text_row_end {
+        for x in 0..pixmap.width() {
+            if pixel_rgb(&pixmap, x, y) != terminal_bg {
+                ink_columns[x as usize] = true;
+            }
+        }
+    }
+
+    // Group ink columns into space-separated glyph groups (gaps inside a word are at most a
+    // pixel or two; the blank cell between words leaves a much wider gap) and check every
+    // group starts within ±3 px of its first cell. At 13.0 px the shaped run drifted left by
+    // ~0.2 px per cell and the last group missed its cell by ~10 px.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+    for (x, ink) in ink_columns.iter().enumerate() {
+        if !ink {
+            continue;
+        }
+        match &mut current {
+            Some((_start, end)) if x <= *end + 3 => *end = x + 1,
+            Some((start, end)) => {
+                groups.push((*start, *end));
+                current = Some((x, x + 1));
+            }
+            None => current = Some((x, x + 1)),
+        }
+    }
+    if let Some(group) = current {
+        groups.push(group);
+    }
+
+    let words: Vec<&str> = text.split(' ').collect();
+    assert_eq!(
+        groups.len(),
+        words.len(),
+        "every word must form one ink group: {groups:?}"
+    );
+    let mut col = 0usize;
+    for (word, (start, _end)) in words.iter().zip(groups.iter()) {
+        let expected_x = col as f32 * CELL_WIDTH;
+        let drift = *start as f32 - expected_x;
+        assert!(
+            drift.abs() <= 3.0,
+            "word {word:?} at col {col}: ink starts at {start} px, expected {expected_x} px ±3 (drift {drift})"
+        );
+        col += word.chars().count() + 1;
+    }
+
+    // Glyph ink stays inside its own CELL_HEIGHT row band: the neighbouring rows stay blank.
+    for y in text_row_end..pixmap.height() {
+        for x in 0..pixmap.width() {
+            assert_eq!(
+                pixel_rgb(&pixmap, x, y),
+                terminal_bg,
+                "glyph ink at ({x},{y}) bleeds out of the text row band 0..{CELL_HEIGHT}"
+            );
+        }
+    }
 }
 
 fn assert_finite_within(bounds: iced::Rectangle, canvas: iced::Rectangle, what: &str) {
@@ -619,4 +699,299 @@ fn console_view_paints_terminal_bg_on_empty_areas_including_partial_damage() {
     assert_ne!(pixel_rgb(&pixmap, probe_x, row_y), sentinel);
     // Untouched empty rows stay TERMINAL_BG too.
     assert_eq!(pixel_rgb(&pixmap, width - 3, empty_row_y), terminal_bg);
+}
+
+struct TestClipboard;
+
+impl iced::advanced::Clipboard for TestClipboard {
+    fn read(&self, _kind: iced::advanced::clipboard::Kind) -> Option<String> {
+        None
+    }
+
+    fn write(&mut self, _kind: iced::advanced::clipboard::Kind, _contents: String) {}
+}
+
+fn dispatch_wheel(
+    pane: &ConsolePane,
+    size: iced::Size,
+    point: iced::Point,
+    delta: iced::mouse::ScrollDelta,
+) -> Vec<Message> {
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(14.0));
+    let mut interface =
+        iced_runtime::UserInterface::<Message, iced::Theme, iced_tiny_skia::Renderer>::build(
+            console_view::view(pane),
+            size,
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+    let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta });
+    let mut messages = Vec::new();
+    let mut clipboard = TestClipboard;
+    interface.update(
+        &[event],
+        iced::mouse::Cursor::Available(point),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    messages
+}
+
+#[test]
+fn wheel_without_mouse_tracking_publishes_console_scroll() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "no-mouse".to_owned();
+    pane.attach_replay(1, b"hello\r\n", cols, rows);
+    assert_eq!(
+        pane.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let messages = dispatch_wheel(
+        &pane,
+        size,
+        iced::Point::new(5.0 * CELL_WIDTH + 4.0, 3.0 * CELL_HEIGHT + 8.0),
+        iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(messages[0], Message::ConsoleScroll(3)));
+}
+
+#[test]
+fn wheel_with_mouse_tracking_publishes_cell_and_direction() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "mouse".to_owned();
+    let mut output = b"\x1b[?1000h\x1b[?1006h".to_vec();
+    for index in 0..20 {
+        output.extend_from_slice(format!("scroll-row-{index:02}\r\n").as_bytes());
+    }
+    pane.attach_replay(1, &output, cols, rows);
+    assert_ne!(
+        pane.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
+    assert!(pane.scrollback_offset() == 0);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let point = iced::Point::new(5.0 * CELL_WIDTH + 4.0, 3.0 * CELL_HEIGHT + 8.0);
+
+    let up = dispatch_wheel(
+        &pane,
+        size,
+        point,
+        iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+    );
+    assert_eq!(up.len(), 1);
+    assert!(
+        matches!(
+            up[0],
+            Message::ConsoleMouseWheel {
+                col: 5,
+                row: 3,
+                up: true
+            }
+        ),
+        "unexpected messages: {up:?}"
+    );
+    assert!(!up
+        .iter()
+        .any(|message| matches!(message, Message::ConsoleScroll(_))));
+
+    let down = dispatch_wheel(
+        &pane,
+        size,
+        point,
+        iced::mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+    );
+    assert_eq!(down.len(), 1);
+    assert!(
+        matches!(
+            down[0],
+            Message::ConsoleMouseWheel {
+                col: 5,
+                row: 3,
+                up: false
+            }
+        ),
+        "unexpected messages: {down:?}"
+    );
+    assert!(!down
+        .iter()
+        .any(|message| matches!(message, Message::ConsoleScroll(_))));
+}
+
+#[test]
+fn wheel_with_mouse_tracking_on_dead_pane_publishes_console_scroll() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "mouse-dead".to_owned();
+    let mut output = b"\x1b[?1000h\x1b[?1006h".to_vec();
+    for index in 0..20 {
+        output.extend_from_slice(format!("scroll-row-{index:02}\r\n").as_bytes());
+    }
+    pane.attach_replay(1, &output, cols, rows);
+    assert_ne!(
+        pane.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
+    );
+    pane.set_state(SessionState::Stopped);
+    assert!(pane.attached && !pane.alive);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let point = iced::Point::new(5.0 * CELL_WIDTH + 4.0, 3.0 * CELL_HEIGHT + 8.0);
+
+    let messages = dispatch_wheel(
+        &pane,
+        size,
+        point,
+        iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(
+        matches!(messages[0], Message::ConsoleScroll(3)),
+        "unexpected messages: {messages:?}"
+    );
+    assert!(!messages
+        .iter()
+        .any(|message| matches!(message, Message::ConsoleMouseWheel { .. })));
+}
+fn dispatch_console_events(
+    pane: &ConsolePane,
+    size: iced::Size,
+    events: &[(iced::Event, iced::mouse::Cursor)],
+) -> Vec<Message> {
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(14.0));
+    let mut interface =
+        iced_runtime::UserInterface::<Message, iced::Theme, iced_tiny_skia::Renderer>::build(
+            console_view::view(pane),
+            size,
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+    let mut messages = Vec::new();
+    let mut clipboard = TestClipboard;
+    for (event, cursor) in events {
+        interface.update(
+            std::slice::from_ref(event),
+            *cursor,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    messages
+}
+
+#[test]
+fn mouse_drag_publishes_selection_start_update_and_end() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "select-drag".to_owned();
+    pane.attach_replay(1, b"hello world\r\nsecond line\r\n", cols, rows);
+    assert!(pane.attached && pane.alive);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let press = iced::Point::new(2.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let drag = iced::Point::new(7.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let outside = iced::Point::new(size.width + 50.0, size.height + 50.0);
+    let events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drag }),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: outside }),
+            iced::mouse::Cursor::Available(outside),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            iced::mouse::Cursor::Available(outside),
+        ),
+    ];
+    let messages = dispatch_console_events(&pane, size, &events);
+    assert_eq!(messages.len(), 4, "unexpected messages: {messages:?}");
+    assert!(
+        matches!(
+            messages[0],
+            Message::ConsoleSelectionStart { row: 1, col: 2 }
+        ),
+        "press must publish the pressed cell: {messages:?}"
+    );
+    assert!(
+        matches!(
+            messages[1],
+            Message::ConsoleSelectionUpdate { row: 1, col: 7 }
+        ),
+        "drag must publish the cell under the cursor: {messages:?}"
+    );
+    assert!(
+        matches!(
+            messages[2],
+            Message::ConsoleSelectionUpdate { row, col } if row == rows - 1 && col == cols - 1
+        ),
+        "drag outside the canvas must clamp to the last cell: {messages:?}"
+    );
+    assert!(
+        matches!(messages[3], Message::ConsoleSelectionEnd),
+        "release must publish selection end: {messages:?}"
+    );
+}
+
+#[test]
+fn mouse_press_on_dead_or_disconnected_pane_publishes_nothing() {
+    let (cols, rows) = (20u16, 5u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let point = iced::Point::new(CELL_WIDTH * 2.0 + 1.0, CELL_HEIGHT * 2.0 + 1.0);
+    let press = [(
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::mouse::Cursor::Available(point),
+    )];
+    assert!(dispatch_console_events(&pane, size, &press).is_empty());
+
+    pane.attach_replay(1, b"dead", cols, rows);
+    pane.set_state(SessionState::Stopped);
+    assert!(pane.attached && !pane.alive);
+    assert!(dispatch_console_events(&pane, size, &press).is_empty());
+}
+
+#[test]
+fn selected_cells_paint_selection_background_without_touching_neighbours() {
+    let (cols, rows) = (12u16, 3u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "select-pixels".to_owned();
+    pane.attach_replay(1, b"\x1b[?25lhello", cols, rows);
+    assert!(pane.screen().hide_cursor());
+    pane.begin_selection(1, 2);
+    pane.update_selection(1, 5);
+
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let pixmap = render_console(&pane, size);
+    let bg = rgb(console_view::TERMINAL_BG);
+    let terminal_bg = (bg.2, bg.1, bg.0);
+    let selected = rgb(console_view::TERMINAL_SELECTION_BG);
+    let selection_bg = (selected.2, selected.1, selected.0);
+    let y = CELL_HEIGHT as u32 + CELL_HEIGHT as u32 / 2;
+    for col in 2..=5u32 {
+        let x = col * CELL_WIDTH as u32 + CELL_WIDTH as u32 / 2;
+        assert_eq!(
+            pixel_rgb(&pixmap, x, y),
+            selection_bg,
+            "cell ({col}) inside selection must paint TERMINAL_SELECTION_BG"
+        );
+    }
+    for col in [0u32, 1, 6, 11] {
+        let x = col * CELL_WIDTH as u32 + CELL_WIDTH as u32 / 2;
+        assert_eq!(
+            pixel_rgb(&pixmap, x, y),
+            terminal_bg,
+            "cell ({col}) outside selection must keep the terminal background"
+        );
+    }
 }

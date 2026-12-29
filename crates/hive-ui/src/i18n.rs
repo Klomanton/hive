@@ -347,6 +347,12 @@ messages! {
     clipboard_timeout => ("Could not read the clipboard: timeout", "Не удалось прочитать буфер обмена: превышено время ожидания");
     /// Status line when reading the clipboard failed for another reason.
     clipboard_failed => ("Could not read the clipboard", "Не удалось прочитать буфер обмена");
+    /// Status line when `wl-copy` is not installed or cannot be spawned.
+    clipboard_write_unavailable => ("Could not copy to the clipboard: wl-copy is not installed", "Не удалось скопировать в буфер обмена: не установлен wl-copy");
+    /// Status line when writing the clipboard timed out.
+    clipboard_write_timeout => ("Could not copy to the clipboard: timeout", "Не удалось скопировать в буфер обмена: превышено время ожидания");
+    /// Status line when writing the clipboard failed for another reason.
+    clipboard_write_failed => ("Could not copy to the clipboard", "Не удалось скопировать в буфер обмена");
     /// Button that navigates to the parent folder in the folder picker.
     folder_up => ("Up", "Вверх");
     /// Empty state when the current folder has no subfolders.

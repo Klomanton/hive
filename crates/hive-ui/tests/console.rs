@@ -3,9 +3,11 @@
 
 use hive_core::SessionState;
 use hive_ui::console::{
-    encode_key, grid_size, ConsolePane, CELL_HEIGHT, CELL_WIDTH, MAX_COLS, MAX_ROWS, MIN_COLS,
-    MIN_ROWS, SCROLLBACK_LINES,
+    encode_key, encode_mouse_wheel, grid_size, ConsolePane, Selection, CELL_HEIGHT, CELL_WIDTH,
+    MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, MOUSE_WHEEL_DOWN, MOUSE_WHEEL_UP, SCROLLBACK_LINES,
 };
+use std::num::NonZeroU16;
+
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 
@@ -419,4 +421,267 @@ fn alternate_screen_disables_scrollback() {
     // Normal history remains scrollable after leaving the alternate screen.
     pane.scroll_up(1);
     assert_eq!(pane.scrollback_offset(), 1);
+}
+
+fn mouse_parser(rows: u16, cols: u16, setup: &[u8]) -> vt100::Parser {
+    let mut parser = vt100::Parser::new(
+        NonZeroU16::new(rows).unwrap(),
+        NonZeroU16::new(cols).unwrap(),
+        SCROLLBACK_LINES,
+    );
+    parser.process(setup);
+    parser
+}
+
+#[test]
+fn encode_mouse_wheel_sgr_reports_wheel_up_and_down() {
+    assert_eq!(MOUSE_WHEEL_UP, 64);
+    assert_eq!(MOUSE_WHEEL_DOWN, 65);
+    let parser = mouse_parser(24, 80, b"\x1b[?1000h\x1b[?1006h");
+    let screen = parser.screen();
+    assert_eq!(
+        screen.mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Sgr
+    );
+    assert_eq!(
+        encode_mouse_wheel(screen, 0, 0, true),
+        Some(b"\x1b[<64;1;1M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_wheel(screen, 9, 4, false),
+        Some(b"\x1b[<65;10;5M".to_vec())
+    );
+}
+
+#[test]
+fn encode_mouse_wheel_default_encoding_is_x10_style() {
+    let parser = mouse_parser(24, 80, b"\x1b[?1000h");
+    let screen = parser.screen();
+    assert_eq!(
+        screen.mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Default
+    );
+    assert_eq!(
+        encode_mouse_wheel(screen, 0, 0, true),
+        Some(vec![0x1b, b'[', b'M', 64 + 32, 1 + 32, 1 + 32])
+    );
+    assert_eq!(
+        encode_mouse_wheel(screen, 9, 4, false),
+        Some(vec![0x1b, b'[', b'M', 65 + 32, 10 + 32, 5 + 32])
+    );
+}
+
+#[test]
+fn encode_mouse_wheel_utf8_encoding_uses_utf8_chars() {
+    let parser = mouse_parser(24, 200, b"\x1b[?1000h\x1b[?1005h");
+    let screen = parser.screen();
+    assert_eq!(
+        screen.mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Utf8
+    );
+    // col 150 -> x = 151 -> 183 = U+00B7, which takes two UTF-8 bytes.
+    let expected = {
+        let mut bytes = b"\x1b[M".to_vec();
+        bytes.push((64 + 32) as u8);
+        bytes.extend_from_slice("\u{00b7}".as_bytes());
+        bytes.push((1 + 32) as u8);
+        bytes
+    };
+    assert_eq!(encode_mouse_wheel(screen, 150, 0, true), Some(expected));
+
+    // Small coordinates stay single-byte and match the default layout.
+    assert_eq!(
+        encode_mouse_wheel(screen, 9, 4, false),
+        Some(b"\x1b[Ma*%".to_vec())
+    );
+}
+
+#[test]
+fn encode_mouse_wheel_returns_none_without_mouse_mode() {
+    let parser = mouse_parser(24, 80, b"");
+    let screen = parser.screen();
+    assert_eq!(screen.mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+    assert_eq!(encode_mouse_wheel(screen, 0, 0, true), None);
+    assert_eq!(encode_mouse_wheel(screen, 5, 7, false), None);
+}
+
+#[test]
+fn encode_mouse_wheel_clamps_out_of_grid_coordinates() {
+    let sgr = mouse_parser(24, 80, b"\x1b[?1000h\x1b[?1006h");
+    assert_eq!(
+        encode_mouse_wheel(sgr.screen(), 500, 500, true),
+        Some(b"\x1b[<64;80;24M".to_vec())
+    );
+
+    let default = mouse_parser(24, 80, b"\x1b[?1000h");
+    assert_eq!(
+        encode_mouse_wheel(default.screen(), u16::MAX, u16::MAX, false),
+        Some(vec![0x1b, b'[', b'M', 65 + 32, 80 + 32, 24 + 32])
+    );
+}
+
+#[test]
+fn encode_mouse_wheel_works_on_alternate_screen() {
+    let mut pane = ConsolePane::new(80, 24);
+    pane.attach_replay(1, b"\x1b[?1049h\x1b[?1000h\x1b[?1006h", 80, 24);
+    assert!(pane.screen().alternate_screen());
+    assert_eq!(pane.scrollback_offset(), 0);
+    assert_eq!(
+        encode_mouse_wheel(pane.screen(), 3, 2, true),
+        Some(b"\x1b[<64;4;3M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_wheel(pane.screen(), 3, 2, false),
+        Some(b"\x1b[<65;4;3M".to_vec())
+    );
+}
+
+fn text_pane(cols: u16, rows: u16, bytes: &[u8]) -> ConsolePane {
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.attach_replay(1, bytes, cols, rows);
+    pane
+}
+
+#[test]
+fn selection_single_row_returns_selected_cells() {
+    let mut pane = text_pane(20, 5, b"hello world");
+    pane.begin_selection(0, 0);
+    assert_eq!(
+        pane.selection(),
+        Some(Selection {
+            anchor: (0, 0),
+            focus: (0, 0),
+        })
+    );
+    pane.update_selection(0, 4);
+    assert_eq!(pane.selection_text().as_deref(), Some("hello"));
+}
+
+#[test]
+fn selection_multi_row_includes_newline() {
+    let mut pane = text_pane(20, 5, b"alpha\r\nbeta\r\ngamma");
+    pane.begin_selection(0, 1);
+    pane.update_selection(1, 2);
+    assert_eq!(pane.selection_text().as_deref(), Some("lpha\nbet"));
+}
+
+#[test]
+fn selection_of_wrapped_line_has_no_extra_newline() {
+    let mut pane = text_pane(10, 4, b"abcdefghijklmno");
+    assert!(pane.screen().contents().contains("klmno"));
+    pane.begin_selection(0, 0);
+    pane.update_selection(1, 4);
+    assert_eq!(pane.selection_text().as_deref(), Some("abcdefghijklmno"));
+}
+
+#[test]
+fn selection_reversed_drag_normalizes() {
+    let mut pane = text_pane(20, 5, b"alpha\r\nbeta\r\ngamma");
+    pane.begin_selection(1, 2);
+    pane.update_selection(0, 1);
+    let selection = pane.selection().expect("selection");
+    assert_eq!(selection.anchor, (1, 2));
+    assert_eq!(selection.focus, (0, 1));
+    assert_eq!(selection.normalized(), ((0, 1), (1, 2)));
+    assert_eq!(pane.selection_text().as_deref(), Some("lpha\nbet"));
+}
+
+#[test]
+fn selection_single_cell_click_returns_none() {
+    let mut pane = text_pane(20, 5, b"hello");
+    pane.begin_selection(0, 2);
+    assert_eq!(
+        pane.selection_text(),
+        None,
+        "anchor == focus has no text to copy"
+    );
+    // Updating focus without a selection is a no-op.
+    let mut empty = ConsolePane::new(20, 5);
+    empty.update_selection(1, 1);
+    assert_eq!(empty.selection(), None);
+    empty.clear_selection();
+    assert_eq!(empty.selection(), None);
+    // Updating the focus to the same cell keeps it a single-cell click.
+    pane.clear_selection();
+    pane.begin_selection(0, 2);
+    pane.update_selection(0, 2);
+    assert_eq!(pane.selection_text(), None);
+}
+
+#[test]
+fn selection_of_blank_cells_returns_none() {
+    let mut pane = text_pane(20, 5, b"hello");
+    // Entirely blank row below the text.
+    pane.begin_selection(2, 0);
+    pane.update_selection(2, 5);
+    assert_eq!(pane.selection_text(), None);
+
+    // Blank gap between two words.
+    let mut pane = text_pane(20, 5, b"a   b");
+    pane.begin_selection(0, 1);
+    pane.update_selection(0, 3);
+    assert_eq!(pane.selection_text(), None);
+}
+
+#[test]
+fn selection_contains_is_inclusive_of_bounds() {
+    let selection = Selection {
+        anchor: (0, 2),
+        focus: (2, 1),
+    };
+    assert_eq!(selection.normalized(), ((0, 2), (2, 1)));
+    assert!(!selection.contains(0, 1));
+    assert!(selection.contains(0, 2));
+    assert!(selection.contains(0, 3));
+    assert!(selection.contains(1, 0));
+    assert!(selection.contains(1, 19));
+    assert!(selection.contains(2, 1));
+    assert!(!selection.contains(2, 2));
+    assert!(!selection.contains(3, 0));
+    assert!(!selection.contains(0, 0));
+}
+
+#[test]
+fn selection_clears_on_attach_replay_detach_and_resize() {
+    let mut pane = text_pane(20, 5, b"hello\r\nworld");
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 4);
+    assert_eq!(pane.selection_text().as_deref(), Some("hello"));
+
+    pane.attach_replay(2, b"again", 20, 5);
+    assert_eq!(pane.selection(), None);
+
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 3);
+    pane.resize(24, 5);
+    assert_eq!(pane.selection(), None);
+
+    // A same-size resize clears the selection too, like it resets scrollback.
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 3);
+    pane.resize(24, 5);
+    assert_eq!(pane.selection(), None);
+
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 3);
+    pane.detach();
+    assert_eq!(pane.selection(), None);
+}
+
+#[test]
+fn selection_while_scrolled_back_reads_displayed_history_rows() {
+    let mut pane = filled_console(5, 20);
+    let live_top = pane.screen_text().lines().next().map(str::to_owned);
+    pane.scroll_up(2);
+    let top = pane
+        .screen_text()
+        .lines()
+        .next()
+        .expect("scrolled top row")
+        .to_owned();
+    assert_ne!(Some(top.clone()), live_top, "view must have moved up");
+    let last_col = u16::try_from(top.len()).expect("row length") - 1;
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, last_col);
+    assert_eq!(pane.selection_text(), Some(top));
 }

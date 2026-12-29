@@ -3,7 +3,7 @@
 # hived.service, hive.desktop, hive.svg, LICENSE). The version can be
 # overridden with `--define "_hive_version X.Y.Z"`.
 
-%{!?_hive_version:%global _hive_version 0.4.0}
+%{!?_hive_version:%global _hive_version 0.4.1}
 
 # Prebuilt binaries: no stripping/debuginfo and no post-install brp scripts.
 %global debug_package %{nil}

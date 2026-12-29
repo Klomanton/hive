@@ -2,13 +2,21 @@
 //!
 //! Prints an ANSI banner, optionally records argv/cwd/TERM/COLORTERM/PI_PROGRAM_STATUS to
 //! `FAKE_CONSOLE_ARGV_FILE`, and serves a tiny line protocol: `echo:<line>`, `exit`, `fail`,
-//! `size`, `status:<state>[:<text>]`, anything else echoed back.
+//! `size`, `status:<state>[:<text>]`, `mouse:on`, `mouse:off`, `raw:on`, `raw:off`, anything else
+//! echoed back.
 //! `status:<state>` emits an OSC 7501 program status sequence (`ESC ] 7501;... ST`, no newline
 //! and no echo) and `status:<state>:<text>` adds a base64 `msg=` field.
+//! `mouse:on` writes `ESC [ ?1000h ESC [ ?1002h ESC [ ?1004h ESC [ ?1006h` (xterm mouse
+//! reporting, SGR encoding; `?1002h` is button-motion tracking, `?1003h` would be any-event
+//! tracking); `mouse:off` writes the matching `l` resets in reverse order.
+//! `raw:on` switches stdin to non-canonical byte mode and echoes every read chunk immediately as
+//! one `raw:<lowercase hex>\r\n` line without parsing it as a line protocol command, so mouse
+//! reports without a trailing newline still come back; `raw:off` restores the terminal mode and
+//! the normal line protocol.
 //! `--exit-code <n>` / `FAKE_CONSOLE_EXIT_CODE` exit immediately; `FAKE_CONSOLE_HOLD_MS` keeps
 //! the process alive (and still processing lines) until the hold elapses or it is killed.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +25,8 @@ use base64::Engine as _;
 use serde_json::json;
 
 const CONSOLE_BANNER: &str = "FAKE-CONSOLE READY";
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1002l\x1b[?1000l";
 
 fn main() {
     std::process::exit(run());
@@ -34,19 +44,30 @@ fn run() -> i32 {
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
     let started = Instant::now();
+    let mut terminal = TerminalMode::new();
 
-    let (sender, receiver) = mpsc::channel::<Option<String>>();
+    let (sender, receiver) = mpsc::channel::<Option<Vec<u8>>>();
     thread::spawn(move || {
         let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            if sender.send(Some(line)).is_err() {
-                return;
+        let mut stdin = stdin.lock();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if sender.send(Some(buffer[..read].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
         let _ = sender.send(None);
     });
 
+    let mut raw_mode = false;
+    let mut line_buffer: Vec<u8> = Vec::new();
     loop {
         let wait = match hold_ms {
             Some(hold_ms) => {
@@ -60,37 +81,160 @@ fn run() -> i32 {
             None => Duration::from_secs(3600),
         };
         match receiver.recv_timeout(wait) {
-            Ok(Some(line)) => {
-                let line = line.trim_end_matches(['\r', '\n']).to_owned();
-                if line == "exit" {
-                    return 0;
+            Ok(Some(chunk)) => {
+                if let Some(code) =
+                    handle_input(chunk, &mut raw_mode, &mut line_buffer, &mut terminal)
+                {
+                    return code;
                 }
-                if line == "fail" {
-                    return 3;
-                }
-                if line == "size" {
-                    let (cols, rows) = terminal_size();
-                    write_raw(&format!("size:{cols}x{rows}\r\n"));
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("status:") {
-                    let (state, text) = match rest.split_once(':') {
-                        Some((state, text)) => (state, Some(text)),
-                        None => (rest, None),
-                    };
-                    let mut payload = format!("state={state}:app=pi");
-                    if let Some(text) = text {
-                        let encoded =
-                            base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                        payload.push_str(&format!(":msg={encoded}"));
-                    }
-                    write_raw(&format!("\x1b]7501;{payload}\x1b\\"));
-                    continue;
-                }
-                write_raw(&format!("\x1b[33mecho:{line}\x1b[0m\r\n"));
             }
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+enum LineOutcome {
+    Continue,
+    Exit(i32),
+}
+
+fn handle_input(
+    chunk: Vec<u8>,
+    raw_mode: &mut bool,
+    line_buffer: &mut Vec<u8>,
+    terminal: &mut TerminalMode,
+) -> Option<i32> {
+    let mut pending = chunk;
+    loop {
+        if *raw_mode {
+            if pending.is_empty() {
+                return None;
+            }
+            let trimmed = trim_line_endings(&pending);
+            if trimmed == b"raw:off" {
+                *raw_mode = false;
+                terminal.set_raw(false);
+                return None;
+            }
+            if trimmed == b"raw:on" {
+                return None;
+            }
+            write_raw(&format!("raw:{}\r\n", lowercase_hex(&pending)));
+            return None;
+        }
+        line_buffer.extend_from_slice(&pending);
+        while let Some(position) = line_buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = line_buffer.drain(..=position).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8_lossy(&line).into_owned();
+            match handle_line(&line, raw_mode, terminal) {
+                LineOutcome::Continue => {}
+                LineOutcome::Exit(code) => return Some(code),
+            }
+        }
+        if *raw_mode && !line_buffer.is_empty() {
+            pending = std::mem::take(line_buffer);
+            continue;
+        }
+        return None;
+    }
+}
+
+fn handle_line(line: &str, raw_mode: &mut bool, terminal: &mut TerminalMode) -> LineOutcome {
+    let line = line.trim_end_matches(['\r', '\n']).to_owned();
+    match line.as_str() {
+        "exit" => return LineOutcome::Exit(0),
+        "fail" => return LineOutcome::Exit(3),
+        "size" => {
+            let (cols, rows) = terminal_size();
+            write_raw(&format!("size:{cols}x{rows}\r\n"));
+            return LineOutcome::Continue;
+        }
+        "mouse:on" => {
+            write_raw(MOUSE_ON);
+            return LineOutcome::Continue;
+        }
+        "mouse:off" => {
+            write_raw(MOUSE_OFF);
+            return LineOutcome::Continue;
+        }
+        "raw:on" => {
+            *raw_mode = true;
+            terminal.set_raw(true);
+            return LineOutcome::Continue;
+        }
+        "raw:off" => {
+            *raw_mode = false;
+            terminal.set_raw(false);
+            return LineOutcome::Continue;
+        }
+        _ => {}
+    }
+    if let Some(rest) = line.strip_prefix("status:") {
+        let (state, text) = match rest.split_once(':') {
+            Some((state, text)) => (state, Some(text)),
+            None => (rest, None),
+        };
+        let mut payload = format!("state={state}:app=pi");
+        if let Some(text) = text {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            payload.push_str(&format!(":msg={encoded}"));
+        }
+        write_raw(&format!("\x1b]7501;{payload}\x1b\\"));
+        return LineOutcome::Continue;
+    }
+    write_raw(&format!("\x1b[33mecho:{line}\x1b[0m\r\n"));
+    LineOutcome::Continue
+}
+
+fn trim_line_endings(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+fn lowercase_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+struct TerminalMode {
+    original: Option<libc::termios>,
+}
+
+impl TerminalMode {
+    fn new() -> Self {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let ok = unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) } == 0;
+        let original = if ok {
+            Some(unsafe { termios.assume_init() })
+        } else {
+            None
+        };
+        Self { original }
+    }
+
+    fn set_raw(&mut self, raw: bool) {
+        let Some(original) = self.original else {
+            return;
+        };
+        let mut termios = original;
+        if raw {
+            termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+            termios.c_cc[libc::VMIN] = 1;
+            termios.c_cc[libc::VTIME] = 0;
+        }
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios);
         }
     }
 }

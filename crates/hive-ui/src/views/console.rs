@@ -17,6 +17,15 @@ pub const TERMINAL_BG: Color = Color::from_rgb8(0x10, 0x11, 0x16);
 pub const TERMINAL_FG: Color = Color::from_rgb8(0x00, 0xa2, 0xff);
 /// Orca terminal cursor color.
 pub const TERMINAL_CURSOR: Color = Color::from_rgb8(0x9d, 0xff, 0x00);
+/// Background of a cell covered by the console mouse selection.
+pub const TERMINAL_SELECTION_BG: Color = Color::from_rgb8(0x28, 0x3c, 0x5a);
+/// Font size used to draw console text, in logical pixels.
+///
+/// The system monospace font (JetBrains Mono) has a 0.6 em advance, so this size makes one
+/// character advance exactly [`CELL_WIDTH`]: `CONSOLE_FONT_SIZE * 0.6 == CELL_WIDTH`. Drawing a
+/// run at a smaller size (for example 13.0) shaped it narrower than the cell grid and made glyphs
+/// drift left of the cursor block by ~0.2 px per character.
+pub const CONSOLE_FONT_SIZE: f32 = 13.3333;
 
 /// Orca cyberpunk-scarlet ANSI 0-15 palette.
 pub const ANSI_PALETTE: [Color; 16] = [
@@ -199,29 +208,96 @@ pub fn cursor_cell(pane: &ConsolePane) -> Option<(u16, u16)> {
     (pane.scrollback_offset() == 0 && pane.cursor_visible()).then(|| pane.cursor_position())
 }
 
+/// Maps a pointer position to a 0-based grid cell `(row, col)`, clamped to the grid.
+fn cell_from_position(position: Point, bounds: Rectangle, cols: u16, rows: u16) -> (u16, u16) {
+    let col = ((position.x - bounds.x) / CELL_WIDTH)
+        .floor()
+        .clamp(0.0, f32::from(cols.saturating_sub(1))) as u16;
+    let row = ((position.y - bounds.y) / CELL_HEIGHT)
+        .floor()
+        .clamp(0.0, f32::from(rows.saturating_sub(1))) as u16;
+    (row, col)
+}
+
+/// Canvas interaction state of the console: whether a left-button selection drag is active.
+#[derive(Default)]
+struct DragState {
+    dragging: bool,
+}
+
 struct ConsoleProgram<'a> {
     pane: &'a ConsolePane,
 }
 
 impl canvas::Program<Message> for ConsoleProgram<'_> {
-    type State = ();
+    type State = DragState;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: &canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        cursor.position_over(bounds)?;
-        let canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) = event else {
+        let canvas::Event::Mouse(event) = event else {
             return None;
         };
-        let lines = wheel_scroll_lines(*delta);
-        if lines == 0 {
-            return None;
+        match event {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let position = cursor.position_over(bounds)?;
+                if !(self.pane.attached && self.pane.alive) {
+                    return None;
+                }
+                let (row, col) =
+                    cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                state.dragging = true;
+                Some(canvas::Action::publish(Message::ConsoleSelectionStart {
+                    row,
+                    col,
+                }))
+            }
+            mouse::Event::CursorMoved { .. } => {
+                if !state.dragging {
+                    return None;
+                }
+                let position = cursor.position()?;
+                let (row, col) =
+                    cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                Some(canvas::Action::publish(Message::ConsoleSelectionUpdate {
+                    row,
+                    col,
+                }))
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                if !state.dragging {
+                    return None;
+                }
+                state.dragging = false;
+                Some(canvas::Action::publish(Message::ConsoleSelectionEnd))
+            }
+            mouse::Event::WheelScrolled { delta } => {
+                let position = cursor.position_over(bounds)?;
+                let lines = wheel_scroll_lines(*delta);
+                if lines == 0 {
+                    return None;
+                }
+                let mouse_reporting =
+                    self.pane.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+                if !mouse_reporting || !self.pane.alive {
+                    // Without a live child asking for mouse reports the wheel drives the local
+                    // scrollback instead, so retained history of a dead pane stays scrollable.
+                    return Some(canvas::Action::publish(Message::ConsoleScroll(lines)));
+                }
+                let (row, col) =
+                    cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                Some(canvas::Action::publish(Message::ConsoleMouseWheel {
+                    col,
+                    row,
+                    up: lines > 0,
+                }))
+            }
+            _ => None,
         }
-        Some(canvas::Action::publish(Message::ConsoleScroll(lines)))
     }
 
     fn draw(
@@ -243,6 +319,7 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
         let cols = self.pane.cols;
         let rows = self.pane.rows;
         let cursor = cursor_cell(self.pane);
+        let selection = self.pane.selection();
 
         for row in 0..rows {
             let y = f32::from(row) * CELL_HEIGHT;
@@ -251,11 +328,13 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
             let mut bg_start: Option<(u16, Color)> = None;
             for col in 0..=cols {
                 let bg = if col < cols {
+                    let selected = selection.is_some_and(|selection| selection.contains(row, col));
                     cell_background(
                         screen.cell(row, col),
                         default_fg,
                         default_bg,
                         cursor == Some((row, col)),
+                        selected,
                     )
                 } else {
                     None
@@ -406,21 +485,29 @@ fn cell_background(
     default_fg: Color,
     default_bg: Color,
     cursor_cell: bool,
+    selected: bool,
 ) -> Option<Color> {
     if cursor_cell {
         return Some(TERMINAL_CURSOR);
     }
-    let cell = cell?;
-    let raw = cell.bgcolor();
-    if cell.inverse() {
-        let color = resolve_color(cell.fgcolor(), default_fg);
-        return (color != default_bg).then_some(color);
+    let specific = cell.and_then(|cell| {
+        if cell.inverse() {
+            let color = resolve_color(cell.fgcolor(), default_fg);
+            (color != default_bg).then_some(color)
+        } else {
+            let raw = cell.bgcolor();
+            if raw == VtColor::Default {
+                None
+            } else {
+                let color = resolve_color(raw, default_bg);
+                (color != default_bg).then_some(color)
+            }
+        }
+    });
+    if specific.is_some() {
+        return specific;
     }
-    if raw == VtColor::Default {
-        return None;
-    }
-    let color = resolve_color(raw, default_bg);
-    (color != default_bg).then_some(color)
+    selected.then_some(TERMINAL_SELECTION_BG)
 }
 
 fn cell_text_style(
@@ -478,7 +565,7 @@ fn draw_text_run(frame: &mut canvas::Frame, run: &TextRun, row: u16) {
         position: Point::new(x, y),
         max_width,
         color: run.style.fg,
-        size: iced::Pixels(13.0),
+        size: iced::Pixels(CONSOLE_FONT_SIZE),
         font,
         ..canvas::Text::default()
     });
@@ -524,7 +611,7 @@ mod tests {
     fn wheel_over_canvas_publishes_console_scroll() {
         let pane = ConsolePane::new(40, 10);
         let program = ConsoleProgram { pane: &pane };
-        let mut state = ();
+        let mut state = DragState::default();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, 170.0));
         let wheel = |y: f32| {
             canvas::Event::Mouse(mouse::Event::WheelScrolled {
@@ -623,18 +710,30 @@ mod tests {
             TERMINAL_FG
         );
         assert_eq!(
-            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, false),
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, false, false),
             None
         );
         // Missing cells and default background leave the pre-filled terminal surface visible.
-        assert_eq!(cell_background(None, TERMINAL_FG, TERMINAL_BG, false), None);
+        assert_eq!(
+            cell_background(None, TERMINAL_FG, TERMINAL_BG, false, false),
+            None
+        );
         assert_eq!(
             cell_text_style(None, TERMINAL_FG, TERMINAL_BG, false).fg,
             TERMINAL_FG
         );
         // The cursor cell uses the lime cursor background and a dark glyph.
         assert_eq!(
-            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, true),
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, true, false),
+            Some(TERMINAL_CURSOR)
+        );
+        // A selected default cell paints the selection background; cursor still wins.
+        assert_eq!(
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, false, true),
+            Some(TERMINAL_SELECTION_BG)
+        );
+        assert_eq!(
+            cell_background(Some(cell), TERMINAL_FG, TERMINAL_BG, true, true),
             Some(TERMINAL_CURSOR)
         );
         assert_eq!(

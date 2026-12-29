@@ -9,6 +9,7 @@ use hive_ui::app::{
     TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, WORKSPACE_CHROME,
 };
 use hive_ui::client::{ClientEvent, DaemonClient, EventSubscription};
+use hive_ui::clipboard::ClipboardError;
 use hive_ui::console;
 use hive_ui::i18n;
 use hive_ui::sessions::StatusBadge;
@@ -852,6 +853,201 @@ fn console_scroll_messages_and_shift_keys_move_history_and_input_resets() {
     drop(env);
 }
 #[test]
+fn console_mouse_wheel_reaches_pty_when_child_enables_mouse_reporting() {
+    struct HeadlessClipboard;
+
+    impl iced::advanced::Clipboard for HeadlessClipboard {
+        fn read(&self, _kind: iced::advanced::clipboard::Kind) -> Option<String> {
+            None
+        }
+
+        fn write(&mut self, _kind: iced::advanced::clipboard::Kind, _contents: String) {}
+    }
+
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    // Fill the scrollback history so a local-scroll regression would move the offset.
+    for index in 0..60 {
+        type_text(&mut app, &format!("line-{index:02}"));
+    }
+    let filled = pump_until(&mut app, Duration::from_secs(10), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.screen_text().contains("echo:line-59") && console.screen().scrollback_len() > 0
+        })
+    });
+    assert!(
+        filled,
+        "console did not accumulate history: screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+
+    type_text(&mut app, "mouse:on");
+    let mouse_on = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            hive_ui::console::encode_mouse_wheel(console.screen(), 0, 0, true).is_some()
+        })
+    });
+    assert!(
+        mouse_on,
+        "fake-console did not enable mouse reporting: screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+
+    type_text(&mut app, "raw:on");
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer client");
+    let subscription = observer.subscribe(None).expect("observer subscribe");
+    while subscription.try_recv().is_ok() {}
+
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(14.0));
+    let mut messages = Vec::new();
+    {
+        let mut interface =
+            iced_runtime::UserInterface::<Message, iced::Theme, iced_tiny_skia::Renderer>::build(
+                app.view(),
+                iced::Size::new(1600.0, 900.0),
+                iced_runtime::user_interface::Cache::new(),
+                &mut renderer,
+            );
+        let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+        });
+        let mut clipboard = HeadlessClipboard;
+        interface.update(
+            &[event],
+            iced::mouse::Cursor::Available(iced::Point::new(900.0, 500.0)),
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleMouseWheel { up: true, .. })),
+        "wheel over the console with mouse tracking must publish a mouse report: {messages:?}"
+    );
+    for message in messages {
+        let _ = app.update(message);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    let mut report: Option<(u16, u16)> = None;
+    while Instant::now() < deadline {
+        let _ = app.update(Message::Tick);
+        while let Ok(ClientEvent::SessionEvent { event }) = subscription.try_recv() {
+            if event.event == hive_ipc::event_names::SESSION_OUTPUT
+                && event
+                    .data
+                    .get("session_id")
+                    .and_then(|value| value.as_str())
+                    == Some(session_id.as_str())
+            {
+                if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                    if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                        raw.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        for line in raw.split(|byte| *byte == b'\n') {
+            let mut line = line;
+            while let Some(stripped) = line.strip_suffix(b"\r") {
+                line = stripped;
+            }
+            let Some(hex) = line.strip_prefix(b"raw:") else {
+                continue;
+            };
+            let Ok(hex) = std::str::from_utf8(hex) else {
+                continue;
+            };
+            if hex.is_empty()
+                || hex.len() % 2 != 0
+                || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let mut decoded = Vec::with_capacity(hex.len() / 2);
+            for pair in hex.as_bytes().chunks(2) {
+                let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
+                if let Ok(byte) = u8::from_str_radix(pair, 16) {
+                    decoded.push(byte);
+                }
+            }
+            let Ok(text) = std::str::from_utf8(&decoded) else {
+                continue;
+            };
+            let Some(rest) = text.strip_prefix("\x1b[<64;") else {
+                continue;
+            };
+            let Some(rest) = rest.strip_suffix('M') else {
+                continue;
+            };
+            let Some((x, y)) = rest.split_once(';') else {
+                continue;
+            };
+            if let (Ok(x), Ok(y)) = (x.parse::<u16>(), y.parse::<u16>()) {
+                report = Some((x, y));
+                break;
+            }
+        }
+        if report.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (x, y) = report.unwrap_or_else(|| {
+        panic!(
+            "no SGR wheel-up report in raw output: raw={:?}",
+            String::from_utf8_lossy(&raw)
+        )
+    });
+    let console = app.session_console(&session_id).expect("console");
+    assert!(
+        (1..=console.cols).contains(&x),
+        "report x={x} outside 1..={}",
+        console.cols
+    );
+    assert!(
+        (1..=console.rows).contains(&y),
+        "report y={y} outside 1..={}",
+        console.rows
+    );
+    assert_eq!(
+        console.scrollback_offset(),
+        0,
+        "wheel report must not scroll local history"
+    );
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
 fn clipboard_paste_text_reaches_console_and_ctrl_v_does_not_send_0x16() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -946,6 +1142,64 @@ fn clipboard_paste_text_reaches_console_and_ctrl_v_does_not_send_0x16() {
         !raw.windows(2).any(|window| window == b"^V"),
         "Ctrl+V leaked an echoed ^V into the PTY: raw={:?}",
         String::from_utf8_lossy(&raw)
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+#[test]
+fn console_selection_drag_reads_cells_and_clipboard_error_sets_status() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    let _ = app.update(Message::ConsoleSelectionStart { row: 0, col: 0 });
+    let _ = app.update(Message::ConsoleSelectionUpdate { row: 0, col: 11 });
+    let selected = app
+        .session_console(&session_id)
+        .and_then(|console| console.selection_text());
+    assert_eq!(
+        selected.as_deref(),
+        Some("FAKE-CONSOLE"),
+        "drag over the banner cells must select their text"
+    );
+    let _ = app.update(Message::ConsoleSelectionEnd);
+    // Copying keeps the highlight: the selection is still readable afterwards.
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection_text())
+            .as_deref(),
+        Some("FAKE-CONSOLE")
+    );
+
+    // Clipboard write errors update the status line through i18n, without contents.
+    let _ = app.update(Message::ConsoleCopied(Err(ClipboardError::Unavailable)));
+    assert_eq!(app.status(), Some(i18n::clipboard_write_unavailable()));
+    assert!(app.error_details().is_none());
+    let _ = app.update(Message::ConsoleCopied(Err(ClipboardError::Timeout)));
+    assert_eq!(app.status(), Some(i18n::clipboard_write_timeout()));
+    let _ = app.update(Message::ConsoleCopied(Err(ClipboardError::Failed)));
+    assert_eq!(app.status(), Some(i18n::clipboard_write_failed()));
+    assert!(app.error_details().is_none());
+
+    // Local scrollback scrolling drops the selection (the screen cells change).
+    let _ = app.update(Message::ConsoleScroll(1));
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection()),
+        None
     );
 
     drop(app);

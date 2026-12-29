@@ -5,6 +5,26 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-29
+
+### Added
+
+- **Console mouse selection with copy-on-select**: dragging the mouse selects terminal cells
+  (single or multiple rows, wrapped lines joined without extra newlines, reversed drags
+  normalized, selections made while scrolled back address the displayed history rows) and the
+  selected text is copied automatically to the clipboard on release through `wl-copy`
+  (`HIVE_WL_COPY` overrides the binary, bounded by the clipboard timeout).
+
+### Fixed
+
+- **Console mouse wheel in full-screen programs**: when the child application enables mouse
+  reporting (for example `pi` in fullscreen mode), the console forwards mouse-wheel scrolling to
+  the PTY as terminal mouse reports (SGR `\x1b[<64;x;yM`/`65` by default) instead of consuming
+  it for local history; otherwise the wheel keeps scrolling local scrollback as before.
+- **Console text and cursor misalignment**: the console font size is pinned to 13.3333 px so
+  the shaped text advance equals `CELL_WIDTH` (8.0 px); previously a 0.2 px per-character drift
+  shifted text left of the cell grid and made the cursor appear to run to the right.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
@@ -321,6 +341,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.1]: https://github.com/Klomanton/hive/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Klomanton/hive/releases/tag/v0.4.0
 [0.3.3]: https://github.com/Klomanton/hive/releases/tag/v0.3.3
 [0.3.2]: https://github.com/Klomanton/hive/releases/tag/v0.3.2
