@@ -137,6 +137,20 @@ impl SessionTabs {
         }
     }
 
+    /// Reorders tabs so ids present in `order` come first in that sequence, with remaining tabs
+    /// kept after them in their current relative order. Does not change the active tab.
+    pub fn reorder(&mut self, order: &[String]) {
+        let mut remaining = std::mem::take(&mut self.tabs);
+        let mut ordered = Vec::with_capacity(remaining.len());
+        for id in order {
+            if let Some(index) = remaining.iter().position(|tab| &tab.id == id) {
+                ordered.push(remaining.remove(index));
+            }
+        }
+        ordered.extend(remaining);
+        self.tabs = ordered;
+    }
+
     /// Updates the state and badge of one tab.
     pub fn apply_state(&mut self, id: &str, state: SessionState) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {

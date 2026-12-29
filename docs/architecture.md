@@ -134,7 +134,8 @@ Dev-dependencies are not part of this graph (`hive-ui` adds `hive-daemon`,
   `~/.local/share/hive/logs/hived.log` (10 MB × 5 rotation), socket
   `$XDG_RUNTIME_DIR/hive/hived.sock`, bar snapshot `~/.local/state/hive/status.json`, focus
   contract `~/.local/state/hive/focus.json` (with legacy `focus` session-id file as fallback),
-  and pi's own session files under `~/.pi/agent/sessions/` (never written by hive).
+  GUI tab state `~/.local/state/hive/ui-state.json`, and pi's own session files under
+  `~/.pi/agent/sessions/` (never written by hive).
 - SQLite schema (migrations by `PRAGMA user_version`, additive/forward-compatible):
   - `projects(path PK, name, added_at, last_used_at)`;
   - `sessions(id PK, project_path, title, preset, model, thinking, state, pi_session_id,
@@ -240,6 +241,13 @@ independent of the app light/dark theme.
 - Focus is file-based: the GUI atomically writes `state_dir/focus.json` (`focused` and active
   session id); the daemon reads it before each state transition and accepts the legacy
   `state_dir/focus` file as fallback.
+- Persisted GUI tab state is file-based: the GUI atomically writes `state_dir/ui-state.json`, a
+  versioned JSON envelope (`version`, ordered `tabs` session-id list, `active` session id). On the
+  first daemon snapshot after startup it restores exactly those tabs in that order with that
+  active tab, including tabs whose sessions stopped while the window was closed; live sessions
+  missing from the saved list are appended, unknown/removed ids are pruned with a stale `active`
+  falling back to a valid tab. A missing, corrupt or unknown-version file restores all live
+  sessions as before; local (no daemon) mode never writes the file.
 - `status.json` feeds the Omarchy QML bar widget (`contrib/omarchy/plugins/klomanton.hive/`),
   which polls every 2 s, shows running/waiting/error counts, hides itself when the snapshot is
   missing or older than 10 s, sanitises all strings and session ids before display, and focuses a

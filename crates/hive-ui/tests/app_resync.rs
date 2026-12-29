@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 
 use hive_core::{Config, SessionState};
 use hive_ipc::encode_bytes;
+use hive_testkit::SandboxEnv;
 use hive_ui::app::{App, Message};
 use hive_ui::i18n;
+use hive_ui::ui_state::{self, UiState, UI_STATE_FILE};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 struct FakeState {
     snapshot_seqs: Vec<u64>,
     snapshot_calls: usize,
+    snapshot_orders: Vec<Vec<String>>,
     snapshot_state: String,
     ring: Vec<Value>,
     terminal_responses: Vec<Value>,
@@ -31,6 +34,7 @@ impl FakeState {
         Self {
             snapshot_seqs,
             snapshot_calls: 0,
+            snapshot_orders: vec![vec!["s-1".to_owned()]],
             snapshot_state: "running".to_owned(),
             ring,
             terminal_responses,
@@ -154,22 +158,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn session_summary(state: &str) -> Value {
+fn session_summary_with_id(id: &str, state: &str) -> Value {
     json!({
-        "id": "s-1",
+        "id": id,
         "project_path": "/tmp/project",
         "title": "Resync session",
         "preset": null,
         "model": "fake/model",
         "thinking": "high",
         "state": state,
-        "pi_session_id": "s-1",
-        "pi_session_file": "/tmp/pi-sessions/s-1.jsonl",
+        "pi_session_id": id,
+        "pi_session_file": format!("/tmp/pi-sessions/{id}.jsonl"),
         "created_at": 1765000000,
         "updated_at": 1765000100,
         "ended_at": null,
         "last_error": null
     })
+}
+
+fn session_summary(state: &str) -> Value {
+    session_summary_with_id("s-1", state)
 }
 
 fn terminal_response(seq: u64, alive: bool, cols: u16, rows: u16, text: &str) -> Value {
@@ -260,16 +268,28 @@ fn handle_connection(
                 send_response(&mut stream, &id, response);
             }
             "state.snapshot" => {
-                let (seq, snapshot_state) = {
+                let (seq, snapshot_state, order) = {
                     let mut state = lock(&state);
-                    (state.next_snapshot_seq(), state.snapshot_state.clone())
+                    let index = state.snapshot_calls;
+                    let seq = state.next_snapshot_seq();
+                    let order = state
+                        .snapshot_orders
+                        .get(index)
+                        .or_else(|| state.snapshot_orders.last())
+                        .cloned()
+                        .unwrap_or_else(|| vec!["s-1".to_owned()]);
+                    (seq, state.snapshot_state.clone(), order)
                 };
+                let sessions: Vec<Value> = order
+                    .iter()
+                    .map(|id| session_summary_with_id(id, &snapshot_state))
+                    .collect();
                 send_response(
                     &mut stream,
                     &id,
                     json!({
                         "projects": [],
-                        "sessions": [session_summary(&snapshot_state)],
+                        "sessions": sessions,
                         "seq": seq,
                         "daemon_version": "test",
                         "protocol": 1
@@ -311,6 +331,14 @@ fn handle_connection(
     }
 }
 
+fn tab_ids(app: &App) -> Vec<String> {
+    app.session_tabs()
+        .tabs()
+        .iter()
+        .map(|tab| tab.id.clone())
+        .collect()
+}
+
 fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -327,6 +355,7 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
 
 #[test]
 fn initial_connect_attaches_active_console_and_feeds_output_events() {
+    let _env = SandboxEnv::new();
     let mut state = FakeState::new(
         vec![2],
         vec![terminal_response(
@@ -391,6 +420,7 @@ fn initial_connect_attaches_active_console_and_feeds_output_events() {
 
 #[test]
 fn idle_snapshot_opens_tab_and_requires_close_confirmation() {
+    let _env = SandboxEnv::new();
     let mut state = FakeState::new(
         vec![1],
         vec![terminal_response(1, true, 80, 24, "IDLE\r\n")],
@@ -426,6 +456,7 @@ fn idle_snapshot_opens_tab_and_requires_close_confirmation() {
 
 #[test]
 fn resync_resubscribes_from_snapshot_seq_and_reattaches_console() {
+    let _env = SandboxEnv::new();
     let daemon = FakeDaemon::start(FakeState::new(
         vec![2, 4],
         vec![
@@ -476,6 +507,7 @@ fn resync_resubscribes_from_snapshot_seq_and_reattaches_console() {
 
 #[test]
 fn reconnect_reattaches_console_and_subscribes_after_snapshot_seq() {
+    let _env = SandboxEnv::new();
     let mut daemon = FakeDaemon::start(FakeState::new(
         vec![1, 2],
         vec![
@@ -549,6 +581,83 @@ fn reconnect_reattaches_console_and_subscribes_after_snapshot_seq() {
         since.iter().all(Option::is_some),
         "subscriptions must never start from since=None: {since:?}"
     );
+
+    drop(app);
+    daemon.shutdown();
+}
+
+#[test]
+fn resync_preserves_saved_tab_order_and_active_over_snapshot_order() {
+    let env = SandboxEnv::new();
+    let mut state = FakeState::new(
+        vec![2, 4],
+        vec![
+            terminal_response(2, true, 80, 24, "FIRST\r\n"),
+            terminal_response(5, true, 80, 24, "RECOVERED\r\n"),
+        ],
+        vec![
+            state_event(3, "running"),
+            // Missing seq 4 forces the client to refetch the snapshot and resubscribe.
+            state_event(5, "running"),
+        ],
+    );
+    state.snapshot_orders = vec![
+        vec!["s-1".to_owned(), "s-2".to_owned(), "s-3".to_owned()],
+        vec!["s-3".to_owned(), "s-2".to_owned(), "s-1".to_owned()],
+    ];
+    let mut daemon = FakeDaemon::start(state);
+    let state_path = env.state_dir().join(UI_STATE_FILE);
+    ui_state::save(
+        &state_path,
+        &UiState {
+            tabs: vec!["s-2".to_owned(), "s-3".to_owned(), "s-1".to_owned()],
+            active: Some("s-2".to_owned()),
+        },
+    );
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(daemon.socket.clone(), config);
+    let saved_order = vec!["s-2".to_owned(), "s-3".to_owned(), "s-1".to_owned()];
+    assert!(
+        app.status().is_none(),
+        "unexpected status after connecting: {:?}",
+        app.status()
+    );
+    assert_eq!(tab_ids(&app), saved_order);
+    assert_eq!(app.session_tabs().active(), Some("s-2"));
+
+    let resynced = pump_until(&mut app, Duration::from_secs(3), |app| {
+        app.session_console("s-2")
+            .is_some_and(|console| console.screen_text().contains("RECOVERED"))
+    });
+    assert!(
+        resynced,
+        "seq-gap resync did not complete; status={:?}, screen={:?}",
+        app.status(),
+        app.session_console("s-2")
+            .map(|console| console.screen_text())
+    );
+    assert_eq!(
+        daemon.subscribe_since(),
+        vec![Some(2), Some(4)],
+        "resync must refetch the snapshot after the seq gap"
+    );
+    assert_eq!(
+        tab_ids(&app),
+        saved_order,
+        "resync snapshot order must not reorder saved tabs"
+    );
+    assert_eq!(
+        app.session_tabs().active(),
+        Some("s-2"),
+        "resync must preserve the saved active tab"
+    );
+    let persisted = ui_state::load(&state_path).expect("persisted ui-state.json");
+    assert_eq!(
+        persisted.tabs, saved_order,
+        "saved ui-state.json must not be rewritten to snapshot order"
+    );
+    assert_eq!(persisted.active.as_deref(), Some("s-2"));
 
     drop(app);
     daemon.shutdown();

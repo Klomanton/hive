@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hive_core::Config;
+use hive_testkit::SandboxEnv;
 use hive_ui::app::{App, Message};
 use hive_ui::i18n;
 use hive_ui::updater::{InstallPhase, UpdateState};
@@ -513,6 +514,7 @@ fn install_is_ignored_when_idle_or_up_to_date() {
 
 #[test]
 fn install_with_socket_but_no_daemon_skips_restart_and_succeeds() {
+    let _env = SandboxEnv::new();
     let prefix_dir = tempfile::tempdir().expect("prefix tempdir");
     let socket = prefix_dir.path().join("missing.sock");
     let server = release_server("v9.9.9", VERSION);

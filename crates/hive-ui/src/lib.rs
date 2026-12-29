@@ -20,5 +20,6 @@ pub mod style;
 pub mod subs;
 pub mod terminal;
 pub mod theme;
+pub mod ui_state;
 pub mod updater;
 pub mod views;

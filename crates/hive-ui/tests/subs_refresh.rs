@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hive_core::Config;
+use hive_testkit::SandboxEnv;
 use hive_ui::app::{App, AppPage, Message};
 use hive_ui::subs::SubsState;
 use iced::advanced::widget::Tree;
@@ -219,6 +220,7 @@ fn shutdown_app_and_daemon(app: App, mut daemon: FakeDaemon) {
 /// UI update returns immediately even while the daemon is slow.
 #[test]
 fn open_subs_uses_cached_status_without_blocking_event_loop() {
+    let _env = SandboxEnv::new();
     let delay = Duration::from_millis(400);
     let daemon = FakeDaemon::start(delay, vec![ready_status(ACTIVE_PROVIDER, ACTIVE_MODEL)]);
     let mut app = App::with_socket(daemon.socket.clone(), config_without_projects());
@@ -256,6 +258,7 @@ fn open_subs_uses_cached_status_without_blocking_event_loop() {
 /// view when the tick drains the result.
 #[test]
 fn refresh_subs_runs_forced_check_in_background_and_updates_view() {
+    let _env = SandboxEnv::new();
     let delay = Duration::from_millis(300);
     let daemon = FakeDaemon::start(
         delay,
@@ -313,6 +316,7 @@ fn refresh_subs_runs_forced_check_in_background_and_updates_view() {
 /// app keeps rendering.
 #[test]
 fn refresh_subs_error_shows_readable_status_without_panic() {
+    let _env = SandboxEnv::new();
     let daemon = FakeDaemon::start(
         Duration::ZERO,
         vec![

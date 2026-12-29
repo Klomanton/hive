@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use hive_core::subs::{ProviderStatus, QuotaLog, Readiness, SubsStatus, Subscription};
 use hive_core::Config;
-use hive_testkit::subs_fixture;
+use hive_testkit::{subs_fixture, SandboxEnv};
 use hive_ui::app::{App, AppPage, Message};
 use hive_ui::subs::{SubsState, SubsView};
 use hive_ui::views::subs as subs_view;
@@ -349,6 +349,7 @@ fn pump_until(app: &mut App, timeout: Duration, mut done: impl FnMut(&App) -> bo
 /// T14 / spec §10: the app requests `subs.status` from the daemon and displays its result.
 #[test]
 fn app_shows_daemon_subs_status_and_badges() {
+    let _env = SandboxEnv::new();
     let daemon = FakeDaemon::start(json!({
         "active": {"provider": ACTIVE_PROVIDER, "model": ACTIVE_MODEL},
         "fallback": {"provider": "qwen", "model": "deepseek-v4.1-flash-1017"},
@@ -428,6 +429,7 @@ fn app_shows_daemon_subs_status_and_badges() {
 /// UC-10 / T14: a recent quota error from `subs.status` turns the active badge red.
 #[test]
 fn app_subs_status_quota_error_turns_active_badge_red() {
+    let _env = SandboxEnv::new();
     let now = now_unix();
     let daemon = FakeDaemon::start(json!({
         "active": {"provider": ACTIVE_PROVIDER, "model": ACTIVE_MODEL},
@@ -466,6 +468,7 @@ fn app_subs_status_quota_error_turns_active_badge_red() {
 /// local data without panicking.
 #[test]
 fn app_subs_status_error_falls_back_to_local_data() {
+    let _env = SandboxEnv::new();
     let agent_dir = tempfile::tempdir().expect("tempdir");
     copy_subs_fixtures(agent_dir.path());
     let daemon = FakeDaemon::start(json!({"active": "not-an-object"}));

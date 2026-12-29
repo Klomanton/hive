@@ -322,6 +322,7 @@ fn app_modules_tab_and_run_agent_flow() {
 /// a disabled module is marked Disabled.
 #[test]
 fn app_module_items_error_and_disabled_module_are_isolated() {
+    let _env = SandboxEnv::new();
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
     use std::net::Shutdown;

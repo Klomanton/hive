@@ -38,6 +38,7 @@ use crate::style;
 use crate::subs::SubsView;
 use crate::terminal::{TerminalTabId, TerminalTabs};
 use crate::theme::{Appearance, ThemeState};
+use crate::ui_state::{self, UiState};
 use crate::updater::{self, InstallPhase, UpdateCheckResult, UpdateInstallEvent, UpdateState};
 use crate::views;
 
@@ -369,6 +370,9 @@ pub struct App {
     pending_close: Option<String>,
     socket: Option<PathBuf>,
     focus_file: Option<PathBuf>,
+    ui_state_file: Option<PathBuf>,
+    pending_ui_state: Option<UiState>,
+    suppress_ui_state_persist: bool,
     focused: bool,
     last_connect_attempt: Option<Instant>,
     daemon: Option<DaemonConnection>,
@@ -435,11 +439,15 @@ impl App {
         let focus_file = paths
             .as_ref()
             .map(|paths| paths.state_dir.join("focus.json"));
+        let ui_state_file = paths
+            .as_ref()
+            .map(|paths| ui_state::path_in_state_dir(&paths.state_dir));
         let config_file = paths.as_ref().map(|paths| paths.config_file.clone());
         let socket = paths.map(|paths| paths.socket_file);
         let mut app = Self::with_optional_socket_and_theme(
             socket,
             focus_file,
+            ui_state_file,
             config,
             ThemeState::local_with_preset(theme_preset),
             config_file,
@@ -457,12 +465,17 @@ impl App {
     /// Uses the built-in theme without reading `$HOME` and never loads the real user config.
     pub fn with_socket(socket: PathBuf, config: Config) -> Self {
         let theme_preset = config.general.theme_preset;
-        let focus_file = Paths::from_env()
-            .ok()
+        let paths = Paths::from_env().ok();
+        let focus_file = paths
+            .as_ref()
             .map(|paths| paths.state_dir.join("focus.json"));
+        let ui_state_file = paths
+            .as_ref()
+            .map(|paths| ui_state::path_in_state_dir(&paths.state_dir));
         Self::with_optional_socket_and_theme(
             Some(socket),
             focus_file,
+            ui_state_file,
             config,
             ThemeState::local_with_preset(theme_preset),
             None,
@@ -476,6 +489,7 @@ impl App {
         Self::build(
             None,
             None,
+            None,
             config,
             ThemeState::local_with_preset(theme_preset),
             Some(config_file),
@@ -487,6 +501,7 @@ impl App {
     pub fn local(config: Config) -> Self {
         let theme_preset = config.general.theme_preset;
         Self::build(
+            None,
             None,
             None,
             config,
@@ -517,11 +532,19 @@ impl App {
     fn with_optional_socket_and_theme(
         socket: Option<PathBuf>,
         focus_file: Option<PathBuf>,
+        ui_state_file: Option<PathBuf>,
         config: Config,
         theme: ThemeState,
         config_file: Option<PathBuf>,
     ) -> Self {
-        let mut app = Self::build(socket, focus_file, config, theme, config_file);
+        let mut app = Self::build(
+            socket,
+            focus_file,
+            ui_state_file,
+            config,
+            theme,
+            config_file,
+        );
         app.try_connect();
         app
     }
@@ -529,10 +552,12 @@ impl App {
     fn build(
         socket: Option<PathBuf>,
         focus_file: Option<PathBuf>,
+        ui_state_file: Option<PathBuf>,
         config: Config,
         theme: ThemeState,
         config_file: Option<PathBuf>,
     ) -> Self {
+        let pending_ui_state = ui_state_file.as_deref().and_then(ui_state::load);
         i18n::set_language(config.general.language);
         let projects = ProjectList::scan(&config);
         let pi_available = pi_binary_available(&config.pi.binary);
@@ -576,6 +601,9 @@ impl App {
             pending_close: None,
             socket,
             focus_file,
+            ui_state_file,
+            pending_ui_state,
+            suppress_ui_state_persist: false,
             focused: false,
             last_connect_attempt: None,
             daemon: None,
@@ -2351,7 +2379,7 @@ impl App {
             match result {
                 Ok(summary) => {
                     let id = summary.id.as_str().to_owned();
-                    self.upsert_daemon_session(summary, true);
+                    self.upsert_daemon_session(summary, true, false);
                     self.ensure_console_attached(&id);
                 }
                 Err(err) => self.record_error(&err),
@@ -2941,7 +2969,7 @@ impl App {
             }
         };
         let session_id = summary.id.as_str().to_owned();
-        self.upsert_daemon_session(summary, true);
+        self.upsert_daemon_session(summary, true, false);
         self.ensure_console_attached(&session_id);
         self.clear_status();
         self.page = AppPage::Workspace;
@@ -3161,7 +3189,7 @@ impl App {
             }
         };
         let id = summary.id.as_str().to_owned();
-        self.upsert_daemon_session(summary, true);
+        self.upsert_daemon_session(summary, true, false);
         self.ensure_console_attached(&id);
         self.clear_status();
         self.page = AppPage::Workspace;
@@ -3291,6 +3319,7 @@ impl App {
         self.clear_status();
         self.ensure_active_console_attached();
         self.write_focus();
+        self.persist_ui_state();
     }
 
     /// Polls the daemon subscription and drains background results.
@@ -3433,7 +3462,7 @@ impl App {
     }
 
     fn apply_snapshot(&mut self, sessions: Vec<SessionSummary>) {
-        let snapshot_ids: std::collections::BTreeSet<String> = sessions
+        let snapshot_ids: BTreeSet<String> = sessions
             .iter()
             .map(|summary| summary.id.as_str().to_owned())
             .collect();
@@ -3447,26 +3476,41 @@ impl App {
         for id in stale {
             self.remove_tab_locally(&id);
         }
+        let restore_ids: BTreeSet<String> = self
+            .pending_ui_state
+            .as_ref()
+            .map(|state| state.tabs.iter().cloned().collect())
+            .unwrap_or_default();
         self.known_sessions.clear();
+        self.suppress_ui_state_persist = true;
         for summary in sessions {
             let id = summary.id.as_str().to_owned();
             let open = self.session_tabs.tabs().iter().any(|tab| tab.id == id);
-            if open || is_live_session_state(summary.state) {
-                self.upsert_daemon_session(summary, false);
+            let restore = restore_ids.contains(&id);
+            if open || is_live_session_state(summary.state) || restore {
+                self.upsert_daemon_session(summary, false, restore);
             } else {
                 self.known_sessions.insert(id, summary);
             }
         }
+        self.suppress_ui_state_persist = false;
+        if let Some(state) = self.pending_ui_state.take() {
+            self.session_tabs.reorder(&state.tabs);
+            if let Some(active) = state.active.as_deref() {
+                self.session_tabs.activate(active);
+            }
+        }
         self.sync_active_console_handle();
         self.detach_inactive_consoles();
+        self.persist_ui_state();
     }
 
-    fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool) {
+    fn upsert_daemon_session(&mut self, summary: SessionSummary, activate: bool, restore: bool) {
         let id = summary.id.as_str().to_owned();
         let active_before = self.session_tabs.active().map(str::to_owned);
         self.known_sessions.insert(id.clone(), summary.clone());
         let already_open = self.session_tabs.tabs().iter().any(|tab| tab.id == id);
-        if !activate && !already_open && !is_live_session_state(summary.state) {
+        if !activate && !already_open && !restore && !is_live_session_state(summary.state) {
             return;
         }
         let previous_active = self.session_tabs.active().map(str::to_owned);
@@ -3520,6 +3564,9 @@ impl App {
         if self.session_tabs.active() != active_before.as_deref() {
             self.write_focus();
         }
+        if !already_open || self.session_tabs.active() != active_before.as_deref() {
+            self.persist_ui_state();
+        }
     }
 
     fn handle_daemon_event(&mut self, event: hive_ipc::Event) {
@@ -3559,7 +3606,7 @@ impl App {
                 if self.page == AppPage::History {
                     self.history.upsert(summary.clone());
                 }
-                self.upsert_daemon_session(summary, false);
+                self.upsert_daemon_session(summary, false, false);
                 if self.session_tabs.active() != active_before.as_deref() {
                     self.ensure_active_console_attached();
                 }
@@ -3655,6 +3702,7 @@ impl App {
             self.write_focus();
         }
         self.ensure_console_attached(id);
+        self.persist_ui_state();
     }
 
     fn activate_next_tab(&mut self) {
@@ -3720,6 +3768,7 @@ impl App {
             self.ensure_active_console_attached();
             self.write_focus();
         }
+        self.persist_ui_state();
     }
 
     fn select_project(&mut self, path: PathBuf) {
@@ -4124,6 +4173,28 @@ impl App {
             return;
         };
         write_focus_file(path, self.focused, self.session_tabs.active());
+    }
+
+    fn persist_ui_state(&self) {
+        let Some(path) = self.ui_state_file.as_deref() else {
+            return;
+        };
+        if self.pending_ui_state.is_some()
+            || self.daemon.is_none()
+            || self.suppress_ui_state_persist
+        {
+            return;
+        }
+        let state = UiState {
+            tabs: self
+                .session_tabs
+                .tabs()
+                .iter()
+                .map(|tab| tab.id.clone())
+                .collect(),
+            active: self.session_tabs.active().map(str::to_owned),
+        };
+        ui_state::save(path, &state);
     }
 }
 

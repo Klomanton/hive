@@ -108,3 +108,20 @@ fn closed_tab_is_removed() {
     assert_eq!(tabs.tabs()[0].id, "s1");
     assert_eq!(tabs.active(), Some("s1"));
 }
+
+#[test]
+fn reorder_places_saved_order_first_and_keeps_unknown_tabs_stable() {
+    let project = PathBuf::from("/home/user/work/demo");
+    let mut tabs = SessionTabs::new();
+    tabs.open("s1", project.clone(), "one");
+    tabs.open("s2", project.clone(), "two");
+    tabs.open("s3", project.clone(), "three");
+    tabs.open("s4", project, "four");
+    tabs.activate("s2");
+
+    tabs.reorder(&["s3".to_owned(), "ghost".to_owned(), "s1".to_owned()]);
+
+    let ids: Vec<&str> = tabs.tabs().iter().map(|tab| tab.id.as_str()).collect();
+    assert_eq!(ids, vec!["s3", "s1", "s2", "s4"]);
+    assert_eq!(tabs.active(), Some("s2"));
+}

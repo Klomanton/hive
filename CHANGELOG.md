@@ -5,6 +5,17 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-12-29
+
+### Added
+
+- **Persisted GUI tab state**: closing and reopening the GUI window restores the open session tabs
+  in saved order with the saved active tab (`$XDG_STATE_HOME/hive/ui-state.json`, versioned JSON,
+  atomic writes), including tabs of sessions that stopped while the window was closed; live
+  sessions missing from the saved list are appended, unknown ids are pruned with a stale active
+  fallback, and a missing/corrupt/unknown-version file falls back to all live sessions. Local
+  (no daemon) mode never writes the file.
+
 ## [0.4.4] - 2026-12-29
 
 ### Added
@@ -388,6 +399,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.5]: https://github.com/Klomanton/hive/releases/tag/v0.4.5
 [0.4.4]: https://github.com/Klomanton/hive/releases/tag/v0.4.4
 [0.4.3]: https://github.com/Klomanton/hive/releases/tag/v0.4.3
 [0.4.2]: https://github.com/Klomanton/hive/releases/tag/v0.4.2
