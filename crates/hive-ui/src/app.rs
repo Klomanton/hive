@@ -829,6 +829,16 @@ impl App {
         (console.attached && console.alive).then_some(console)
     }
 
+    /// Clears mouse selections on all open consoles. Called whenever a modal overlay opens so a
+    /// selection cannot stay highlighted (or be copied by a late release) behind the scrim.
+    fn clear_console_selections(&mut self) {
+        for pane in self.session_panes.values_mut() {
+            if let Some(console) = pane.console.as_mut() {
+                console.clear_selection();
+            }
+        }
+    }
+
     /// Moves the active console history by `delta` lines (positive scrolls up into history).
     ///
     /// Scrolling changes which cells the screen shows, so any active selection is cleared.
@@ -1269,27 +1279,52 @@ impl App {
                 self.open_history_entry(&id);
             }
             Message::ConsoleScroll(delta) => {
-                self.scroll_active_console(delta);
+                // A modal scrim must swallow pointer input: the hidden console behind an open
+                // overlay must not scroll its history either.
+                if !self.overlay_open() {
+                    self.scroll_active_console(delta);
+                }
             }
             Message::ConsoleMouseWheel { col, row, up } => {
-                self.forward_console_wheel(col, row, up);
+                // A modal scrim must swallow pointer input: never forward a wheel report to the
+                // console behind an open overlay.
+                if !self.overlay_open() {
+                    self.forward_console_wheel(col, row, up);
+                }
             }
             Message::ConsoleSelectionStart { row, col } => {
-                if let Some(console) = self.active_live_console_mut() {
-                    console.begin_selection(row, col);
+                if !self.overlay_open() {
+                    if let Some(console) = self.active_live_console_mut() {
+                        console.begin_selection(row, col);
+                    }
                 }
             }
             Message::ConsoleSelectionUpdate { row, col } => {
-                if let Some(console) = self.active_live_console_mut() {
-                    console.update_selection(row, col);
+                if !self.overlay_open() {
+                    if let Some(console) = self.active_live_console_mut() {
+                        console.update_selection(row, col);
+                    }
                 }
             }
             Message::ConsoleSelectionEnd => {
-                // Keep the highlight painted after a copy; only its text is read here.
-                let Some(text) = self
-                    .active_live_console_mut()
-                    .and_then(|console| console.selection_text())
-                else {
+                if self.overlay_open() {
+                    return Task::none();
+                }
+                let Some(console) = self.active_live_console_mut() else {
+                    return Task::none();
+                };
+                // The drag is over: live output may clear the selection again.
+                console.end_selection();
+                // A single click (anchor == focus) leaves no highlight behind.
+                if console
+                    .selection()
+                    .is_some_and(|selection| selection.anchor == selection.focus)
+                {
+                    console.clear_selection();
+                    return Task::none();
+                }
+                // Keep a non-empty highlight painted after a copy; only its text is read here.
+                let Some(text) = console.selection_text() else {
                     return Task::none();
                 };
                 let clipboard = self.clipboard.clone();
@@ -3732,6 +3767,7 @@ impl App {
         };
         // Accepted: show the progress/result dialog even when the install was started from the
         // Settings overlay, so progress, failures and the Restart Hive action stay visible.
+        self.clear_console_selections();
         self.update_dialog_open = true;
         let Some(prefix) = self.update_prefix.clone() else {
             self.update_state = UpdateState::InstallFailed {
@@ -3873,8 +3909,12 @@ impl App {
     }
 
     /// Closes every overlay except the settings draft (used when opening a settings dropdown
-    /// select, which intentionally nests inside the settings modal).
+    /// select, which intentionally nests inside the settings modal). Also clears console mouse
+    /// selections: every overlay opener goes through this path (directly or via
+    /// [`App::close_all_overlays`]) before setting its overlay field, so opening any modal drops
+    /// a selection behind its scrim.
     fn close_overlays_keeping_settings(&mut self) {
+        self.clear_console_selections();
         self.close_project_palette();
         self.command_palette = None;
         self.shortcuts_open = false;
@@ -4962,6 +5002,51 @@ mod tests {
                 .scrollback_offset(),
             0
         );
+    }
+
+    #[test]
+    fn console_scroll_is_ignored_while_overlay_open() {
+        let mut config = Config::default();
+        config.general.project_roots = Vec::new();
+        let mut app = App::local(config);
+        app.selected_project = Some(PathBuf::from("/work/alpha"));
+        let _ = app.update(Message::NewSession);
+        let session_id = app
+            .session_tabs
+            .active()
+            .expect("active session")
+            .to_owned();
+        app.session_panes
+            .get_mut(&session_id)
+            .expect("session pane")
+            .console = Some(scrolled_console(5, 2));
+        let offset = |app: &App| {
+            app.session_console(&session_id)
+                .expect("console")
+                .scrollback_offset()
+        };
+        assert_eq!(offset(&app), 2);
+
+        // Without an overlay the wheel scroll message moves the console history.
+        let _ = app.update(Message::ConsoleScroll(1));
+        assert_eq!(offset(&app), 3);
+
+        // A modal scrim must swallow the wheel: the hidden console keeps its offset.
+        app.palette_open = true;
+        assert!(app.overlay_open());
+        let _ = app.update(Message::ConsoleScroll(3));
+        assert_eq!(
+            offset(&app),
+            3,
+            "ConsoleScroll must not scroll the console while an overlay is open"
+        );
+        let _ = app.update(Message::ConsoleScroll(-3));
+        assert_eq!(offset(&app), 3);
+
+        // Closing the overlay restores wheel scrolling.
+        app.palette_open = false;
+        let _ = app.update(Message::ConsoleScroll(2));
+        assert_eq!(offset(&app), 5);
     }
 
     #[test]

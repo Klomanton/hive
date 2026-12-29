@@ -994,4 +994,294 @@ fn selected_cells_paint_selection_background_without_touching_neighbours() {
             "cell ({col}) outside selection must keep the terminal background"
         );
     }
+
+    // A cell with an explicit ANSI background must also show a visible selection tint, not just
+    // the plain foreground-only selection colour.
+    let mut styled = ConsolePane::new(cols, rows);
+    styled.session_id = "select-styled-pixels".to_owned();
+    styled.attach_replay(1, b"\x1b[?25l\x1b[44m    \x1b[0m", cols, rows);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let probe_x = CELL_WIDTH as u32 + CELL_WIDTH as u32 / 2;
+    let probe_y = CELL_HEIGHT as u32 / 2;
+    let unselected_pixmap = render_console(&styled, size);
+    let unselected = pixel_rgb(&unselected_pixmap, probe_x, probe_y);
+    let blue = rgb(console_view::indexed_color(4));
+    assert_eq!(
+        unselected,
+        (blue.2, blue.1, blue.0),
+        "unselected ANSI background cell must paint its blue background"
+    );
+    styled.begin_selection(0, 0);
+    styled.update_selection(0, 2);
+    let selected_pixmap = render_console(&styled, size);
+    let selected = pixel_rgb(&selected_pixmap, probe_x, probe_y);
+    assert_ne!(
+        selected, unselected,
+        "selected cell with an ANSI background must differ from the same cell unselected"
+    );
+    assert_ne!(
+        selected,
+        (selection_bg.0, selection_bg.1, selection_bg.2),
+        "styled selected cell must be tinted rather than replaced by the default selection colour"
+    );
+}
+
+fn dispatch_over_scrim(
+    pane: &ConsolePane,
+    size: iced::Size,
+    events: &[(iced::Event, iced::mouse::Cursor)],
+) -> Vec<Message> {
+    let scrim = iced::widget::container(iced::widget::Space::new())
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .style(hive_ui::style::scrim);
+    let element: iced::Element<'_, Message> =
+        iced::widget::stack![console_view::view(pane), scrim].into();
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(14.0));
+    let mut interface =
+        iced_runtime::UserInterface::<Message, iced::Theme, iced_tiny_skia::Renderer>::build(
+            element,
+            size,
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+    let mut messages = Vec::new();
+    let mut clipboard = TestClipboard;
+    for (event, cursor) in events {
+        interface.update(
+            std::slice::from_ref(event),
+            *cursor,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    messages
+}
+
+#[test]
+fn scrim_stack_still_dispatches_console_mouse_messages() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "scrim-dispatch".to_owned();
+    pane.attach_replay(
+        1,
+        b"\x1b[?1000h\x1b[?1006hhello world\r\nsecond line\r\n",
+        cols,
+        rows,
+    );
+    assert!(pane.attached && pane.alive);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let press = iced::Point::new(2.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let drag = iced::Point::new(7.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drag }),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+            }),
+            iced::mouse::Cursor::Available(drag),
+        ),
+    ];
+    let messages = dispatch_over_scrim(&pane, size, &events);
+    assert!(
+        matches!(
+            messages.first(),
+            Some(Message::ConsoleSelectionStart { row: 1, col: 2 })
+        ),
+        "scrim stack must still dispatch selection start: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleSelectionUpdate { row: 1, col: 7 })),
+        "scrim stack must still dispatch selection update: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleSelectionEnd)),
+        "scrim stack must still dispatch selection end: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleMouseWheel { up: true, .. })),
+        "scrim stack must still dispatch wheel reports: {messages:?}"
+    );
+}
+
+#[test]
+fn cursor_moves_inside_same_cell_publish_one_selection_update() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "select-dedupe".to_owned();
+    pane.attach_replay(1, b"hello world\r\nsecond line\r\n", cols, rows);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let press = iced::Point::new(2.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let first = iced::Point::new(5.0 * CELL_WIDTH + 2.0, 1.0 * CELL_HEIGHT + 8.0);
+    let second = iced::Point::new(5.0 * CELL_WIDTH + 6.0, 1.0 * CELL_HEIGHT + 8.0);
+    let events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: first }),
+            iced::mouse::Cursor::Available(first),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: second }),
+            iced::mouse::Cursor::Available(second),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            iced::mouse::Cursor::Available(second),
+        ),
+    ];
+    let messages = dispatch_console_events(&pane, size, &events);
+    let updates = messages
+        .iter()
+        .filter(|message| matches!(message, Message::ConsoleSelectionUpdate { .. }))
+        .count();
+    assert_eq!(
+        updates, 1,
+        "two moves inside the same grid cell must publish one update: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleSelectionUpdate { row: 1, col: 5 })),
+        "the single update must name the dragged cell: {messages:?}"
+    );
+}
+
+#[test]
+fn lost_release_resets_drag_on_cursor_leave_unfocus_and_missing_position() {
+    let (cols, rows) = (40u16, 10u16);
+    let mut pane = ConsolePane::new(cols, rows);
+    pane.session_id = "select-reset".to_owned();
+    pane.attach_replay(1, b"hello world\r\nsecond line\r\n", cols, rows);
+    let size = iced::Size::new(f32::from(cols) * CELL_WIDTH, f32::from(rows) * CELL_HEIGHT);
+    let press = iced::Point::new(2.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let drag = iced::Point::new(5.0 * CELL_WIDTH + 4.0, 1.0 * CELL_HEIGHT + 8.0);
+    let later = iced::Point::new(7.0 * CELL_WIDTH + 4.0, 2.0 * CELL_HEIGHT + 8.0);
+
+    // Pointer leaving the canvas finishes the drag and clears it.
+    let leave_events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drag }),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorLeft),
+            iced::mouse::Cursor::Unavailable,
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: later }),
+            iced::mouse::Cursor::Available(later),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+            iced::mouse::Cursor::Available(later),
+        ),
+    ];
+    let messages = dispatch_console_events(&pane, size, &leave_events);
+    assert_eq!(
+        messages.len(),
+        3,
+        "cursor leave must end the drag and ignore later moves/releases: {messages:?}"
+    );
+    assert!(matches!(
+        messages[0],
+        Message::ConsoleSelectionStart { row: 1, col: 2 }
+    ));
+    assert!(matches!(
+        messages[1],
+        Message::ConsoleSelectionUpdate { row: 1, col: 5 }
+    ));
+    assert!(matches!(messages[2], Message::ConsoleSelectionEnd));
+
+    // Window unfocus finishes the drag the same way.
+    let unfocus_events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drag }),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Window(iced::window::Event::Unfocused),
+            iced::mouse::Cursor::Available(drag),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: later }),
+            iced::mouse::Cursor::Available(later),
+        ),
+    ];
+    let messages = dispatch_console_events(&pane, size, &unfocus_events);
+    assert_eq!(
+        messages.len(),
+        3,
+        "window unfocus must end the drag and ignore later moves: {messages:?}"
+    );
+    assert!(matches!(
+        messages[0],
+        Message::ConsoleSelectionStart { row: 1, col: 2 }
+    ));
+    assert!(matches!(
+        messages[1],
+        Message::ConsoleSelectionUpdate { row: 1, col: 5 }
+    ));
+    assert!(matches!(messages[2], Message::ConsoleSelectionEnd));
+
+    // A move without a pointer position drops the drag instead of leaving it stuck.
+    let missing_events = [
+        (
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::mouse::Cursor::Available(press),
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drag }),
+            iced::mouse::Cursor::Unavailable,
+        ),
+        (
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: later }),
+            iced::mouse::Cursor::Available(later),
+        ),
+    ];
+    let messages = dispatch_console_events(&pane, size, &missing_events);
+    assert_eq!(
+        messages.len(),
+        2,
+        "missing cursor position must finish the drag and ignore later moves: {messages:?}"
+    );
+    assert!(matches!(
+        messages[0],
+        Message::ConsoleSelectionStart { row: 1, col: 2 }
+    ));
+    assert!(matches!(messages[1], Message::ConsoleSelectionEnd));
 }

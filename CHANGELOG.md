@@ -5,6 +5,31 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-29
+
+### Fixed
+
+- **Console mouse input behind modal overlays**: console mouse selection and wheel scroll
+  messages are ignored while a modal overlay is open and any active console selection is
+  cleared when an overlay opens, so a click or drag on the backdrop no longer selects or copies
+  hidden console text and the wheel no longer scrolls the hidden console's history.
+- **Selection drag with live output**: live output arriving mid-drag keeps the selection so the
+  drag keeps highlighting and the copy on release works on a streaming console; once the drag
+  has ended, new output clears the selection as before so a stale highlight cannot copy text
+  that no longer matches it.
+- **Selection highlight on styled cells**: selected cells with their own ANSI background or
+  inverse video are tinted toward the selection colour instead of hiding it behind the cell
+  background, so the highlight stays visible everywhere.
+- **Lost pointer release**: the drag state resets when the window loses focus, the cursor leaves
+  the window or a move arrives without a pointer position, so a missed release no longer leaves
+  the drag active and extends the selection on hover; moves inside the same cell publish one
+  update.
+- **Selection text edge cases**: whitespace-only selections are copied instead of being dropped
+  as empty, and the clamped endpoints are re-normalized after the grid shrinks.
+- **`wl-copy` writes**: clipboard writes are serialized so rapid copies finish in call order,
+  and the wait is bounded by the real clipboard timeout instead of overrunning it by up to
+  100 ms.
+
 ## [0.4.1] - 2026-12-29
 
 ### Added
@@ -341,6 +366,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.2]: https://github.com/Klomanton/hive/releases/tag/v0.4.2
 [0.4.1]: https://github.com/Klomanton/hive/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Klomanton/hive/releases/tag/v0.4.0
 [0.3.3]: https://github.com/Klomanton/hive/releases/tag/v0.3.3

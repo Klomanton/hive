@@ -79,6 +79,13 @@ pub struct ConsolePane {
     pub last_error: Option<String>,
     /// Active mouse selection over the displayed screen cells, if any.
     selection: Option<Selection>,
+    /// Whether a mouse drag is in progress over the grid.
+    ///
+    /// Set by [`ConsolePane::begin_selection`] and cleared by [`ConsolePane::end_selection`] or
+    /// [`ConsolePane::clear_selection`]. While a drag is active, live output arriving in
+    /// [`ConsolePane::feed`] must not drop the selection or the drag and its copy-on-release
+    /// silently stop working on a streaming console.
+    dragging: bool,
 }
 
 impl fmt::Debug for ConsolePane {
@@ -93,6 +100,7 @@ impl fmt::Debug for ConsolePane {
             .field("state", &self.state)
             .field("last_error", &self.last_error)
             .field("selection", &self.selection)
+            .field("dragging", &self.dragging)
             .field("scrollback_offset", &self.scrollback_offset())
             .finish()
     }
@@ -114,6 +122,7 @@ impl ConsolePane {
             state: SessionState::Starting,
             last_error: None,
             selection: None,
+            dragging: false,
         }
     }
 
@@ -136,6 +145,14 @@ impl ConsolePane {
 
     /// Feeds one live output chunk unless it is not newer than `last_seq`.
     ///
+    /// Any applied chunk can scroll the screen or rewrite the cells under a screen-cell
+    /// selection, so an idle selection is cleared as soon as live output is applied; a stale
+    /// highlight would otherwise sit over unrelated output and copy text that no longer matches
+    /// what was highlighted. While a mouse drag is in progress (`dragging`, from
+    /// [`ConsolePane::begin_selection`] until [`ConsolePane::end_selection`]) the selection is
+    /// kept instead, so output streaming mid-drag does not abort the drag or the copy on
+    /// release; once the drag ends, the next applied chunk clears the selection as usual.
+    ///
     /// Returns `true` when bytes were applied.
     pub fn feed(&mut self, seq: u64, bytes: &[u8]) -> bool {
         if seq <= self.last_seq {
@@ -143,6 +160,9 @@ impl ConsolePane {
         }
         let viewing = self.scrollback_offset();
         self.parser.process(bytes);
+        if !self.dragging {
+            self.clear_selection();
+        }
         if self.parser.screen().alternate_screen() {
             self.set_scrollback_offset(0);
         } else if viewing > 0 {
@@ -254,13 +274,16 @@ impl ConsolePane {
         self.set_scrollback_offset(0);
     }
 
-    /// Starts a new selection anchored at the cell `(row, col)` with the focus on the same cell.
+    /// Starts a new selection anchored at the cell `(row, col)` with the focus on the same cell
+    /// and marks a mouse drag as in progress until [`ConsolePane::end_selection`] or
+    /// [`ConsolePane::clear_selection`].
     pub fn begin_selection(&mut self, row: u16, col: u16) {
         let cell = (row, col);
         self.selection = Some(Selection {
             anchor: cell,
             focus: cell,
         });
+        self.dragging = true;
     }
 
     /// Moves the focus of the active selection to `(row, col)`; a no-op without a selection.
@@ -270,9 +293,18 @@ impl ConsolePane {
         }
     }
 
-    /// Clears the active selection, if any.
+    /// Marks the active mouse drag as finished (pointer button released, cursor left, focus
+    /// lost). The selection itself stays, so the highlight remains visible after a copy; only
+    /// the drag flag is cleared, and the next applied live output clears the selection. A no-op
+    /// when no drag is active.
+    pub fn end_selection(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Clears the active selection, if any, and ends any drag in progress.
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.dragging = false;
     }
 
     /// Active selection over the displayed screen cells, if any.
@@ -281,10 +313,12 @@ impl ConsolePane {
     }
 
     /// Plain text of the active selection, or `None` when there is no selection, when the
-    /// selection is a single cell (`anchor == focus`) or when the selected cells are blank.
+    /// selection is a single cell (`anchor == focus`) or when the clamped selection yields no
+    /// text. Whitespace-only selections are returned as-is and can still be copied.
     ///
-    /// The endpoints are normalized, clamped to the current grid and read from the displayed
-    /// screen (including scrolled-back history) through
+    /// The endpoints are normalized, clamped to the current grid and re-normalized (clamping
+    /// can collapse rows so a same-row selection would otherwise have `start_col > end_col`),
+    /// then read from the displayed screen (including scrolled-back history) through
     /// [`vt100::Screen::contents_between`], whose exclusive `end_col` is passed as
     /// `end_col + 1`. Hard-wrapped rows contribute no newline; the text is returned as-is.
     pub fn selection_text(&self) -> Option<String> {
@@ -297,12 +331,16 @@ impl ConsolePane {
         let (rows, cols) = screen.size();
         let max_row = rows.get().saturating_sub(1);
         let max_col = cols.get().saturating_sub(1);
-        let start_row = start.0.min(max_row);
-        let end_row = end.0.min(max_row);
-        let start_col = start.1.min(max_col);
-        let end_col = end.1.min(max_col);
+        let mut start_row = start.0.min(max_row);
+        let mut end_row = end.0.min(max_row);
+        let mut start_col = start.1.min(max_col);
+        let mut end_col = end.1.min(max_col);
+        if (start_row, start_col) > (end_row, end_col) {
+            std::mem::swap(&mut start_row, &mut end_row);
+            std::mem::swap(&mut start_col, &mut end_col);
+        }
         let text = screen.contents_between(start_row, start_col, end_row, end_col + 1);
-        if text.trim().is_empty() {
+        if text.is_empty() {
             None
         } else {
             Some(text)

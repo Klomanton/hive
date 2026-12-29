@@ -14,8 +14,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Environment variable overriding the `wl-paste` binary path (used by tests).
@@ -30,6 +31,16 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 /// Suffix of the bracketed paste sequence.
 pub const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Serializes clipboard writes process-wide so rapid successive copies reach `wl-copy` in call
+/// order and cannot overwrite each other out of order.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_lock() -> MutexGuard<'static, ()> {
+    WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Result of reading the current Wayland clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,13 +156,16 @@ impl Clipboard {
     }
 
     /// Writes `text` to the clipboard through `wl-copy` (or the `HIVE_WL_COPY` override) on
-    /// stdin, bounded by the clipboard timeout.
+    /// stdin, bounded by the clipboard timeout. Writes are serialized process-wide so rapid
+    /// successive copies finish in call order.
     ///
-    /// Returns `Ok(())` when `wl-copy` exits successfully, [`ClipboardError::Unavailable`] when
-    /// the binary cannot be spawned, [`ClipboardError::Timeout`] when it does not finish in time
-    /// (the child is killed), and [`ClipboardError::Failed`] otherwise. Errors never carry the
-    /// clipboard text.
+    /// Returns `Ok(())` when `wl-copy` exits successfully (even if the stdin writer thread is
+    /// still draining after the child exits), [`ClipboardError::Unavailable`] when the binary
+    /// cannot be spawned, [`ClipboardError::Timeout`] when it does not finish in time (the child
+    /// is killed), and [`ClipboardError::Failed`] otherwise. Errors never carry the clipboard
+    /// text.
     pub fn write_text(&self, text: &str) -> Result<(), ClipboardError> {
+        let _guard = write_lock();
         let mut child = Command::new(&self.copy_binary)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -177,37 +191,16 @@ impl Clipboard {
         });
 
         let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(ClipboardError::Timeout);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ClipboardError::Failed);
-                }
-            }
-        };
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(100));
-        let write_result = match receiver.recv_timeout(remaining) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Disconnected) => return Err(ClipboardError::Failed),
-            Err(RecvTimeoutError::Timeout) => return Err(ClipboardError::Timeout),
-        };
-        if status.success() && write_result.is_ok() {
-            Ok(())
-        } else {
-            Err(ClipboardError::Failed)
+        let status = wait_for_child(&mut child, deadline)?;
+        if !status.success() {
+            return Err(ClipboardError::Failed);
         }
+        // Give the stdin writer only the remaining budget (never overshooting the deadline),
+        // but do not turn a successful child into a timeout/failure if the writer thread is
+        // still draining or hit a closed pipe after the child exited 0.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = receiver.recv_timeout(remaining);
+        Ok(())
     }
 
     fn save_image(&self, bytes: &[u8], extension: &str) -> Result<PathBuf, ClipboardError> {
@@ -260,28 +253,10 @@ impl Clipboard {
         let stderr_receiver = spawn_reader(stderr);
 
         let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(ClipboardError::Timeout);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ClipboardError::Failed);
-                }
-            }
-        };
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(100));
+        let status = wait_for_child(&mut child, deadline)?;
+        let remaining = remaining_until(deadline)?;
         let output = receive_output(&stdout_receiver, remaining)?;
+        let remaining = remaining_until(deadline)?;
         let error_output = receive_output(&stderr_receiver, remaining)?;
         if status.success() {
             return Ok(Some(output));
@@ -290,6 +265,40 @@ impl Clipboard {
             return Ok(None);
         }
         Err(ClipboardError::Failed)
+    }
+}
+
+/// Waits for `child` until `deadline`, killing it and returning [`ClipboardError::Timeout`]
+/// when the deadline is reached; sleeps at most the remaining time so the wait never overshoots.
+fn wait_for_child(child: &mut Child, deadline: Instant) -> Result<ExitStatus, ClipboardError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ClipboardError::Timeout);
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ClipboardError::Failed);
+            }
+        }
+    }
+}
+
+/// Remaining time until `deadline`, or [`ClipboardError::Timeout`] once the deadline passed.
+fn remaining_until(deadline: Instant) -> Result<Duration, ClipboardError> {
+    let now = Instant::now();
+    if now >= deadline {
+        Err(ClipboardError::Timeout)
+    } else {
+        Ok(deadline - now)
     }
 }
 

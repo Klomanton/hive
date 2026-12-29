@@ -1194,12 +1194,123 @@ fn console_selection_drag_reads_cells_and_clipboard_error_sets_status() {
     assert_eq!(app.status(), Some(i18n::clipboard_write_failed()));
     assert!(app.error_details().is_none());
 
+    // A single-cell click must not leave a permanent highlight after release.
+    let _ = app.update(Message::ConsoleSelectionStart { row: 0, col: 2 });
+    let _ = app.update(Message::ConsoleSelectionEnd);
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection()),
+        None,
+        "zero-length selection must be cleared on ConsoleSelectionEnd"
+    );
+
     // Local scrollback scrolling drops the selection (the screen cells change).
     let _ = app.update(Message::ConsoleScroll(1));
     assert_eq!(
         app.session_console(&session_id)
             .and_then(|console| console.selection()),
         None
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn console_mouse_messages_are_ignored_and_selection_cleared_while_overlay_open() {
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    // Enable mouse reporting and raw echo so a leaked wheel report would come back visible.
+    type_text(&mut app, "mouse:on");
+    let mouse_on = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            hive_ui::console::encode_mouse_wheel(console.screen(), 0, 0, true).is_some()
+        })
+    });
+    assert!(mouse_on, "fake-console did not enable mouse reporting");
+    type_text(&mut app, "raw:on");
+    std::thread::sleep(Duration::from_millis(100));
+
+    // A selection made before the overlay opens is cleared when the palette appears.
+    let _ = app.update(Message::ConsoleSelectionStart { row: 0, col: 0 });
+    let _ = app.update(Message::ConsoleSelectionUpdate { row: 0, col: 11 });
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection_text())
+            .as_deref(),
+        Some("FAKE-CONSOLE")
+    );
+    let _ = app.update(Message::OpenCommandPalette);
+    assert!(app.command_palette_open());
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection()),
+        None,
+        "opening an overlay must clear the console selection"
+    );
+
+    // Mouse selection messages are dropped while the overlay is open.
+    let _ = app.update(Message::ConsoleSelectionStart { row: 0, col: 0 });
+    let _ = app.update(Message::ConsoleSelectionUpdate { row: 0, col: 11 });
+    let _ = app.update(Message::ConsoleSelectionEnd);
+    assert_eq!(
+        app.session_console(&session_id)
+            .and_then(|console| console.selection()),
+        None,
+        "selection messages must be ignored while an overlay is open"
+    );
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer client");
+    let subscription = observer.subscribe(None).expect("observer subscribe");
+    while subscription.try_recv().is_ok() {}
+
+    let _ = app.update(Message::ConsoleMouseWheel {
+        col: 0,
+        row: 0,
+        up: true,
+    });
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut raw = Vec::new();
+    while Instant::now() < deadline {
+        let _ = app.update(Message::Tick);
+        while let Ok(ClientEvent::SessionEvent { event }) = subscription.try_recv() {
+            if event.event == hive_ipc::event_names::SESSION_OUTPUT
+                && event
+                    .data
+                    .get("session_id")
+                    .and_then(|value| value.as_str())
+                    == Some(session_id.as_str())
+            {
+                if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                    if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                        raw.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        if String::from_utf8_lossy(&raw).contains("raw:1b5b3c") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = String::from_utf8_lossy(&raw);
+    assert!(
+        !output.contains("raw:1b5b3c"),
+        "wheel over an open overlay must not reach the PTY: {output:?}"
     );
 
     drop(app);

@@ -336,6 +336,59 @@ fn missing_wl_copy_is_unavailable() {
 }
 
 #[test]
+fn write_text_serializes_rapid_successive_copies() {
+    let _guard = lock();
+    let scripts = tempfile::tempdir().expect("script dir");
+    let outdir = tempfile::tempdir().expect("output dir");
+    let log = scripts.path().join("copy-order.log");
+    let body = format!(
+        r#"text=$(cat)
+printf 'start:%s\n' "$text" >> '{}'
+[ "$text" = "first" ] && sleep 0.2
+printf 'end:%s\n' "$text" >> '{}'"#,
+        log.display(),
+        log.display()
+    );
+    let binary = write_named_script(scripts.path(), "wl-copy", &body);
+    let clipboard = Clipboard::new(outdir.path().join("wl-paste"), outdir.path().to_path_buf())
+        .with_copy_binary(&binary)
+        .with_timeout(Duration::from_secs(5));
+
+    let first_clipboard = clipboard.clone();
+    let first = std::thread::spawn(move || first_clipboard.write_text("first"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("start:first")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first copy never started: {}",
+            fs::read_to_string(&log).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let second_started = Instant::now();
+    assert_eq!(clipboard.write_text("second"), Ok(()));
+    assert!(
+        second_started.elapsed() >= Duration::from_millis(100),
+        "second copy must wait for the first copy to finish, took {:?}",
+        second_started.elapsed()
+    );
+    assert_eq!(first.join().expect("first thread"), Ok(()));
+    let order = fs::read_to_string(&log).expect("read copy order log");
+    assert_eq!(
+        order.lines().collect::<Vec<_>>(),
+        vec!["start:first", "end:first", "start:second", "end:second",],
+        "copies must run and finish in call order"
+    );
+}
+
+#[test]
 fn hanging_wl_copy_is_killed_on_timeout() {
     let _guard = lock();
     let scripts = tempfile::tempdir().expect("script dir");

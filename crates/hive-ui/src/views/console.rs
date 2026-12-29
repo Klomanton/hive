@@ -19,12 +19,16 @@ pub const TERMINAL_FG: Color = Color::from_rgb8(0x00, 0xa2, 0xff);
 pub const TERMINAL_CURSOR: Color = Color::from_rgb8(0x9d, 0xff, 0x00);
 /// Background of a cell covered by the console mouse selection.
 pub const TERMINAL_SELECTION_BG: Color = Color::from_rgb8(0x28, 0x3c, 0x5a);
+/// Weight (out of 255) of [`TERMINAL_SELECTION_BG`] when tinting a cell with a specific
+/// background so the selection remains visible on styled and inverse-video cells.
+const SELECTION_TINT_WEIGHT: u8 = 128;
 /// Font size used to draw console text, in logical pixels.
 ///
-/// The system monospace font (JetBrains Mono) has a 0.6 em advance, so this size makes one
-/// character advance exactly [`CELL_WIDTH`]: `CONSOLE_FONT_SIZE * 0.6 == CELL_WIDTH`. Drawing a
-/// run at a smaller size (for example 13.0) shaped it narrower than the cell grid and made glyphs
-/// drift left of the cursor block by ~0.2 px per character.
+/// The resolved `monospace` family (JetBrains Mono on the supported desktop) is assumed to have
+/// a 0.6 em character advance, so this size makes one character advance exactly [`CELL_WIDTH`]:
+/// `CONSOLE_FONT_SIZE * 0.6 == CELL_WIDTH`. Drawing a run at a smaller size (for example 13.0)
+/// shaped it narrower than the cell grid and made glyphs drift left of the cursor block by
+/// ~0.2 px per character.
 pub const CONSOLE_FONT_SIZE: f32 = 13.3333;
 
 /// Orca cyberpunk-scarlet ANSI 0-15 palette.
@@ -73,6 +77,42 @@ pub fn resolve_color(color: VtColor, default: Color) -> Color {
         VtColor::Default => default,
         VtColor::Idx(index) => indexed_color(index),
         VtColor::Rgb(r, g, b) => Color::from_rgb8(r, g, b),
+    }
+}
+
+/// Mixes `base` toward `tint` by `weight` (out of 255) per RGB channel using exact integer
+/// arithmetic: `(base * (255 - weight) + tint * weight + 127) / 255`, keeping `base`'s alpha.
+pub fn mix_color(base: Color, tint: Color, weight: u8) -> Color {
+    let [base_r, base_g, base_b, alpha] = base.into_rgba8();
+    let [tint_r, tint_g, tint_b, _] = tint.into_rgba8();
+    let weight = u16::from(weight);
+    let inverse = 255 - weight;
+    let channel = |base: u8, tint: u8| -> u8 {
+        let mixed = (u16::from(base) * inverse + u16::from(tint) * weight + 127) / 255;
+        u8::try_from(mixed).unwrap_or(u8::MAX)
+    };
+    Color::from_rgba8(
+        channel(base_r, tint_r),
+        channel(base_g, tint_g),
+        channel(base_b, tint_b),
+        f32::from(alpha) / 255.0,
+    )
+}
+
+/// Selection background for a cell whose resolved background is `background`: default cells
+/// use [`TERMINAL_SELECTION_BG`] directly, styled cells get a tint blended toward it so the
+/// selection always differs from the same cell unselected.
+fn selection_background(background: Color, default_bg: Color) -> Color {
+    if background == default_bg {
+        return TERMINAL_SELECTION_BG;
+    }
+    let mixed = mix_color(background, TERMINAL_SELECTION_BG, SELECTION_TINT_WEIGHT);
+    if mixed == background {
+        // A cell whose background already equals the selection colour would stay visually
+        // unchanged; nudge it toward white so the highlight is still visible.
+        mix_color(background, Color::WHITE, 64)
+    } else {
+        mixed
     }
 }
 
@@ -219,10 +259,20 @@ fn cell_from_position(position: Point, bounds: Rectangle, cols: u16, rows: u16) 
     (row, col)
 }
 
-/// Canvas interaction state of the console: whether a left-button selection drag is active.
+/// Canvas interaction state of the console: whether a left-button selection drag is active
+/// and the last grid cell published for it.
 #[derive(Default)]
 struct DragState {
     dragging: bool,
+    last_cell: Option<(u16, u16)>,
+}
+
+impl DragState {
+    /// Ends the drag and clears the last published cell.
+    fn reset(&mut self) {
+        self.dragging = false;
+        self.last_cell = None;
+    }
 }
 
 struct ConsoleProgram<'a> {
@@ -239,6 +289,20 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        // A lost release (focus loss, pointer leaving the canvas) must not leave the drag
+        // stuck: finish the partial selection with `ConsoleSelectionEnd` so it is copied/cleared
+        // consistently and the next click starts fresh.
+        match event {
+            canvas::Event::Window(iced::window::Event::Unfocused)
+            | canvas::Event::Mouse(mouse::Event::CursorLeft) => {
+                if !state.dragging {
+                    return None;
+                }
+                state.reset();
+                return Some(canvas::Action::publish(Message::ConsoleSelectionEnd));
+            }
+            _ => {}
+        }
         let canvas::Event::Mouse(event) = event else {
             return None;
         };
@@ -248,31 +312,39 @@ impl canvas::Program<Message> for ConsoleProgram<'_> {
                 if !(self.pane.attached && self.pane.alive) {
                     return None;
                 }
-                let (row, col) =
-                    cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                let cell = cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
                 state.dragging = true;
+                state.last_cell = Some(cell);
                 Some(canvas::Action::publish(Message::ConsoleSelectionStart {
-                    row,
-                    col,
+                    row: cell.0,
+                    col: cell.1,
                 }))
             }
             mouse::Event::CursorMoved { .. } => {
                 if !state.dragging {
                     return None;
                 }
-                let position = cursor.position()?;
-                let (row, col) =
-                    cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                let Some(position) = cursor.position() else {
+                    // Without a pointer position the drag cannot continue; finish it so the
+                    // widget never stays stuck in the dragging state.
+                    state.reset();
+                    return Some(canvas::Action::publish(Message::ConsoleSelectionEnd));
+                };
+                let cell = cell_from_position(position, bounds, self.pane.cols, self.pane.rows);
+                if state.last_cell == Some(cell) {
+                    return None;
+                }
+                state.last_cell = Some(cell);
                 Some(canvas::Action::publish(Message::ConsoleSelectionUpdate {
-                    row,
-                    col,
+                    row: cell.0,
+                    col: cell.1,
                 }))
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
                 if !state.dragging {
                     return None;
                 }
-                state.dragging = false;
+                state.reset();
                 Some(canvas::Action::publish(Message::ConsoleSelectionEnd))
             }
             mouse::Event::WheelScrolled { delta } => {
@@ -504,10 +576,11 @@ fn cell_background(
             }
         }
     });
-    if specific.is_some() {
-        return specific;
+    if selected {
+        let background = specific.unwrap_or(default_bg);
+        return Some(selection_background(background, default_bg));
     }
-    selected.then_some(TERMINAL_SELECTION_BG)
+    specific
 }
 
 fn cell_text_style(
@@ -743,5 +816,22 @@ mod tests {
         // Default fg resolves to the terminal foreground, not the app theme fg.
         let runs = collect_text_runs(screen, 0, 4, TERMINAL_FG, TERMINAL_BG, None);
         assert_eq!(runs[0].style.fg, TERMINAL_FG);
+    }
+
+    #[test]
+    fn console_font_size_assumes_zero_point_six_em_cell_advance() {
+        let assumed = CONSOLE_FONT_SIZE * 0.6;
+        assert!(
+            (assumed - CELL_WIDTH).abs() <= 1e-3,
+            "CONSOLE_FONT_SIZE * 0.6 must match CELL_WIDTH within 1e-3: {assumed} vs {CELL_WIDTH}"
+        );
+    }
+
+    #[test]
+    fn mix_color_blends_channels_with_exact_integer_arithmetic() {
+        let base = Color::from_rgb8(0, 100, 200);
+        let tint = Color::from_rgb8(255, 0, 100);
+        let mixed = mix_color(base, tint, 128);
+        assert_eq!(mixed.into_rgba8(), [128, 50, 150, 255]);
     }
 }

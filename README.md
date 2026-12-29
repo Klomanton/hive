@@ -4,7 +4,7 @@ Personal desktop workspace for [pi](https://github.com/earendil-works/pi) agents
 directories, long-lived agent sessions, history, statuses, notifications, and confirmed writes to
 source modules (the demo module ships in v1.0; Nexus/Trello modules are planned for v1.1).
 
-**Status: v1.0 complete and released (version 0.4.1), console-only sessions.** M0–M6 (T1–T24 and
+**Status: v1.0 complete and released (version 0.4.2), console-only sessions.** M0–M6 (T1–T24 and
 T72–T74) are implemented: the Rust workspace, the SQLite store, the console PTY backend
 (`hive-term`), the IPC protocol (`hive-ipc`), the `hived` daemon (unix socket, console session
 supervisor, event stream with `seq`, graceful shutdown, source modules, concurrency limit and

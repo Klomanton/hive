@@ -609,17 +609,17 @@ fn selection_single_cell_click_returns_none() {
 }
 
 #[test]
-fn selection_of_blank_cells_returns_none() {
-    let mut pane = text_pane(20, 5, b"hello");
-    // Entirely blank row below the text.
-    pane.begin_selection(2, 0);
-    pane.update_selection(2, 5);
-    assert_eq!(pane.selection_text(), None);
-
-    // Blank gap between two words.
+fn selection_of_whitespace_cells_is_copied() {
+    // Blank gap between two words is non-empty whitespace and must be copied.
     let mut pane = text_pane(20, 5, b"a   b");
     pane.begin_selection(0, 1);
     pane.update_selection(0, 3);
+    assert_eq!(pane.selection_text().as_deref(), Some("   "));
+
+    // A selection of untouched cells has no cell contents in vt100 and stays empty.
+    let mut pane = text_pane(20, 5, b"hello");
+    pane.begin_selection(2, 0);
+    pane.update_selection(2, 5);
     assert_eq!(pane.selection_text(), None);
 }
 
@@ -684,4 +684,65 @@ fn selection_while_scrolled_back_reads_displayed_history_rows() {
     pane.begin_selection(0, 0);
     pane.update_selection(0, last_col);
     assert_eq!(pane.selection_text(), Some(top));
+}
+
+#[test]
+fn feed_clears_selection_when_screen_scrolls_or_rewrites_cells() {
+    // Scrolling output invalidates a screen-cell selection made above the live bottom.
+    let mut pane = text_pane(20, 5, b"alpha\r\nbeta");
+    pane.begin_selection(0, 0);
+    pane.update_selection(1, 1);
+    pane.end_selection();
+    assert_eq!(pane.selection_text().as_deref(), Some("alpha\nbe"));
+    assert!(pane.feed(2, b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n"));
+    assert_eq!(
+        pane.selection(),
+        None,
+        "scrolling feed must drop the stale selection"
+    );
+    assert_eq!(pane.selection_text(), None);
+    assert!(pane.screen_text().contains("six"));
+    assert!(!pane.screen_text().contains("alpha"));
+
+    // Overwriting cells in place without scrolling also drops the selection so cannot copy
+    // text that differs from the highlight.
+    let mut pane = text_pane(20, 5, b"hello");
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 4);
+    pane.end_selection();
+    assert_eq!(pane.selection_text().as_deref(), Some("hello"));
+    assert!(pane.feed(2, b"\rHELLO"));
+    assert_eq!(pane.selection(), None);
+    assert_eq!(pane.selection_text(), None);
+    assert!(pane.screen_text().starts_with("HELLO"));
+}
+
+#[test]
+fn feed_during_active_drag_keeps_selection_until_drag_ends() {
+    // Output streaming while the pointer button is still held must not kill the drag.
+    let mut pane = text_pane(20, 5, b"alpha\r\nbeta");
+    pane.begin_selection(0, 0);
+    pane.update_selection(0, 4);
+    assert!(pane.feed(2, b"\r\ngamma"));
+    assert_eq!(
+        pane.selection(),
+        Some(Selection {
+            anchor: (0, 0),
+            focus: (0, 4),
+        }),
+        "feed during an active drag must keep the selection"
+    );
+    pane.update_selection(1, 1);
+    assert_eq!(
+        pane.selection_text().as_deref(),
+        Some("alpha\nbe"),
+        "drag continuing after mid-drag output copies the dragged text"
+    );
+
+    // Once the drag ends the highlight stays until the next output chunk clears it.
+    pane.end_selection();
+    assert_eq!(pane.selection_text().as_deref(), Some("alpha\nbe"));
+    assert!(pane.feed(3, b"\r\nmore"));
+    assert_eq!(pane.selection(), None);
+    assert_eq!(pane.selection_text(), None);
 }
