@@ -6,6 +6,8 @@ license.workspace = true
 description = "GitHub release check, verification and installation for hive"
 
 [dependencies]
+hive-core = { workspace = true }
+hive-ipc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

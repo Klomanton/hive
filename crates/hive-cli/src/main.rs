@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -57,34 +57,28 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let rest = &args[1..];
-    let result = if command == "update" && requests_apply_staged(rest) {
-        // Internal install-only mode used by the sudo fallback: it must not depend on the
-        // user's HOME/XDG environment, which sudo usually resets.
-        cmd_update(None, rest)
-    } else {
-        let paths = match Paths::from_env() {
-            Ok(paths) => paths,
-            Err(err) => {
-                eprintln!("hive-cli: {err}");
-                return ExitCode::from(1);
-            }
-        };
-        match command {
-            "status" => cmd_status(&paths, rest),
-            "up" => cmd_up(&paths),
-            "down" => cmd_down(&paths),
-            "projects" => cmd_projects(&paths, rest),
-            "sessions" => cmd_sessions(&paths, rest),
-            "send" => cmd_send(&paths, rest),
-            "focus" => cmd_focus(&paths, rest),
-            "events" => cmd_events(&paths, rest),
-            "doctor" => cmd_doctor(&paths, rest),
-            "update" => cmd_update(Some(&paths), rest),
-            other => {
-                eprintln!("hive-cli: unknown command `{other}`");
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("hive-cli: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = match command {
+        "status" => cmd_status(&paths, rest),
+        "up" => cmd_up(&paths),
+        "down" => cmd_down(&paths),
+        "projects" => cmd_projects(&paths, rest),
+        "sessions" => cmd_sessions(&paths, rest),
+        "send" => cmd_send(&paths, rest),
+        "focus" => cmd_focus(&paths, rest),
+        "events" => cmd_events(&paths, rest),
+        "doctor" => cmd_doctor(&paths, rest),
+        "update" => cmd_update(&paths, rest),
+        other => {
+            eprintln!("hive-cli: unknown command `{other}`");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
         }
     };
     match result {
@@ -232,26 +226,15 @@ fn stop_daemon_with(client: &mut Client, paths: &Paths) -> Result<(), CliError> 
     Ok(())
 }
 
-fn stop_daemon(paths: &Paths) -> Result<(), CliError> {
-    let (_hello, mut client) = connect_and_hello(paths)?;
-    stop_daemon_with(&mut client, paths)
-}
-
-fn requests_apply_staged(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--apply-staged" || arg.starts_with("--apply-staged="))
-}
-
 fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and does not touch memory.
     unsafe { libc::geteuid() == 0 }
 }
 
-fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliError> {
+fn cmd_update(paths: &Paths, args: &[String]) -> Result<ExitCode, CliError> {
     let mut check_only = false;
     let mut as_json = false;
-    let mut prefix = PathBuf::from("/usr");
-    let mut apply_staged: Option<PathBuf> = None;
+    let mut explicit_prefix: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -262,30 +245,14 @@ fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliErr
                 let value = args
                     .get(index)
                     .ok_or_else(|| CliError::Usage("--prefix needs a directory".to_owned()))?;
-                prefix = PathBuf::from(value);
+                explicit_prefix = Some(PathBuf::from(value));
             }
             other if other.starts_with("--prefix=") => {
                 let value = &other["--prefix=".len()..];
                 if value.is_empty() {
                     return Err(CliError::Usage("--prefix needs a directory".to_owned()));
                 }
-                prefix = PathBuf::from(value);
-            }
-            "--apply-staged" => {
-                index += 1;
-                let value = args.get(index).ok_or_else(|| {
-                    CliError::Usage("--apply-staged needs a directory".to_owned())
-                })?;
-                apply_staged = Some(PathBuf::from(value));
-            }
-            other if other.starts_with("--apply-staged=") => {
-                let value = &other["--apply-staged=".len()..];
-                if value.is_empty() {
-                    return Err(CliError::Usage(
-                        "--apply-staged needs a directory".to_owned(),
-                    ));
-                }
-                apply_staged = Some(PathBuf::from(value));
+                explicit_prefix = Some(PathBuf::from(value));
             }
             other => {
                 return Err(CliError::Usage(format!("unknown option `{other}`")));
@@ -294,14 +261,6 @@ fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliErr
         index += 1;
     }
 
-    if let Some(staged) = apply_staged {
-        if check_only || as_json {
-            return Err(CliError::Usage(
-                "--apply-staged cannot be combined with --check or --json".to_owned(),
-            ));
-        }
-        return install_staged(&staged, &prefix);
-    }
     if as_json && !check_only {
         return Err(CliError::Usage("--json requires --check".to_owned()));
     }
@@ -338,18 +297,31 @@ fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliErr
         println!("hive {} is up to date", result.current);
         return Ok(ExitCode::SUCCESS);
     }
-    let paths = paths
-        .ok_or_else(|| CliError::Other("cannot determine daemon paths for update".to_owned()))?;
 
-    let was_running = connect_and_hello(paths).is_ok();
+    let (prefix, layout) = match explicit_prefix {
+        Some(prefix) => {
+            let layout = hive_update::layout_for_prefix(&prefix);
+            (prefix, layout)
+        }
+        None if is_root() => (PathBuf::from("/usr"), hive_update::InstallLayout::System),
+        None => {
+            let prefix = hive_update::user_prefix().ok_or_else(|| {
+                CliError::Other(
+                    "cannot determine the user install prefix: HOME is not set".to_owned(),
+                )
+            })?;
+            (prefix, hive_update::InstallLayout::User)
+        }
+    };
+
+    let was_running = hive_update::daemon::daemon_alive(&paths.socket_file);
     let staged = hive_update::stage_release(&api_base, &result)
         .map_err(|err| CliError::Other(format!("update failed: {err}")))?;
-    match staged.install(&prefix) {
-        Ok(_) => {}
-        Err(hive_update::UpdateError::PermissionDenied { .. }) if !is_root() => {
-            run_sudo_install(staged.root(), &prefix)?;
-        }
-        Err(err) => return Err(CliError::Other(format!("update failed: {err}"))),
+    staged
+        .install_with_layout(&prefix, layout)
+        .map_err(|err| CliError::Other(format!("update failed: {err}")))?;
+    if layout == hive_update::InstallLayout::User {
+        hive_update::daemon::reload_user_manager();
     }
     println!(
         "updated hive {} -> {} in {}",
@@ -357,17 +329,16 @@ fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliErr
         result.latest,
         prefix.display()
     );
-    if is_root() && (std::env::var_os("SUDO_USER").is_some() || !was_running) {
-        println!(
-            "hive-cli: run `hive-cli update` as your user to restart the daemon automatically; restart your user daemon with: hive-cli down && hive-cli up"
-        );
-        return Ok(ExitCode::SUCCESS);
+    if layout == hive_update::InstallLayout::User {
+        warn_path_shadow(&prefix);
     }
     if !was_running {
         println!("hive daemon is not running; start it with `hive-cli up`");
         return Ok(ExitCode::SUCCESS);
     }
-    let restart = stop_daemon(paths).and_then(|_| start_updated_daemon(&prefix, paths));
+    let restart = hive_update::daemon::stop_daemon(&paths.socket_file).and_then(|_| {
+        hive_update::daemon::start_daemon(&prefix.join("bin").join("hived"), &paths.socket_file)
+    });
     if let Err(err) = restart {
         eprintln!("hive-cli: binaries updated, but the daemon did not restart: {err}");
         return Ok(ExitCode::from(1));
@@ -376,78 +347,51 @@ fn cmd_update(paths: Option<&Paths>, args: &[String]) -> Result<ExitCode, CliErr
     Ok(ExitCode::SUCCESS)
 }
 
-fn install_staged(staged: &Path, prefix: &Path) -> Result<ExitCode, CliError> {
-    let metadata = std::fs::symlink_metadata(staged).map_err(|err| {
-        CliError::Other(format!(
-            "staged directory {} is not accessible: {err}",
-            staged.display()
-        ))
-    })?;
-    if !metadata.file_type().is_dir() {
-        return Err(CliError::Other(format!(
-            "staged path {} is not a regular directory",
-            staged.display()
-        )));
-    }
-    hive_update::install(staged, prefix)
-        .map_err(|err| CliError::Other(format!("update failed: {err}")))?;
-    println!("hive files installed into {}", prefix.display());
-    Ok(ExitCode::SUCCESS)
-}
-
-fn run_sudo_install(staged: &Path, prefix: &Path) -> Result<(), CliError> {
-    let executable = std::env::current_exe().map_err(|err| {
-        CliError::Other(format!(
-            "cannot locate the current hive-cli executable for sudo: {err}"
-        ))
-    })?;
-    let status = ProcessCommand::new("sudo")
-        .arg("--")
-        .arg(&executable)
-        .arg("update")
-        .arg("--apply-staged")
-        .arg(staged)
-        .arg("--prefix")
-        .arg(prefix)
-        .status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(CliError::Other(format!(
-            "sudo could not install files into {} ({status}); existing files were not changed",
-            prefix.display()
-        ))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(CliError::Other(format!(
-            "sudo is not available in PATH; install files into {} with root privileges (for example `sudo hive-cli update` as root)",
-            prefix.display()
-        ))),
-        Err(err) => Err(CliError::Other(format!("cannot run sudo: {err}"))),
+fn warn_path_shadow(prefix: &Path) {
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return;
+    };
+    let bin_dir = normalize_path(&prefix.join("bin"));
+    for name in ["hive", "hive-cli", "hived"] {
+        let installed = bin_dir.join(name);
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = normalize_path(&dir);
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                if candidate != installed {
+                    eprintln!(
+                        "note: `{name}` in PATH resolves to {} (installed to {}); put {} before {} in PATH",
+                        candidate.display(),
+                        installed.display(),
+                        bin_dir.display(),
+                        dir.display()
+                    );
+                }
+                break;
+            }
+        }
     }
 }
 
-fn start_updated_daemon(prefix: &Path, paths: &Paths) -> Result<(), CliError> {
-    let binary = prefix.join("bin").join("hived");
-    let mut child = ProcessCommand::new(&binary)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|err| CliError::Other(format!("cannot start {}: {err}", binary.display())))?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if connect_and_hello(paths).is_ok() {
-            return Ok(());
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normalized.push(component.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(CliError::Other(format!("hived exited early with {status}")));
-        }
-        if Instant::now() >= deadline {
-            return Err(CliError::Other(
-                "timed out waiting for the daemon socket".to_owned(),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
+    normalized
 }
 
 fn cmd_projects(paths: &Paths, args: &[String]) -> Result<ExitCode, CliError> {

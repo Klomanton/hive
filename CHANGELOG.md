@@ -12,6 +12,39 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Concurrent session limit in Settings**: the Settings window exposes the
   `[general] max_concurrent_sessions` limit (default 3) as a numeric field with validation
   (integer ≥ 1); saving writes it to `config.toml` and the daemon picks it up after a restart.
+- **Rootless user-local updates (ADR 0018)**: `hive-cli update` now installs into `$HOME/.local`
+  by default for non-root users with the new `InstallLayout::User` (`bin/{hive,hived,hive-cli}`,
+  `share/systemd/user/hived.service`, `share/applications/hive.desktop`,
+  `share/icons/hicolor/scalable/apps/hive.svg`), runs a best-effort
+  `systemctl --user daemon-reload` and restarts a running `hived` through the shared
+  `hive_update::daemon` helpers. The root default stays `/usr` with the system layout, and an
+  explicit `--prefix` uses the system layout unless it equals `~/.local`. Release packages are
+  unchanged.
+- **GUI-driven updates (ADR 0018)**: the update dialog now downloads, verifies, extracts and
+  installs into the user prefix itself, shows progress (`Downloading and verifying…`,
+  `Installing files…`, `Restarting hived…`), reports errors and offers `Update now` / `Retry` /
+  `Restart Hive`; it stays modal and undismissable (Esc and Close ignored) while installing, and
+  `Restart Hive` spawns `<prefix>/bin/hive` and exits the current process. Settings → Updates
+  shows install/retry buttons and install statuses; strings exist in English and Russian.
+- **Absolute Exec in installed unit and desktop entry**: both layouts rewrite `ExecStart=` to the
+  absolute `<prefix>/bin/hived` and `Exec=` to the absolute `<prefix>/bin/hive` (quoted when the
+  prefix contains whitespace); a missing `ExecStart=`/`Exec=` line is an install error.
+- **PATH shadow note**: after a user-layout install `hive-cli update` prints a stderr note for
+  each of `hive`, `hive-cli` and `hived` whose first match in `PATH` resolves to a different file
+  (for example a legacy `/usr/bin/hive`), telling the user to put `~/.local/bin` before
+  `/usr/bin`.
+
+### Changed
+
+- **Updater error wording**: `PermissionDenied` no longer suggests running with sudo and instead
+  points at a writable prefix such as `~/.local`; the two-phase temp/rename install, `--check`,
+  `--json`, `--prefix=<dir>`, exit codes 0/1/2 and `HIVE_UPDATE_API_BASE` are unchanged.
+
+### Removed
+
+- **sudo fallback and `--apply-staged`**: `hive-cli update` never runs `sudo`; the internal
+  install-only `--apply-staged` mode is gone and is rejected as an unknown option (exit 2). An
+  unwritable prefix exits 1 and leaves existing files untouched.
 
 ## [0.3.3] - 2026-12-29
 

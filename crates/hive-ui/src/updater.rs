@@ -9,7 +9,16 @@ pub const DEFAULT_UPDATE_API_BASE: &str = "https://api.github.com";
 /// Environment variable that overrides the GitHub API base (also used by `hive-cli update`).
 const UPDATE_API_BASE_ENV: &str = "HIVE_UPDATE_API_BASE";
 
-/// State of the background update check shown in the topbar, settings and update dialog.
+/// Phase of a GUI-driven update installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    Downloading,
+    Installing,
+    Restarting,
+}
+
+/// State of the background update check and installation shown in the topbar, settings and
+/// update dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateState {
     /// No check has been started yet.
@@ -22,6 +31,12 @@ pub enum UpdateState {
     Available { latest: String },
     /// The last check failed; failures are not shown in the status bar.
     Failed,
+    /// A GUI-driven installation is in flight.
+    Installing { latest: String, phase: InstallPhase },
+    /// The latest release was installed into the user prefix.
+    Installed { latest: String },
+    /// A GUI-driven installation failed; the message is shown in the dialog.
+    InstallFailed { latest: String, message: String },
 }
 
 impl UpdateState {
@@ -53,4 +68,17 @@ pub fn default_api_base() -> String {
 pub(crate) struct UpdateCheckResult {
     pub request_id: u64,
     pub result: Result<hive_update::CheckResult, hive_update::UpdateError>,
+}
+
+/// Progress and completion events of one background installation.
+pub(crate) enum UpdateInstallEvent {
+    Progress {
+        request_id: u64,
+        phase: InstallPhase,
+    },
+    Finished {
+        request_id: u64,
+        latest: String,
+        result: Result<String, String>,
+    },
 }

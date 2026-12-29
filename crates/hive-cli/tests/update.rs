@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,20 +28,48 @@ struct Sandbox {
     config: PathBuf,
     data: PathBuf,
     state: PathBuf,
+    shim: PathBuf,
+    systemctl_log: PathBuf,
 }
 
 impl Sandbox {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
+        let shim = root.join("shim");
+        fs::create_dir_all(&shim).expect("create shim dir");
+        let systemctl_log = shim.join("systemctl.log");
+        write_systemctl_shim(&shim, &systemctl_log);
         Self {
             runtime: root.join("run"),
             config: root.join("config"),
             data: root.join("data"),
             state: root.join("state"),
+            shim,
+            systemctl_log,
             _dir: dir,
             root,
         }
+    }
+
+    fn path_with(&self, extra: &[&Path]) -> String {
+        let inherited =
+            std::env::var_os("PATH").unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
+        let mut entries = vec![self.shim.clone()];
+        entries.extend(extra.iter().map(|dir| dir.to_path_buf()));
+        entries.extend(std::env::split_paths(&inherited));
+        std::env::join_paths(entries)
+            .expect("join PATH")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn shim_dir(&self) -> &Path {
+        &self.shim
+    }
+
+    fn systemctl_log(&self) -> &Path {
+        &self.systemctl_log
     }
 
     fn command(&self, api_base: &str, args: &[&str]) -> Command {
@@ -54,6 +82,7 @@ impl Sandbox {
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("HIVE_UPDATE_API_BASE", api_base)
+            .env("PATH", self.path_with(&[]))
             .env_remove("HIVE_CONFIG_DIR")
             .env_remove("HIVE_DATA_DIR")
             .env_remove("HIVE_STATE_DIR")
@@ -215,12 +244,12 @@ fn fake_tarball(version: &str) -> Vec<u8> {
             ("bin/hive-cli", b"new-hive-cli", 0o755),
             (
                 "lib/systemd/user/hived.service",
-                b"[Unit]\nDescription=hive\n",
+                b"[Unit]\nDescription=hive\nExecStart=/usr/bin/hived\n",
                 0o644,
             ),
             (
                 "share/applications/hive.desktop",
-                b"[Desktop Entry]\nName=Hive\n",
+                b"[Desktop Entry]\nName=Hive\nExec=hive\n",
                 0o644,
             ),
             (
@@ -401,9 +430,21 @@ fn update_installs_into_prefix_and_does_not_start_missing_daemon() {
             & 0o777,
         0o755
     );
+    let unit = fs::read_to_string(prefix.path().join("lib/systemd/user/hived.service"))
+        .expect("read installed unit");
+    assert!(
+        unit.contains(&format!("ExecStart={prefix_arg}/bin/hived")),
+        "unit: {unit}"
+    );
+    let desktop = fs::read_to_string(prefix.path().join("share/applications/hive.desktop"))
+        .expect("read installed desktop");
+    assert!(
+        desktop.contains(&format!("Exec={prefix_arg}/bin/hive")),
+        "desktop: {desktop}"
+    );
     assert!(prefix
         .path()
-        .join("share/applications/hive.desktop")
+        .join("share/icons/hicolor/scalable/apps/hive.svg")
         .is_file());
     assert!(!prefix.path().join("LICENSE").exists());
     let text = stdout(&output);
@@ -522,111 +563,12 @@ fn update_accepts_prefix_equals_form() {
     assert!(stdout(&output).contains(&format!("in {prefix_arg}")));
 }
 
-fn write_staged_release(root: &std::path::Path, version: &str) {
-    let top = root.join(format!("hive-{version}"));
-    let files: [(&str, &[u8]); 8] = [
-        ("bin/hive", b"staged-hive"),
-        ("bin/hived", b"staged-hived"),
-        ("bin/hive-cli", b"staged-hive-cli"),
-        (
-            "lib/systemd/user/hived.service",
-            b"[Unit]\nDescription=hive\n",
-        ),
-        (
-            "share/applications/hive.desktop",
-            b"[Desktop Entry]\nName=Hive\n",
-        ),
-        ("share/icons/hicolor/scalable/apps/hive.svg", b"<svg/>"),
-        ("LICENSE", b"MIT"),
-        ("README.md", b"# hive"),
-    ];
-    for (relative, data) in files {
-        let path = top.join(relative);
-        fs::create_dir_all(path.parent().expect("parent")).expect("create staged parent");
-        fs::write(&path, data).expect("write staged file");
-    }
-}
-
 #[test]
-fn apply_staged_installs_validated_tree_without_network_or_home() {
+fn apply_staged_option_is_rejected_as_unknown() {
     let sandbox = Sandbox::new();
     let staged = TempDir::new().expect("staged");
-    write_staged_release(staged.path(), "0.4.0");
-    let staged_root = staged.path().join("hive-0.4.0");
     let prefix = TempDir::new().expect("prefix");
-    let staged_arg = staged_root.to_string_lossy().into_owned();
-    let prefix_arg = prefix.path().to_string_lossy().into_owned();
-    let output = sandbox
-        .command(
-            "http://127.0.0.1:1",
-            &[
-                "update",
-                "--apply-staged",
-                &staged_arg,
-                "--prefix",
-                &prefix_arg,
-            ],
-        )
-        .env_remove("HOME")
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .env_remove("XDG_RUNTIME_DIR")
-        .output()
-        .expect("run hive-cli update --apply-staged");
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    assert_eq!(
-        fs::read_to_string(prefix.path().join("bin/hive")).expect("read hive"),
-        "staged-hive"
-    );
-    assert_eq!(
-        fs::read_to_string(prefix.path().join("bin/hived")).expect("read hived"),
-        "staged-hived"
-    );
-    assert_eq!(
-        fs::read_to_string(prefix.path().join("bin/hive-cli")).expect("read hive-cli"),
-        "staged-hive-cli"
-    );
-    for bin in ["hive", "hived", "hive-cli"] {
-        let mode = fs::metadata(prefix.path().join("bin").join(bin))
-            .expect("bin metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o755, "mode of bin/{bin}");
-    }
-    for optional in [
-        "lib/systemd/user/hived.service",
-        "share/applications/hive.desktop",
-        "share/icons/hicolor/scalable/apps/hive.svg",
-    ] {
-        let path = prefix.path().join(optional);
-        assert!(path.is_file(), "missing {optional}");
-        let mode = fs::metadata(&path)
-            .expect("optional metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o644, "mode of {optional}");
-    }
-    assert!(!prefix.path().join("LICENSE").exists());
-    assert!(!prefix.path().join("README.md").exists());
-}
-
-#[test]
-fn apply_staged_rejects_incomplete_tree_and_leaves_prefix_untouched() {
-    let sandbox = Sandbox::new();
-    let staged = TempDir::new().expect("staged");
-    write_staged_release(staged.path(), "0.4.0");
-    let staged_root = staged.path().join("hive-0.4.0");
-    fs::remove_file(staged_root.join("bin/hive-cli")).expect("remove hive-cli");
-    let prefix = TempDir::new().expect("prefix");
-    let bin = prefix.path().join("bin");
-    fs::create_dir_all(&bin).expect("create old bin");
-    for name in ["hive", "hived", "hive-cli"] {
-        fs::write(bin.join(name), format!("old-{name}")).expect("write old");
-    }
-    let staged_arg = staged_root.to_string_lossy().into_owned();
+    let staged_arg = staged.path().to_string_lossy().into_owned();
     let prefix_arg = prefix.path().to_string_lossy().into_owned();
     let output = sandbox.cli(
         "http://127.0.0.1:1",
@@ -638,18 +580,13 @@ fn apply_staged_rejects_incomplete_tree_and_leaves_prefix_untouched() {
             &prefix_arg,
         ],
     );
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
     assert!(
-        stderr(&output).contains("missing"),
+        stderr(&output).contains("unknown option"),
         "stderr: {}",
         stderr(&output)
     );
-    for name in ["hive", "hived", "hive-cli"] {
-        assert_eq!(
-            fs::read_to_string(bin.join(name)).expect("read old"),
-            format!("old-{name}")
-        );
-    }
+    assert!(!prefix.path().join("bin").exists());
 }
 
 #[test]
@@ -680,55 +617,184 @@ fn update_download_failure_exits_one_and_leaves_prefix_untouched() {
     }
 }
 
+fn write_systemctl_shim(dir: &Path, log: &Path) {
+    let systemctl = dir.join("systemctl");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            log.display()
+        ),
+    )
+    .expect("write fake systemctl");
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake systemctl");
+}
+
+fn write_sudo_shim(dir: &std::path::Path, marker: &std::path::Path) {
+    let sudo = dir.join("sudo");
+    fs::write(
+        &sudo,
+        format!(
+            "#!/bin/sh\nprintf ran > \"{}\"\nexit 99\n",
+            marker.display()
+        ),
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+}
+
 #[test]
-fn update_falls_back_to_sudo_apply_staged_for_unwritable_prefix() {
+fn update_default_install_is_user_local_and_never_runs_sudo() {
+    let server = release_server("v0.4.0", "0.4.0", true);
+    let sandbox = Sandbox::new();
+    let shim = TempDir::new().expect("shim");
+    let marker = shim.path().join("sudo.marker");
+    write_sudo_shim(shim.path(), &marker);
+    let path = sandbox.path_with(&[shim.path()]);
+    let shim_dir = sandbox.shim_dir().to_string_lossy().into_owned();
+    assert_eq!(
+        path.split(':').next(),
+        Some(shim_dir.as_str()),
+        "systemctl shim dir must be first in PATH: {path}"
+    );
+    let output = sandbox
+        .command(server.base(), &["update"])
+        .env("PATH", path)
+        .output()
+        .expect("run hive-cli update");
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!marker.exists(), "sudo must never be invoked");
+    let systemctl_log =
+        fs::read_to_string(sandbox.systemctl_log()).expect("read systemctl shim log");
+    assert_eq!(
+        systemctl_log.trim(),
+        "--user daemon-reload",
+        "systemctl invocations: {systemctl_log:?}"
+    );
+
+    let local = sandbox.root.join(".local");
+    let local_arg = local.to_string_lossy().into_owned();
+    for name in ["hive", "hived", "hive-cli"] {
+        let path = local.join("bin").join(name);
+        let body = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {path:?}: {err}"));
+        assert!(
+            body.starts_with("new-"),
+            "unexpected content in {path:?}: {body}"
+        );
+    }
+    let unit_path = local.join("share/systemd/user/hived.service");
+    let unit = fs::read_to_string(&unit_path).expect("read user unit");
+    assert!(
+        unit.contains(&format!("ExecStart={local_arg}/bin/hived")),
+        "unit: {unit}"
+    );
+    let desktop_path = local.join("share/applications/hive.desktop");
+    let desktop = fs::read_to_string(&desktop_path).expect("read user desktop");
+    assert!(
+        desktop.contains(&format!("Exec={local_arg}/bin/hive")),
+        "desktop: {desktop}"
+    );
+    assert!(local
+        .join("share/icons/hicolor/scalable/apps/hive.svg")
+        .is_file());
+    assert!(!local.join("lib/systemd/user").exists());
+
+    let text = stdout(&output);
+    assert!(text.contains("updated hive"), "stdout: {text}");
+    assert!(text.contains(&local_arg), "stdout: {text}");
+}
+
+#[test]
+fn update_unwritable_prefix_exits_one_without_sudo() {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
-        eprintln!("running as root; skipping sudo fallback check");
+        eprintln!("running as root; skipping unwritable prefix check");
         return;
     }
     let server = release_server("v0.4.0", "0.4.0", true);
     let sandbox = Sandbox::new();
     let locked = TempDir::new().expect("locked");
     let locked_root = locked.path().to_path_buf();
-    fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o555)).expect("chmod locked");
-    let probe = locked_root.join(".probe");
+    let prefix = locked_root.join("usr");
+    let bin = prefix.join("bin");
+    fs::create_dir_all(&bin).expect("create old bin");
+    for name in ["hive", "hived", "hive-cli"] {
+        let path = bin.join(name);
+        fs::write(&path, format!("old-{name}")).expect("write old binary");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod old");
+    }
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).expect("chmod bin");
+    let probe = bin.join(".probe");
     if fs::write(&probe, b"").is_ok() {
         let _ = fs::remove_file(&probe);
-        let _ = fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o755));
-        eprintln!("cannot make prefix read-only; skipping sudo fallback check");
+        let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o755));
+        eprintln!("cannot make prefix read-only; skipping unwritable prefix check");
         return;
     }
-    let fake_bin = TempDir::new().expect("fake bin");
-    let log = fake_bin.path().join("sudo.log");
-    let sudo = fake_bin.path().join("sudo");
-    fs::write(
-        &sudo,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SUDO_LOG\"\nshift\nchmod -R u+w \"$FAKE_LOCKED\"\nexec \"$@\"\n",
-    )
-    .expect("write fake sudo");
-    fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
-    let path = format!("{}:/usr/bin:/bin", fake_bin.path().to_string_lossy());
-    let prefix = locked_root.join("usr");
+    let shim = TempDir::new().expect("shim");
+    let marker = shim.path().join("sudo.marker");
+    write_sudo_shim(shim.path(), &marker);
+    let path = sandbox.path_with(&[shim.path()]);
     let prefix_arg = prefix.to_string_lossy().into_owned();
     let output = sandbox
         .command(server.base(), &["update", "--prefix", &prefix_arg])
         .env("PATH", path)
-        .env("SUDO_LOG", &log)
-        .env("FAKE_LOCKED", &locked_root)
         .output()
-        .expect("run hive-cli update with fake sudo");
-    let _ = fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o755));
+        .expect("run hive-cli update");
+    let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o755));
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("permission denied"), "stderr: {err}");
+    assert!(!marker.exists(), "sudo must never be invoked");
+    for name in ["hive", "hived", "hive-cli"] {
+        assert_eq!(
+            fs::read_to_string(bin.join(name)).expect("read old binary"),
+            format!("old-{name}")
+        );
+    }
+}
+
+#[test]
+fn update_default_install_warns_about_shadowed_programs_in_path() {
+    let server = release_server("v0.4.0", "0.4.0", true);
+    let sandbox = Sandbox::new();
+    let decoy = TempDir::new().expect("decoy");
+    let decoy_hive = decoy.path().join("hive");
+    fs::write(&decoy_hive, "#!/bin/sh\nexit 0\n").expect("write decoy hive");
+    fs::set_permissions(&decoy_hive, fs::Permissions::from_mode(0o755)).expect("chmod decoy");
+    let path = sandbox.path_with(&[decoy.path()]);
+    let output = sandbox
+        .command(server.base(), &["update"])
+        .env("PATH", path)
+        .output()
+        .expect("run hive-cli update");
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
-    let args = fs::read_to_string(&log).expect("read sudo log");
-    let args: Vec<&str> = args.lines().collect();
-    assert_eq!(args.first(), Some(&"--"), "sudo args: {args:?}");
-    assert!(args.contains(&"update"), "sudo args: {args:?}");
-    assert!(args.contains(&"--apply-staged"), "sudo args: {args:?}");
-    assert!(args.contains(&"--prefix"), "sudo args: {args:?}");
+    let err = stderr(&output);
+    assert!(err.contains("in PATH resolves to"), "stderr: {err}");
+    assert!(
+        err.contains(&decoy_hive.to_string_lossy().into_owned()),
+        "stderr: {err}"
+    );
+
+    // A noncanonical PATH entry that points at the install dir must not warn.
+    let noncanonical = PathBuf::from(format!("{}/.local/bin/../bin/", sandbox.root.display()));
+    let shim_dir = sandbox.shim_dir().to_string_lossy().into_owned();
+    let path = format!("{shim_dir}:{}:/usr/bin:/bin", noncanonical.display());
+    let output = sandbox
+        .command(server.base(), &["update"])
+        .env("PATH", path)
+        .output()
+        .expect("run hive-cli update with noncanonical PATH");
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(!err.contains("in PATH resolves to"), "stderr: {err}");
+    let systemctl_log =
+        fs::read_to_string(sandbox.systemctl_log()).expect("read systemctl shim log");
     assert_eq!(
-        fs::read_to_string(prefix.join("bin/hive")).expect("read hive"),
-        "new-hive"
+        systemctl_log.lines().collect::<Vec<_>>(),
+        ["--user daemon-reload", "--user daemon-reload"],
+        "systemctl invocations: {systemctl_log:?}"
     );
 }
 
@@ -755,12 +821,12 @@ fn update_restarts_running_daemon_with_new_binary() {
             ("bin/hive-cli", &cli_bytes, 0o755),
             (
                 "lib/systemd/user/hived.service",
-                b"[Unit]\nDescription=hive\n",
+                b"[Unit]\nDescription=hive\nExecStart=/usr/bin/hived\n",
                 0o644,
             ),
             (
                 "share/applications/hive.desktop",
-                b"[Desktop Entry]\nName=Hive\n",
+                b"[Desktop Entry]\nName=Hive\nExec=hive\n",
                 0o644,
             ),
             (

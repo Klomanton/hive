@@ -310,9 +310,8 @@ fn available_update_shows_pill_and_opens_update_dialog() {
         &texts,
         &i18n::update_dialog_body("9.9.9", hive_core::VERSION),
     );
-    assert_contains(&texts, i18n::update_dialog_instruction());
-    assert_contains(&texts, "hive-cli update");
-    assert_contains(&texts, i18n::update_dialog_explanation());
+    assert_contains(&texts, i18n::update_install_button());
+    assert_not_contains(&texts, "hive-cli update");
     assert_contains(&texts, i18n::update_release_notes());
     assert_contains(&texts, i18n::update_close());
     assert!(render_nodes(app.view()) > 0);

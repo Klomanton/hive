@@ -119,9 +119,15 @@ pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, M
         UpdateState::UpToDate { latest } => Some(i18n::update_status_up_to_date(latest)),
         UpdateState::Available { latest } => Some(i18n::update_status_available(latest)),
         UpdateState::Failed => Some(i18n::update_status_failed().to_owned()),
+        UpdateState::Installing { .. } => Some(i18n::update_status_installing().to_owned()),
+        UpdateState::Installed { latest } => Some(i18n::update_status_installed(latest)),
+        UpdateState::InstallFailed { .. } => Some(i18n::update_status_install_failed().to_owned()),
     };
     let check_label = text(i18n::update_check_button()).size(style::TEXT_BODY);
-    let check_button = if matches!(update, UpdateState::Checking) {
+    let check_button = if matches!(
+        update,
+        UpdateState::Checking | UpdateState::Installing { .. }
+    ) {
         button(check_label)
             .padding([6.0, 10.0])
             .style(style::secondary_button)
@@ -131,6 +137,24 @@ pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, M
             .padding([6.0, 10.0])
             .style(style::secondary_button)
     };
+    let mut update_actions = row![check_button]
+        .spacing(style::SPACE_SM)
+        .align_y(Alignment::Center);
+    if matches!(update, UpdateState::Available { .. }) {
+        update_actions = update_actions.push(
+            button(text(i18n::update_install_button()).size(style::TEXT_BODY))
+                .on_press(Message::InstallUpdate)
+                .padding([6.0, 10.0])
+                .style(style::primary_button),
+        );
+    } else if matches!(update, UpdateState::InstallFailed { .. }) {
+        update_actions = update_actions.push(
+            button(text(i18n::update_retry_button()).size(style::TEXT_BODY))
+                .on_press(Message::InstallUpdate)
+                .padding([6.0, 10.0])
+                .style(style::primary_button),
+        );
+    }
     let mut updates = column![
         text(i18n::settings_updates_title())
             .size(style::TEXT_HEADING)
@@ -147,16 +171,22 @@ pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, M
     .width(Length::Fill);
     if let Some(status) = update_status {
         updates = updates.push(text(status).size(style::TEXT_SECONDARY).style(
-            if matches!(update, UpdateState::Failed) {
+            if matches!(
+                update,
+                UpdateState::Failed | UpdateState::InstallFailed { .. }
+            ) {
                 style::text_danger
-            } else if matches!(update, UpdateState::Available { .. }) {
+            } else if matches!(
+                update,
+                UpdateState::Available { .. } | UpdateState::Installed { .. }
+            ) {
                 style::text_accent
             } else {
                 style::text_muted
             },
         ));
     }
-    updates = updates.push(check_button);
+    updates = updates.push(update_actions);
     let updates_block = container(updates)
         .padding(style::SPACE_MD)
         .width(Length::Fill)

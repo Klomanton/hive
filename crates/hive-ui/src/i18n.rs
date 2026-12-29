@@ -495,10 +495,22 @@ messages! {
     update_dialog_title => ("Update available", "Доступно обновление");
     /// Update dialog body naming the available and installed versions.
     update_dialog_body_template => ("hive {latest} is available (you have {current}).", "Доступна версия hive {latest} (у вас {current}).");
-    /// Update dialog instruction above the install command.
-    update_dialog_instruction => ("Run in a terminal:", "Выполните в терминале:");
-    /// Update dialog explanation of what the install command does.
-    update_dialog_explanation => ("It asks for sudo to replace files in /usr and restarts hived.", "Потребуется sudo для замены файлов в /usr и перезапуска hived.");
+    /// Update dialog primary button that downloads and installs the update.
+    update_install_button => ("Update now", "Обновить сейчас");
+    /// Update progress while the release is being downloaded and verified.
+    update_installing_downloading => ("Downloading and verifying…", "Скачивание и проверка…");
+    /// Update progress while files are being installed into the user prefix.
+    update_installing_files => ("Installing files…", "Установка файлов…");
+    /// Update progress while the daemon is being restarted.
+    update_installing_restarting => ("Restarting hived…", "Перезапуск hived…");
+    /// Update dialog body after the release has been installed.
+    update_installed_body_template => ("hive {latest} is installed. Restart Hive to use the new version.", "hive {latest} установлена. Перезапустите Hive, чтобы использовать новую версию.");
+    /// Update dialog primary button that restarts the GUI after an install.
+    update_restart_button => ("Restart Hive", "Перезапустить Hive");
+    /// Update dialog body after a failed installation.
+    update_install_failed_body_template => ("Update failed: {message}", "Не удалось обновить: {message}");
+    /// Update dialog primary button that retries a failed installation.
+    update_retry_button => ("Retry", "Повторить");
     /// Update dialog button that opens the release notes page.
     update_release_notes => ("Release notes", "Заметки о выпуске");
     /// Update dialog button that closes the dialog.
@@ -515,8 +527,18 @@ messages! {
     update_status_available_template => ("Update available: {latest}", "Доступно обновление: {latest}");
     /// Update state label when the last check failed.
     update_status_failed => ("Could not check for updates", "Не удалось проверить обновления");
+    /// Update state label while an installation is in flight.
+    update_status_installing => ("Installing…", "Установка…");
+    /// Update state label after a successful installation.
+    update_status_installed_template => ("Installed {latest}; restart Hive", "Установлена {latest}; перезапустите Hive");
+    /// Update state label after a failed installation.
+    update_status_install_failed => ("Install failed", "Ошибка установки");
     /// Settings button that starts an update check.
     update_check_button => ("Check for updates", "Проверить обновления");
+    /// Status line when restarting the GUI after an installation fails.
+    update_restart_failed_template => ("Could not restart Hive: {message}", "Не удалось перезапустить Hive: {message}");
+    /// Installation failure when no user prefix (home directory) is available.
+    update_home_missing => ("Cannot determine the home directory for updates", "Не удалось определить домашний каталог для обновлений");
 }
 
 /// Fills `{name}` placeholders in a localized template without panicking on missing keys.
@@ -567,4 +589,27 @@ pub fn update_dialog_body(latest: &str, current: &str) -> String {
         update_dialog_body_template(),
         &[("latest", latest), ("current", current)],
     )
+}
+
+/// Update state label after installing `latest`.
+pub fn update_status_installed(latest: &str) -> String {
+    fill_template(update_status_installed_template(), &[("latest", latest)])
+}
+
+/// Update dialog body after installing `latest`.
+pub fn update_installed_body(latest: &str) -> String {
+    fill_template(update_installed_body_template(), &[("latest", latest)])
+}
+
+/// Update dialog body after a failed installation with `message`.
+pub fn update_install_failed_body(message: &str) -> String {
+    fill_template(
+        update_install_failed_body_template(),
+        &[("message", message)],
+    )
+}
+
+/// Status line when restarting the GUI after an installation fails with `message`.
+pub fn update_restart_failed(message: &str) -> String {
+    fill_template(update_restart_failed_template(), &[("message", message)])
 }

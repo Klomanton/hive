@@ -17,6 +17,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+pub mod daemon;
+
 /// Maximum total size of the extracted release archive (200 MiB).
 pub const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 
@@ -27,11 +29,13 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const REQUIRED_BINS: [&str; 3] = ["hive", "hived", "hive-cli"];
-const OPTIONAL_FILES: [&str; 3] = [
-    "lib/systemd/user/hived.service",
-    "share/applications/hive.desktop",
-    "share/icons/hicolor/scalable/apps/hive.svg",
-];
+const SOURCE_UNIT: &str = "lib/systemd/user/hived.service";
+const SOURCE_DESKTOP: &str = "share/applications/hive.desktop";
+const SOURCE_ICON: &str = "share/icons/hicolor/scalable/apps/hive.svg";
+const DEST_DESKTOP: &str = "share/applications/hive.desktop";
+const DEST_ICON: &str = "share/icons/hicolor/scalable/apps/hive.svg";
+const DEST_UNIT_SYSTEM: &str = "lib/systemd/user/hived.service";
+const DEST_UNIT_USER: &str = "share/systemd/user/hived.service";
 
 fn user_agent() -> String {
     format!("hive-updater/{}", env!("CARGO_PKG_VERSION"))
@@ -69,6 +73,15 @@ impl Downloaded {
     }
 }
 
+/// Installation layout controlling where the systemd user unit is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallLayout {
+    /// System-wide prefix (for example `/usr`): unit goes to `<prefix>/lib/systemd/user/`.
+    System,
+    /// Per-user prefix (for example `~/.local`): unit goes to `<prefix>/share/systemd/user/`.
+    User,
+}
+
 /// Verified release extracted into a temporary directory, ready to be installed.
 #[derive(Debug)]
 pub struct StagedRelease {
@@ -82,9 +95,18 @@ impl StagedRelease {
         &self.root
     }
 
-    /// Installs the staged files into `prefix` using [`install`].
+    /// Installs the staged files into `prefix` using the system layout ([`install`]).
     pub fn install(&self, prefix: &Path) -> Result<InstalledFiles, UpdateError> {
         install(&self.root, prefix)
+    }
+
+    /// Installs the staged files into `prefix` using an explicit [`InstallLayout`].
+    pub fn install_with_layout(
+        &self,
+        prefix: &Path,
+        layout: InstallLayout,
+    ) -> Result<InstalledFiles, UpdateError> {
+        install_with_layout(&self.root, prefix, layout)
     }
 }
 
@@ -127,7 +149,7 @@ pub enum UpdateError {
     TooLarge { limit: u64 },
     #[error("archive is missing required file `{path}`")]
     MissingFile { path: String },
-    #[error("permission denied writing {}: run with sudo", .dir.display())]
+    #[error("permission denied writing {} (choose a writable prefix such as ~/.local)", .dir.display())]
     PermissionDenied {
         dir: PathBuf,
         #[source]
@@ -412,12 +434,74 @@ pub fn extract_tarball(
     Ok(top_dir)
 }
 
-/// Installs extracted release files from `extracted_dir` (`hive-<latest>/`) into `prefix`.
+/// Returns the per-user installation prefix `$HOME/.local`, or `None` when `HOME`
+/// is unset or empty.
+pub fn user_prefix() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".local"))
+}
+
+/// Returns the [`InstallLayout`] matching `prefix` for an explicit `home` directory:
+/// [`InstallLayout::User`] when `prefix` equals `<home>/.local` (ignoring a trailing
+/// slash), otherwise [`InstallLayout::System`].
+pub fn layout_for_prefix_with_home(prefix: &Path, home: &Path) -> InstallLayout {
+    if is_user_prefix(prefix, &home.join(".local")) {
+        InstallLayout::User
+    } else {
+        InstallLayout::System
+    }
+}
+
+/// Returns [`InstallLayout::User`] when `prefix` equals [`user_prefix`] (ignoring a
+/// trailing slash), otherwise [`InstallLayout::System`].
+pub fn layout_for_prefix(prefix: &Path) -> InstallLayout {
+    match user_prefix() {
+        Some(user_prefix) if is_user_prefix(prefix, &user_prefix) => InstallLayout::User,
+        _ => InstallLayout::System,
+    }
+}
+
+fn is_user_prefix(prefix: &Path, user_prefix: &Path) -> bool {
+    let mut left = prefix.components();
+    let mut right = user_prefix.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Installs extracted release files from `extracted_dir` (`hive-<latest>/`) into `prefix`
+/// using the system layout ([`InstallLayout::System`]).
 ///
 /// All files are first written to temporary siblings and only then renamed over the
 /// targets, so a write failure leaves existing files untouched.
 pub fn install(extracted_dir: &Path, prefix: &Path) -> Result<InstalledFiles, UpdateError> {
-    let mut plan: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
+    install_with_layout(extracted_dir, prefix, InstallLayout::System)
+}
+
+/// Installs extracted release files from `extracted_dir` (`hive-<latest>/`) into `prefix`
+/// using an explicit [`InstallLayout`].
+///
+/// Binaries always go to `<prefix>/bin/`, the desktop file and icon always go to
+/// `<prefix>/share/...`; the systemd user unit goes to `<prefix>/lib/systemd/user/` for
+/// [`InstallLayout::System`] and `<prefix>/share/systemd/user/` for [`InstallLayout::User`].
+/// The `ExecStart=` and `Exec=` lines of the installed unit and desktop file are rewritten
+/// to absolute paths inside `prefix`.
+///
+/// All files are first written to temporary siblings and only then renamed over the
+/// targets, so a write failure leaves existing files untouched.
+pub fn install_with_layout(
+    extracted_dir: &Path,
+    prefix: &Path,
+    layout: InstallLayout,
+) -> Result<InstalledFiles, UpdateError> {
+    let mut plan: Vec<PlannedFile> = Vec::new();
     let bin_dir = extracted_dir.join("bin");
     let metadata = fs::symlink_metadata(&bin_dir).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -467,13 +551,61 @@ pub fn install(extracted_dir: &Path, prefix: &Path) -> Result<InstalledFiles, Up
         }
     }
     for name in &bin_names {
-        plan.push((bin_dir.join(name), prefix.join("bin").join(name), 0o755));
+        plan.push(PlannedFile {
+            source: bin_dir.join(name),
+            target: prefix.join("bin").join(name),
+            mode: 0o755,
+            content: None,
+        });
     }
-    for relative in OPTIONAL_FILES {
+
+    let unit_destination = match layout {
+        InstallLayout::System => DEST_UNIT_SYSTEM,
+        InstallLayout::User => DEST_UNIT_USER,
+    };
+    let optional = [
+        (SOURCE_UNIT, unit_destination, Some("ExecStart=")),
+        (SOURCE_DESKTOP, DEST_DESKTOP, Some("Exec=")),
+        (SOURCE_ICON, DEST_ICON, None),
+    ];
+    for (relative, destination, directive) in optional {
         let source = extracted_dir.join(relative);
         match fs::symlink_metadata(&source) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                plan.push((source, prefix.join(relative), 0o644));
+                let content =
+                    match directive {
+                        Some(directive) => {
+                            let bytes = fs::read(&source).map_err(|err| UpdateError::Io {
+                                path: source.clone(),
+                                source: err,
+                            })?;
+                            let text =
+                                String::from_utf8(bytes).map_err(|err| UpdateError::Archive {
+                                    message: format!(
+                                        "optional file `{relative}` is not valid UTF-8: {err}"
+                                    ),
+                                })?;
+                            let binary = if directive == "ExecStart=" {
+                                prefix.join("bin").join("hived")
+                            } else {
+                                prefix.join("bin").join("hive")
+                            };
+                            let rewritten = rewrite_exec_line(&text, directive, &binary)
+                                .ok_or_else(|| UpdateError::Archive {
+                                    message: format!(
+                                        "optional file `{relative}` has no `{directive}` line"
+                                    ),
+                                })?;
+                            Some(rewritten.into_bytes())
+                        }
+                        None => None,
+                    };
+                plan.push(PlannedFile {
+                    source,
+                    target: prefix.join(destination),
+                    mode: 0o644,
+                    content,
+                });
             }
             Ok(_) => {
                 return Err(UpdateError::Archive {
@@ -492,9 +624,15 @@ pub fn install(extracted_dir: &Path, prefix: &Path) -> Result<InstalledFiles, Up
 
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (source, target, mode) in &plan {
-        match stage_file(source, target, *mode, pid) {
-            Ok(temp) => staged.push((temp, target.clone())),
+    for planned in &plan {
+        match stage_file(
+            &planned.source,
+            &planned.target,
+            planned.mode,
+            pid,
+            planned.content.as_deref(),
+        ) {
+            Ok(temp) => staged.push((temp, planned.target.clone())),
             Err(err) => {
                 cleanup_temps(&staged);
                 return Err(err);
@@ -515,7 +653,49 @@ pub fn install(extracted_dir: &Path, prefix: &Path) -> Result<InstalledFiles, Up
     Ok(InstalledFiles { files: installed })
 }
 
-fn stage_file(source: &Path, target: &Path, mode: u32, pid: u32) -> Result<PathBuf, UpdateError> {
+struct PlannedFile {
+    source: PathBuf,
+    target: PathBuf,
+    mode: u32,
+    content: Option<Vec<u8>>,
+}
+
+/// Rewrites the line starting with `directive` to point at `binary`, quoting the path
+/// when it contains whitespace. All other lines are kept unchanged.
+fn rewrite_exec_line(content: &str, directive: &str, binary: &Path) -> Option<String> {
+    let path_text = binary.to_string_lossy();
+    let quoted = if path_text.chars().any(char::is_whitespace) {
+        format!("\"{path_text}\"")
+    } else {
+        path_text.into_owned()
+    };
+    let replacement = format!("{directive}{quoted}");
+    let mut output = String::with_capacity(content.len() + replacement.len());
+    let mut replaced = false;
+    for line in content.split_inclusive('\n') {
+        let (without_newline, ending) = match line.strip_suffix('\n') {
+            Some(rest) if rest.ends_with('\r') => (&rest[..rest.len() - 1], "\r\n"),
+            Some(rest) => (rest, "\n"),
+            None => (line, ""),
+        };
+        if without_newline.starts_with(directive) {
+            output.push_str(&replacement);
+            output.push_str(ending);
+            replaced = true;
+        } else {
+            output.push_str(line);
+        }
+    }
+    replaced.then_some(output)
+}
+
+fn stage_file(
+    source: &Path,
+    target: &Path,
+    mode: u32,
+    pid: u32,
+    content: Option<&[u8]>,
+) -> Result<PathBuf, UpdateError> {
     let Some(parent) = target.parent() else {
         return Err(UpdateError::Io {
             path: target.to_path_buf(),
@@ -528,10 +708,13 @@ fn stage_file(source: &Path, target: &Path, mode: u32, pid: u32) -> Result<PathB
     fs::create_dir_all(parent).map_err(|err| map_write_error(parent, err))?;
     let temp = temp_path(target, pid);
     let result = (|| -> Result<(), UpdateError> {
-        let bytes = fs::read(source).map_err(|err| UpdateError::Io {
-            path: source.to_path_buf(),
-            source: err,
-        })?;
+        let bytes = match content {
+            Some(content) => content.to_vec(),
+            None => fs::read(source).map_err(|err| UpdateError::Io {
+                path: source.to_path_buf(),
+                source: err,
+            })?,
+        };
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)

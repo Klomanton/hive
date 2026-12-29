@@ -1,6 +1,6 @@
 # ADR 0015: Release packages and updater
 
-- **Status:** Accepted (post-v1.0, release packaging, `hive-cli update` and GUI update notice; partially closes roadmap T66)
+- **Status:** Accepted (post-v1.0, release packaging, `hive-cli update` and GUI update notice; partially closes roadmap T66; install location, sudo fallback removal and GUI installation superseded by ADR 0018)
 
 ## Context
 
@@ -49,24 +49,22 @@ Constraints and decisions taken by the owner:
   sha256, extract it safely (reject path traversal, absolute paths and symlinks; bounded size
   and entry count);
 - install `bin/{hive,hived,hive-cli}` and the systemd unit, desktop entry and icon into
-  `<prefix>` (default `/usr`) using a two-phase write-temp-then-rename pass, so a failure leaves
-  existing files untouched;
-- keep installation and daemon restart separated by privilege context: `hive-cli update` is run
-  by the user, who downloads, verifies, extracts and (when the prefix is writable) installs
-  directly. If the prefix is not writable and the process is not root, it runs
-  `sudo -- <current hive-cli> update --apply-staged <extracted-root> --prefix <prefix>` with
-  inherited stdio so sudo can prompt; the temporary extraction directory stays alive until sudo
-  returns, and a failure or missing `sudo` leaves existing files untouched. `--apply-staged` is an
-  internal install-only mode with no network access or version check: it validates the staged
-  tree (required `bin/{hive,hived,hive-cli}` and a safe regular-file layout) and applies the same
-  two-phase install into `<prefix>`;
-- after the files are installed, the parent process (in the user's context) restarts the daemon:
-  if `hived` was running before the update it is stopped by protocol and the new
-  `<prefix>/bin/hived` is started and awaited; if it was not running, a hint is printed. A restart
-  failure reports that the binaries were updated and exits 1;
-- `sudo hive-cli update` still installs files into `/usr`, but it runs in the root context and
-  does not restart the user's daemon; when no daemon is found in the root context it prints the
-  hint `restart your user daemon with: hive-cli down && hive-cli up`.
+  `<prefix>` using a two-phase write-temp-then-rename pass, so a failure leaves existing files
+  untouched;
+- **Superseded by ADR 0018:** this ADR originally defaulted to `/usr`, fell back to
+  `sudo -- <current hive-cli> update --apply-staged <extracted-root> --prefix <prefix>` when the
+  prefix was not writable, and installed files into `/usr` under sudo. The rootless default is
+  now a non-root user prefix `~/.local` with the user layout (`share/systemd/user`), the sudo
+  fallback and `--apply-staged` mode are removed, and an explicit `--prefix` uses the system
+  layout unless it equals `~/.local`; root still defaults to `/usr`;
+- after the files are installed, the daemon is restarted through the shared
+  `hive_update::daemon` helpers: if `hived` was running before the update it is stopped by
+  protocol and the new `<prefix>/bin/hived` is started and awaited; if it was not running, a hint
+  is printed. A restart failure reports that the binaries were updated and exits 1; a user-layout
+  install also runs a best-effort `systemctl --user daemon-reload`;
+- a root install into `/usr` runs in the root context and does not restart the user's daemon;
+  restart the user daemon manually with `hive-cli down && hive-cli up` after a deliberate
+  system-wide update.
 
 `--check` only reports whether an update is available and exits 0 on a successful check
 (regardless of the result); `--json` prints
@@ -78,17 +76,19 @@ only accepted together with `--check`. Errors exit 1 and invalid flags exit 2.
 when `App::new()` starts (errors are silent) and on demand from the Settings Updates block, which
 also shows the installed version and the check status; `HIVE_UPDATE_API_BASE` applies to the GUI
 as well. When an update is available, an accent `Update <version>` pill in the topbar opens a
-modal dialog with the installed/available versions, the `hive-cli update` command, a note about
-sudo and restarting `hived`, and a Release notes button. The GUI never installs binaries:
-installation stays in `hive-cli update`.
+modal dialog with the installed/available versions, a Release notes button and the install
+action. **Superseded by ADR 0018:** the dialog originally showed only the `hive-cli update`
+command with a note about sudo, and the GUI never installed binaries; the dialog now installs the
+update into the user prefix itself (progress, `Update now`/`Retry`/`Restart Hive`, modal lock
+during installation) and Settings → Updates has the same install/retry actions.
 
 **Signing.** Packages and the tarball are not GPG-signed; only `SHA256SUMS` is published. This is
 an explicit owner decision to avoid maintaining a signing key and key distribution for now.
 
-**Deliberately deferred.** Automatic installation/rollback of a failed update (the GUI only
-notices available updates and points at `hive-cli update`), and package-manager integration (the
-updater never calls `pacman`/`dpkg`/`rpm`). Schema migrations on upgrade already exist in
-`hive-store` and run when the new `hived` opens the database.
+**Deliberately deferred.** Automatic update at startup and rollback of a failed update (ADR 0018
+makes installation user-triggered from the GUI or `hive-cli update`, but still manual), and
+package-manager integration (the updater never calls `pacman`/`dpkg`/`rpm`). Schema migrations on
+upgrade already exist in `hive-store` and run when the new `hived` opens the database.
 
 ## Consequences
 
@@ -96,14 +96,17 @@ updater never calls `pacman`/`dpkg`/`rpm`). Schema migrations on upgrade already
   require glibc >= 2.35, so older distributions (for example Debian 11 with glibc 2.31) cannot
   run them until a newer/older baseline or a musl build is provided.
 - The Arch package is built from source in CI and can differ from the portable tarball binaries;
-  running `hive-cli update` on Arch overwrites files tracked by pacman and diverges from
-  pacman's database, so Arch users are expected to prefer `pacman -U` on the release package.
+  after ADR 0018 a normal `hive-cli update` installs into `~/.local` and leaves pacman-owned
+  `/usr` files alone, but a deliberate system-wide update (as root or `--prefix /usr`) on Arch
+  overwrites files tracked by pacman and diverges from pacman's database, so Arch users are
+  expected to prefer `pacman -U` on the release package (or remove the package before using
+  user-local updates).
 - GitHub's API rate limit (60 unauthenticated requests per hour) can make `update --check` fail
   with HTTP 403; a mirror or test server can be selected via `HIVE_UPDATE_API_BASE`.
-- There is no automatic install and no automatic rollback: the GUI only shows that an update is
-  available and points at `hive-cli update`; if the new daemon fails to restart after a successful
-  file replacement, the command reports the error and the user reinstalls the previous package or
-  tarball manually.
+- There is no automatic update at startup and no automatic rollback: installation is
+  user-triggered from the GUI dialog or `hive-cli update` (ADR 0018); if the new daemon fails to
+  restart after a successful file replacement, the CLI or GUI reports the error and the user
+  reinstalls the previous package or tarball manually.
 - Without a signature, `SHA256SUMS` downloaded from the same release protects against transfer
   corruption, not against a compromised GitHub account or release; trust is anchored in GitHub
   TLS and repository access control.
@@ -111,9 +114,20 @@ updater never calls `pacman`/`dpkg`/`rpm`). Schema migrations on upgrade already
   `~/.config/hive` and `~/.local/share/hive` are untouched.
 
 Tests live in `crates/hive-update/tests/update.rs` (mock GitHub server: version comparison,
-checksum mismatch, unsafe archive entries, two-phase install), `crates/hive-cli/tests/update.rs`
-(`--check`/`--json`, install into `--prefix`, `--apply-staged`, `--prefix=<dir>`, daemon restart,
-exit codes 0/1/2) and `crates/hive-cli/tests/release_packaging.rs` (packaging scripts, tarball
-layout, optional dpkg/rpmbuild builds, release workflow job dependencies). GUI update notice
-tests live in `crates/hive-ui/tests/update_notice.rs` (7 tests: startup-only check, mock API check,
-topbar pill and update dialog, up-to-date, silent failure, Settings Updates block, overlay/Esc).
+checksum mismatch, unsafe archive entries, two-phase install, user/system layouts with absolute
+`Exec` rewriting and quoting, idempotent reinstall, missing `Exec` line, `layout_for_prefix`,
+daemon helpers), `crates/hive-cli/tests/update.rs` (`--check`/`--json`, user-local default install
+without sudo, unwritable prefix, PATH shadow warning, `--prefix`, `--prefix=<dir>`,
+`--apply-staged` rejection, daemon restart, exit codes 0/1/2) and
+`crates/hive-cli/tests/release_packaging.rs` (packaging scripts, tarball layout, optional
+dpkg/rpmbuild builds, release workflow job dependencies). GUI tests live in
+`crates/hive-ui/tests/update_notice.rs` (7 tests: startup-only check, mock API check, topbar pill
+and update dialog, up-to-date, silent failure, Settings Updates block, overlay/Esc) and
+`crates/hive-ui/tests/update_install.rs` (10 tests: install success and restart action, checksum
+mismatch, duplicate/dismiss ignored while installing, idle/up-to-date install ignored, no-daemon
+restart skip, Settings install/retry buttons and status texts, `CheckUpdates` ignored while
+installing with the install still succeeding or keeping its failure message, a missing user
+prefix failing with a readable message before any download, and the new update messages
+translated in both languages). `hive-cli/tests/update.rs` runs in a temp sandbox with `HOME`,
+`XDG_*` and `XDG_RUNTIME_DIR` pointed at it and a stub `systemctl` shim (plus a stub `sudo`) on
+`PATH`, so `systemctl --user daemon-reload` and any sudo call are recorded, not executed.

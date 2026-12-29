@@ -38,7 +38,7 @@ use crate::style;
 use crate::subs::SubsView;
 use crate::terminal::{TerminalTabId, TerminalTabs};
 use crate::theme::{Appearance, ThemeState};
-use crate::updater::{self, UpdateCheckResult, UpdateState};
+use crate::updater::{self, InstallPhase, UpdateCheckResult, UpdateInstallEvent, UpdateState};
 use crate::views;
 
 /// Minimum delay between daemon reconnection attempts from the UI tick.
@@ -185,6 +185,8 @@ pub enum Message {
     CheckUpdates,
     OpenUpdateDialog,
     CloseUpdateDialog,
+    InstallUpdate,
+    RestartApp,
     OpenSelect(SelectKind),
     SelectQueryChanged(String),
     SelectFirstMatch,
@@ -335,6 +337,12 @@ pub struct App {
     update_request_id: u64,
     update_tx: Sender<UpdateCheckResult>,
     update_rx: Receiver<UpdateCheckResult>,
+    update_prefix: Option<PathBuf>,
+    update_reload_manager: bool,
+    update_result: Option<hive_update::CheckResult>,
+    install_request_id: u64,
+    install_tx: Sender<UpdateInstallEvent>,
+    install_rx: Receiver<UpdateInstallEvent>,
     clipboard: Clipboard,
     clipboard_tx: Sender<ClipboardReadResult>,
     clipboard_rx: Receiver<ClipboardReadResult>,
@@ -421,6 +429,10 @@ impl App {
             ThemeState::local_with_preset(theme_preset),
             config_file,
         );
+        if let Some(prefix) = hive_update::user_prefix() {
+            app.update_prefix = Some(prefix);
+            app.update_reload_manager = true;
+        }
         app.start_update_check();
         app
     }
@@ -474,6 +486,13 @@ impl App {
         self
     }
 
+    /// Overrides the prefix updates are installed into (tests point this at a temp dir).
+    pub fn with_update_prefix(mut self, prefix: impl Into<PathBuf>) -> Self {
+        self.update_prefix = Some(prefix.into());
+        self.update_reload_manager = false;
+        self
+    }
+
     /// Overrides the clipboard reader used by paste (tests inject a fake `wl-paste`).
     pub fn with_clipboard(mut self, clipboard: Clipboard) -> Self {
         self.clipboard = clipboard;
@@ -506,6 +525,7 @@ impl App {
         let (subs_tx, subs_rx) = mpsc::channel();
         let (module_fetch_tx, module_fetch_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
+        let (install_tx, install_rx) = mpsc::channel();
         let (clipboard_tx, clipboard_rx) = mpsc::channel();
         let tick_wake = Arc::new(Wake::new());
         let tick_poll = Arc::new(AtomicBool::new(socket.is_some()));
@@ -524,6 +544,12 @@ impl App {
             update_request_id: 0,
             update_tx,
             update_rx,
+            update_prefix: None,
+            update_reload_manager: false,
+            update_result: None,
+            install_request_id: 0,
+            install_tx,
+            install_rx,
             clipboard: Clipboard::from_env(),
             clipboard_tx,
             clipboard_rx,
@@ -1043,7 +1069,9 @@ impl App {
                 self.submit_terminal_input();
             }
             Message::OpenSettings => {
-                self.open_settings();
+                if !(self.update_dialog_open && self.install_in_progress()) {
+                    self.open_settings();
+                }
             }
             Message::CloseSettings => {
                 self.settings = None;
@@ -1083,7 +1111,15 @@ impl App {
                 self.open_update_dialog();
             }
             Message::CloseUpdateDialog => {
-                self.update_dialog_open = false;
+                if !self.install_in_progress() {
+                    self.update_dialog_open = false;
+                }
+            }
+            Message::InstallUpdate => {
+                self.install_update();
+            }
+            Message::RestartApp => {
+                self.restart_app();
             }
             Message::OpenSelect(kind) => {
                 self.open_select(kind);
@@ -1313,10 +1349,17 @@ impl App {
             root = iced::widget::stack![root, overlay].into();
         }
 
-        if self.update_dialog_open {
-            if let UpdateState::Available { latest } = &self.update_state {
-                root = iced::widget::stack![root, views::update_dialog::view(latest)].into();
-            }
+        if self.update_dialog_open
+            && matches!(
+                self.update_state,
+                UpdateState::Available { .. }
+                    | UpdateState::Installing { .. }
+                    | UpdateState::Installed { .. }
+                    | UpdateState::InstallFailed { .. }
+            )
+        {
+            root =
+                iced::widget::stack![root, views::update_dialog::view(&self.update_state)].into();
         }
 
         if let Some(settings) = self.settings.as_ref() {
@@ -1471,7 +1514,9 @@ impl App {
                 }
                 self.folder_picker = None;
                 self.settings = None;
-                self.update_dialog_open = false;
+                if !self.install_in_progress() {
+                    self.update_dialog_open = false;
+                }
                 self.pending_close = None;
                 self.close_project_palette();
             }
@@ -3533,6 +3578,11 @@ impl App {
         self.settings = Some(SettingsDraft::from_config(&self.config));
     }
 
+    /// Whether a GUI-driven installation is currently in flight.
+    fn install_in_progress(&self) -> bool {
+        matches!(self.update_state, UpdateState::Installing { .. })
+    }
+
     /// Opens the update dialog only while an update is available, replacing any other overlay.
     fn open_update_dialog(&mut self) {
         if !matches!(self.update_state, UpdateState::Available { .. }) {
@@ -3542,9 +3592,11 @@ impl App {
         self.update_dialog_open = true;
     }
 
-    /// Starts a background update check; a check already in flight is left untouched.
+    /// Starts a background update check; a check already in flight or an installation in
+    /// progress is left untouched (a check must never clobber the install state or hide the
+    /// undismissable install dialog).
     pub fn start_update_check(&mut self) {
-        if matches!(self.update_state, UpdateState::Checking) {
+        if matches!(self.update_state, UpdateState::Checking) || self.install_in_progress() {
             return;
         }
         self.update_request_id += 1;
@@ -3562,26 +3614,160 @@ impl App {
                 wake.notify();
             });
         if spawned.is_err() {
+            self.update_result = None;
             self.update_state = UpdateState::Failed;
+        }
+    }
+
+    /// Downloads, verifies and installs the pending update into the user prefix.
+    fn install_update(&mut self) {
+        let latest = match &self.update_state {
+            UpdateState::Available { latest } | UpdateState::InstallFailed { latest, .. } => {
+                latest.clone()
+            }
+            _ => return,
+        };
+        let Some(result) = self.update_result.clone() else {
+            return;
+        };
+        // Accepted: show the progress/result dialog even when the install was started from the
+        // Settings overlay, so progress, failures and the Restart Hive action stay visible.
+        self.update_dialog_open = true;
+        let Some(prefix) = self.update_prefix.clone() else {
+            self.update_state = UpdateState::InstallFailed {
+                latest,
+                message: i18n::update_home_missing().to_owned(),
+            };
+            return;
+        };
+        self.install_request_id += 1;
+        let request_id = self.install_request_id;
+        self.update_state = UpdateState::Installing {
+            latest: latest.clone(),
+            phase: InstallPhase::Downloading,
+        };
+        let sender = self.install_tx.clone();
+        let wake = self.tick_wake.clone();
+        let api_base = self.update_api_base.clone();
+        let reload_manager = self.update_reload_manager;
+        let socket = self.socket.clone();
+        let thread_latest = latest.clone();
+        let spawned = std::thread::Builder::new()
+            .name("hive-ui-update-install".to_owned())
+            .spawn(move || {
+                let send_progress = |phase: InstallPhase| {
+                    let _ = sender.send(UpdateInstallEvent::Progress { request_id, phase });
+                    wake.notify();
+                };
+                send_progress(InstallPhase::Downloading);
+                let outcome: Result<String, String> = (|| {
+                    let staged = hive_update::stage_release(&api_base, &result)
+                        .map_err(|err| err.to_string())?;
+                    send_progress(InstallPhase::Installing);
+                    staged
+                        .install_with_layout(&prefix, hive_update::InstallLayout::User)
+                        .map_err(|err| err.to_string())?;
+                    if reload_manager {
+                        hive_update::daemon::reload_user_manager();
+                    }
+                    if let Some(socket) = socket.as_deref() {
+                        if hive_update::daemon::daemon_alive(socket) {
+                            send_progress(InstallPhase::Restarting);
+                            if let Err(err) = hive_update::daemon::restart_daemon(&prefix, socket) {
+                                return Err(format!(
+                                    "hive {thread_latest} is installed, but the daemon did not restart: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(thread_latest.clone())
+                })();
+                let _ = sender.send(UpdateInstallEvent::Finished {
+                    request_id,
+                    latest: thread_latest,
+                    result: outcome,
+                });
+                wake.notify();
+            });
+        if let Err(err) = spawned {
+            self.update_state = UpdateState::InstallFailed {
+                latest,
+                message: err.to_string(),
+            };
+        }
+    }
+
+    /// Spawns the installed `hive` binary detached and exits; failures set a status line.
+    fn restart_app(&mut self) {
+        let Some(prefix) = self.update_prefix.clone() else {
+            self.set_error_status(i18n::update_home_missing().to_owned(), "");
+            return;
+        };
+        let binary = prefix.join("bin").join("hive");
+        let spawned = ProcessCommand::new(&binary)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(_) => std::process::exit(0),
+            Err(err) => {
+                let details = format!("cannot start {}: {err}", binary.display());
+                let message = i18n::update_restart_failed(&err.to_string());
+                self.set_error_status(message, &details);
+            }
         }
     }
 
     fn drain_update_results(&mut self) {
         while let Ok(fetched) = self.update_rx.try_recv() {
-            if fetched.request_id != self.update_request_id {
+            if fetched.request_id != self.update_request_id || self.install_in_progress() {
                 continue;
             }
             self.update_state = match fetched.result {
-                Ok(result) if result.update_available => UpdateState::Available {
-                    latest: result.latest,
-                },
-                Ok(result) => UpdateState::UpToDate {
-                    latest: result.latest,
-                },
-                Err(_) => UpdateState::Failed,
+                Ok(result) if result.update_available => {
+                    let latest = result.latest.clone();
+                    self.update_result = Some(result);
+                    UpdateState::Available { latest }
+                }
+                Ok(result) => {
+                    self.update_result = None;
+                    UpdateState::UpToDate {
+                        latest: result.latest,
+                    }
+                }
+                Err(_) => {
+                    self.update_result = None;
+                    UpdateState::Failed
+                }
             };
             if !matches!(self.update_state, UpdateState::Available { .. }) {
                 self.update_dialog_open = false;
+            }
+        }
+        while let Ok(event) = self.install_rx.try_recv() {
+            match event {
+                UpdateInstallEvent::Progress { request_id, phase } => {
+                    if request_id != self.install_request_id {
+                        continue;
+                    }
+                    if let UpdateState::Installing { phase: current, .. } = &mut self.update_state {
+                        *current = phase;
+                    }
+                }
+                UpdateInstallEvent::Finished {
+                    request_id,
+                    latest,
+                    result,
+                } => {
+                    if request_id != self.install_request_id {
+                        continue;
+                    }
+                    self.update_state = match result {
+                        Ok(version) => UpdateState::Installed { latest: version },
+                        Err(message) => UpdateState::InstallFailed { latest, message },
+                    };
+                }
             }
         }
     }
@@ -3594,7 +3780,9 @@ impl App {
         self.shortcuts_open = false;
         self.folder_picker = None;
         self.select = None;
-        self.update_dialog_open = false;
+        if !self.install_in_progress() {
+            self.update_dialog_open = false;
+        }
         self.pending_close = None;
         if self.action_dialog.is_some() {
             self.close_action_dialog();
@@ -3619,6 +3807,9 @@ impl App {
             return true;
         }
         if self.update_dialog_open {
+            if self.install_in_progress() {
+                return false;
+            }
             self.update_dialog_open = false;
             return true;
         }

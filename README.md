@@ -183,7 +183,7 @@ The M6 additions provide the terminal tab, bar widget and packaging:
 
 - [docs/spec-v1.md](docs/spec-v1.md) — behaviour and contracts (source of truth)
 - [docs/architecture.md](docs/architecture.md) — crate map, process/IPC model, data model and concurrency
-- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0017)
+- [docs/adr/](docs/adr/) — architecture decision records (ADR 0001–0018)
 - [docs/plan.md](docs/plan.md) — v1 task plan (T1–T24)
 - [docs/testing.md](docs/testing.md) — test layers, task → tests map and conventions
 - [docs/roadmap.md](docs/roadmap.md) — beyond v1
@@ -269,12 +269,13 @@ on a `v*` tag) provide prebuilt Linux x86_64 artifacts and their checksums:
 
 ### Updating
 
-`hive-cli update` checks the latest GitHub Release and installs the Linux x86_64 tarball:
+`hive-cli update` checks the latest GitHub Release and installs the Linux x86_64 tarball into the
+user prefix `~/.local` without root privileges:
 
 ```bash
 hive-cli update --check          # report whether a newer release exists
 hive-cli update --check --json   # {"current","latest","update_available","asset"}
-hive-cli update                  # download, verify and install; asks for sudo only to write /usr
+hive-cli update                  # download, verify and install into ~/.local (no sudo)
 ```
 
 - `--check` fetches `https://api.github.com/repos/Klomanton/hive/releases/latest`, compares the
@@ -283,31 +284,64 @@ hive-cli update                  # download, verify and install; asks for sudo o
   `{"current","latest","update_available","asset"}` and is only valid together with `--check`.
 - `hive-cli update` (run as your normal user, without `sudo`) downloads
   `hive-<latest>-linux-x86_64.tar.gz` and `SHA256SUMS`, verifies the sha256 checksum and extracts
-  the archive in your user session. If the prefix is writable it installs directly; otherwise
-  (for example `/usr`) and when not running as root, it asks for `sudo` only to run the
-  install-only helper `hive-cli update --apply-staged <dir> --prefix <prefix>` as root. Files
-  (binaries, systemd unit, desktop entry, icon) are replaced with a two-phase write/rename so
-  existing files stay untouched on failure. The user-session process then restarts the daemon:
-  if `hived` was running before the update, it is stopped and the newly installed
-  `<prefix>/bin/hived` is started and waited for; if it was not running, a hint is printed.
-- `sudo hive-cli update` also installs the files into `/usr`, but it runs in the root context and
-  therefore does not restart your user daemon (nor does it use your user's socket/XDG paths).
-  After using `sudo hive-cli update`, restart the user daemon manually with
+  the archive in your user session, then installs with the user layout into `~/.local`:
+  `~/.local/bin/{hive,hived,hive-cli}`, the systemd user unit
+  `~/.local/share/systemd/user/hived.service`, the desktop entry
+  `~/.local/share/applications/hive.desktop` and the icon
+  `~/.local/share/icons/hicolor/scalable/apps/hive.svg`. In both layouts the installed unit's
+  `ExecStart=` is rewritten to the absolute `<prefix>/bin/hived` and the desktop entry's `Exec=`
+  to the absolute `<prefix>/bin/hive` (quoted when the prefix contains whitespace); a unit or
+  desktop file without those lines is an install error. Files are replaced with a two-phase
+  write/rename so existing files stay untouched on failure. After a user-layout install the CLI
+  runs a best-effort `systemctl --user daemon-reload`, then restarts the daemon through the shared
+  helpers: if `hived` was running before the update, it is stopped and the newly installed
+  `<prefix>/bin/hived` is started and waited for; if it was not running, it prints
+  `hive daemon is not running` and hints to start it with `hive-cli up`. A restart failure prints
+  `hive-cli: binaries updated, but the daemon did not restart: ...` and exits 1.
+- `--prefix <dir>` installs into a non-standard prefix. An explicit prefix uses the standard
+  system layout (`<prefix>/lib/systemd/user/hived.service`) unless it equals `~/.local`, in which
+  case the user layout is used. Without `--prefix`, running as root (euid 0) defaults to `/usr`
+  with the system layout. A deliberate system-wide update via root or `--prefix /usr` runs in the
+  root context and does not restart your user daemon; restart it manually with
   `hive-cli down && hive-cli up`.
-- `--prefix <dir>` installs into a non-standard prefix (default `/usr`).
+- There is no sudo fallback: `hive-cli update` never runs `sudo`, and the former internal
+  `--apply-staged` option is gone (it is rejected as an unknown option, exit 2). A non-writable
+  prefix fails with `update failed: ...` (exit 1) and leaves existing files untouched; the error
+  suggests choosing a writable prefix such as `~/.local`.
+- Put `~/.local/bin` before `/usr/bin` in `PATH`. After a user-layout install the CLI prints a
+  stderr note for each of `hive`, `hive-cli` and `hived` whose first match in `PATH` resolves to a
+  different file (for example a legacy `/usr/bin/hive`), telling you to put `~/.local/bin` before
+  `/usr/bin`. If `hive-cli` itself is shadowed, the next `hive-cli update` runs the old binary.
+- Migration from an existing `/usr` or pacman installation: `hive-cli update` installs into
+  `~/.local` and leaves the old root-owned `/usr` files untouched. The user desktop entry
+  (`~/.local/share/applications/hive.desktop`) and user unit
+  (`~/.local/share/systemd/user/hived.service`) override the system ones, and the user-local
+  binaries take effect only when `~/.local/bin` precedes `/usr/bin` in `PATH`. Remove the pacman
+  package (or keep `PATH` ordered).
 - `--json` without `--check` is a usage error (exit 2).
-- Updating installs the tarball only (package managers are not used), so an Arch installation
-  updated via `hive-cli update` diverges from pacman's database; prefer `pacman -U` on Arch.
-- The GUI checks the latest release in the background on startup (errors are silent) and shows
-  an accent `Update <version>` pill in the topbar when a newer release is available; clicking it
-  opens a dialog with the installed and available versions, the `hive-cli update` command, a note
-  about sudo and restarting `hived`, and a Release notes button. Settings → Updates shows the
-  current version, the check status and a Check for updates button. `HIVE_UPDATE_API_BASE`
-  overrides the GitHub API base. Installation stays in `hive-cli update`: the GUI never installs
-  binaries.
-- There is no automatic rollback: to revert, reinstall the previous package or unpack the
-  previous tarball manually.
-- Exit codes: `0` success, `1` update/check error, `2` invalid flags.
+- Updating installs the tarball only (package managers are not used), so on Arch a deliberate
+  system-wide update via root/`--prefix /usr` diverges from pacman's database; prefer
+  `pacman -U` on the release package (or use the default user-local update and remove the
+  package).
+- The GUI updates itself as well. It checks the latest release in the background on startup
+  (errors are silent) and on demand from Settings → Updates. When a newer release is available,
+  an accent `Update <version>` pill appears in the topbar; clicking it opens a modal dialog with
+  the installed and available versions, a Release notes button, Close and `Update now`. `Update
+  now` downloads the tarball and `SHA256SUMS`, verifies the sha256, extracts and installs with the
+  user layout into `~/.local` in a background thread, runs a best-effort
+  `systemctl --user daemon-reload` (default prefix only) and restarts `hived` if it was running.
+  The dialog shows progress (`Downloading and verifying…`, `Installing files…`,
+  `Restarting hived…`) and stays modal and undismissable (Esc and Close are ignored) while
+  installing. On success it shows `hive <latest> is installed. Restart Hive to use the new
+  version.` with a `Restart Hive` button, which spawns `<prefix>/bin/hive` and exits the current
+  process; on failure it shows `Update failed: <message>` with `Retry`. Settings → Updates shows
+  the current version, the check/install status (`Installing…`, `Installed <latest>; restart
+  Hive`, `Install failed`) and the Check for updates / Update now / Retry buttons.
+  `HIVE_UPDATE_API_BASE` overrides the GitHub API base for both the CLI and the GUI.
+- There is no automatic update at startup and no automatic rollback: to revert, reinstall the
+  previous package or unpack the previous tarball manually.
+- Exit codes: `0` success (including up-to-date and a successful check), `1` check/update error or
+  daemon restart failure, `2` invalid flags (including the removed `--apply-staged`).
 
 ### Bar widget (Omarchy)
 

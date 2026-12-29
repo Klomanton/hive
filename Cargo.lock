@@ -1098,6 +1098,7 @@ dependencies = [
 name = "hive-ui"
 version = "0.3.3"
 dependencies = [
+ "flate2",
  "hive-core",
  "hive-daemon",
  "hive-ipc",
@@ -1112,6 +1113,8 @@ dependencies = [
  "iced_tiny_skia",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
@@ -1123,6 +1126,8 @@ name = "hive-update"
 version = "0.3.3"
 dependencies = [
  "flate2",
+ "hive-core",
+ "hive-ipc",
  "semver",
  "serde",
  "serde_json",

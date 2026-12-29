@@ -14,8 +14,9 @@ use std::time::Duration;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hive_update::{
-    check_latest, download_and_verify, extract_tarball, install, install_release, CheckResult,
-    UpdateError, MAX_ARCHIVE_BYTES,
+    check_latest, download_and_verify, extract_tarball, install, install_release,
+    install_with_layout, layout_for_prefix, layout_for_prefix_with_home, user_prefix, CheckResult,
+    InstallLayout, UpdateError, MAX_ARCHIVE_BYTES,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -263,31 +264,63 @@ fn release_body(tag: &str, assets: Vec<serde_json::Value>) -> Vec<u8> {
 
 const RELEASE_PATH: &str = "/repos/Klomanton/hive/releases/latest";
 
-fn good_release_tarball(version: &str) -> Vec<u8> {
+const UNIT_TEMPLATE: &[u8] = b"[Unit]\nDescription=hive\n\n[Service]\nType=simple\nExecStart=/usr/bin/hived\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n";
+const DESKTOP_TEMPLATE: &[u8] =
+    b"[Desktop Entry]\nType=Application\nName=Hive\nExec=hive\nIcon=hive\nTerminal=false\n";
+
+fn release_tarball_with_optional(
+    version: &str,
+    unit: Option<&[u8]>,
+    desktop: Option<&[u8]>,
+) -> Vec<u8> {
     let top = format!("hive-{version}");
-    build_tar(&[
+    let mut entries = vec![
         dir_entry(top.clone()),
         file_entry(format!("{top}/bin/hive"), b"new-hive-binary", 0o755),
         file_entry(format!("{top}/bin/hived"), b"new-hived-binary", 0o755),
         file_entry(format!("{top}/bin/hive-cli"), b"new-hive-cli-binary", 0o755),
-        file_entry(
+    ];
+    if let Some(unit) = unit {
+        entries.push(file_entry(
             format!("{top}/lib/systemd/user/hived.service"),
-            b"[Unit]\nDescription=hive\n",
+            unit,
             0o644,
-        ),
-        file_entry(
+        ));
+    }
+    if let Some(desktop) = desktop {
+        entries.push(file_entry(
             format!("{top}/share/applications/hive.desktop"),
-            b"[Desktop Entry]\nName=Hive\n",
+            desktop,
             0o644,
-        ),
-        file_entry(
-            format!("{top}/share/icons/hicolor/scalable/apps/hive.svg"),
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
-            0o644,
-        ),
-        file_entry(format!("{top}/LICENSE"), b"MIT", 0o644),
-        file_entry(format!("{top}/README.md"), b"# hive", 0o644),
-    ])
+        ));
+    }
+    entries.push(file_entry(
+        format!("{top}/share/icons/hicolor/scalable/apps/hive.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        0o644,
+    ));
+    entries.push(file_entry(format!("{top}/LICENSE"), b"MIT", 0o644));
+    entries.push(file_entry(format!("{top}/README.md"), b"# hive", 0o644));
+    build_tar(&entries)
+}
+
+fn good_release_tarball(version: &str) -> Vec<u8> {
+    release_tarball_with_optional(version, Some(UNIT_TEMPLATE), Some(DESKTOP_TEMPLATE))
+}
+
+fn extract_fixture(version: &str, tarball: &[u8]) -> (TempDir, std::path::PathBuf) {
+    let unpack = TempDir::new().expect("unpack");
+    let root = extract_tarball(tarball, version, unpack.path()).expect("extract fixture");
+    (unpack, root)
+}
+
+fn read_line_with_prefix(path: &Path, prefix: &str) -> String {
+    fs::read_to_string(path)
+        .expect("read file")
+        .lines()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line starting with {prefix} in {}", path.display()))
+        .to_owned()
 }
 
 fn server_for_release(
@@ -767,4 +800,298 @@ fn permission_denied_is_reported_and_prefix_is_untouched() {
         .expect("read locked root")
         .next()
         .is_none());
+}
+
+#[test]
+fn user_layout_installs_into_share_systemd_and_rewrites_exec_lines() {
+    let version = "0.3.0";
+    let (unpack, extracted) = extract_fixture(version, &good_release_tarball(version));
+    let prefix = TempDir::new().expect("prefix");
+    let files = install_with_layout(&extracted, prefix.path(), InstallLayout::User)
+        .expect("install user layout");
+    assert_eq!(files.files.len(), 6);
+
+    let prefix_text = prefix.path().to_string_lossy();
+    for bin in ["hive", "hived", "hive-cli"] {
+        let path = prefix.path().join("bin").join(bin);
+        assert!(path.is_file(), "missing bin/{bin}");
+        let mode = fs::metadata(&path)
+            .expect("bin metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "mode of bin/{bin}");
+    }
+    let desktop = prefix.path().join("share/applications/hive.desktop");
+    assert!(desktop.is_file(), "missing desktop file");
+    assert_eq!(
+        read_line_with_prefix(&desktop, "Exec="),
+        format!("Exec={prefix_text}/bin/hive")
+    );
+    assert!(fs::read_to_string(&desktop)
+        .expect("read desktop")
+        .contains("Name=Hive\n"));
+    assert_eq!(
+        fs::metadata(&desktop)
+            .expect("desktop metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    let icon = prefix
+        .path()
+        .join("share/icons/hicolor/scalable/apps/hive.svg");
+    assert!(icon.is_file(), "missing icon");
+    assert_eq!(
+        fs::metadata(&icon)
+            .expect("icon metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    let unit = prefix.path().join("share/systemd/user/hived.service");
+    assert!(unit.is_file(), "missing user unit");
+    assert_eq!(
+        read_line_with_prefix(&unit, "ExecStart="),
+        format!("ExecStart={prefix_text}/bin/hived")
+    );
+    let unit_text = fs::read_to_string(&unit).expect("read unit");
+    assert!(unit_text.contains("Description=hive\n"));
+    assert!(unit_text.contains("Restart=on-failure\n"));
+    assert!(unit_text.contains("WantedBy=default.target\n"));
+    assert_eq!(
+        fs::metadata(&unit)
+            .expect("unit metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(
+        !prefix.path().join("lib/systemd/user").exists(),
+        "user layout must not create lib/systemd/user"
+    );
+    assert!(!prefix.path().join("lib").exists());
+    assert!(!prefix.path().join("LICENSE").exists());
+    assert!(!prefix.path().join("README.md").exists());
+    assert_no_temps(prefix.path());
+    drop(unpack);
+}
+
+#[test]
+fn system_layout_writes_unit_to_lib_systemd_with_absolute_exec() {
+    let version = "0.3.0";
+    let (unpack, extracted) = extract_fixture(version, &good_release_tarball(version));
+    let prefix = TempDir::new().expect("prefix");
+    install_with_layout(&extracted, prefix.path(), InstallLayout::System)
+        .expect("install system layout");
+    let prefix_text = prefix.path().to_string_lossy();
+    let unit = prefix.path().join("lib/systemd/user/hived.service");
+    assert!(unit.is_file(), "missing system unit");
+    assert_eq!(
+        read_line_with_prefix(&unit, "ExecStart="),
+        format!("ExecStart={prefix_text}/bin/hived")
+    );
+    let desktop = prefix.path().join("share/applications/hive.desktop");
+    assert_eq!(
+        read_line_with_prefix(&desktop, "Exec="),
+        format!("Exec={prefix_text}/bin/hive")
+    );
+    assert!(!prefix.path().join("share/systemd").exists());
+    assert_no_temps(prefix.path());
+    drop(unpack);
+}
+
+#[test]
+fn prefix_with_space_produces_quoted_exec_lines() {
+    let version = "0.3.0";
+    let (unpack, extracted) = extract_fixture(version, &good_release_tarball(version));
+    let outer = TempDir::new().expect("outer");
+    let prefix = outer.path().join("prefix with space");
+    install_with_layout(&extracted, &prefix, InstallLayout::User).expect("install spaced prefix");
+    let prefix_text = prefix.to_string_lossy();
+    let unit = prefix.join("share/systemd/user/hived.service");
+    assert_eq!(
+        read_line_with_prefix(&unit, "ExecStart="),
+        format!("ExecStart=\"{prefix_text}/bin/hived\"")
+    );
+    let desktop = prefix.join("share/applications/hive.desktop");
+    assert_eq!(
+        read_line_with_prefix(&desktop, "Exec="),
+        format!("Exec=\"{prefix_text}/bin/hive\"")
+    );
+    assert_no_temps(&prefix);
+    drop(unpack);
+}
+
+#[test]
+fn reinstall_replaces_changed_files_idempotently() {
+    let version = "0.3.0";
+    let (unpack, extracted) = extract_fixture(version, &good_release_tarball(version));
+    let prefix = TempDir::new().expect("prefix");
+    install_with_layout(&extracted, prefix.path(), InstallLayout::User).expect("first install");
+    assert_eq!(
+        fs::read_to_string(prefix.path().join("bin/hive")).expect("read hive"),
+        "new-hive-binary"
+    );
+
+    fs::write(extracted.join("bin/hive"), b"changed-hive-binary").expect("rewrite hive");
+    let changed_unit = String::from_utf8(UNIT_TEMPLATE.to_vec())
+        .expect("unit text")
+        .replace("Description=hive", "Description=hive-changed");
+    fs::write(
+        extracted.join("lib/systemd/user/hived.service"),
+        changed_unit.as_bytes(),
+    )
+    .expect("rewrite unit");
+    install_with_layout(&extracted, prefix.path(), InstallLayout::User).expect("second install");
+
+    assert_eq!(
+        fs::read_to_string(prefix.path().join("bin/hive")).expect("read hive"),
+        "changed-hive-binary"
+    );
+    let prefix_text = prefix.path().to_string_lossy();
+    let unit = prefix.path().join("share/systemd/user/hived.service");
+    let unit_text = fs::read_to_string(&unit).expect("read unit");
+    assert!(unit_text.contains("Description=hive-changed\n"));
+    assert_eq!(
+        read_line_with_prefix(&unit, "ExecStart="),
+        format!("ExecStart={prefix_text}/bin/hived")
+    );
+    assert_no_temps(prefix.path());
+    drop(unpack);
+}
+
+#[test]
+fn missing_exec_line_fails_and_leaves_prefix_untouched() {
+    let version = "0.3.0";
+
+    // Missing ExecStart= in the unit.
+    let tarball = release_tarball_with_optional(
+        version,
+        Some(b"[Unit]\nDescription=hive\n\n[Service]\nType=simple\n"),
+        Some(DESKTOP_TEMPLATE),
+    );
+    let (unpack, extracted) = extract_fixture(version, &tarball);
+    let prefix = TempDir::new().expect("prefix");
+    write_old_prefix(prefix.path());
+    let old_unit = prefix.path().join("lib/systemd/user/hived.service");
+    fs::create_dir_all(old_unit.parent().expect("parent")).expect("create old unit dir");
+    fs::write(&old_unit, b"old-unit-content").expect("write old unit");
+    let old_desktop = prefix.path().join("share/applications/hive.desktop");
+    fs::create_dir_all(old_desktop.parent().expect("parent")).expect("create old desktop dir");
+    fs::write(&old_desktop, b"old-desktop-content").expect("write old desktop");
+    let err = install_with_layout(&extracted, prefix.path(), InstallLayout::System)
+        .expect_err("unit without ExecStart");
+    assert!(matches!(err, UpdateError::Archive { .. }), "got {err:?}");
+    for name in ["hive", "hived", "hive-cli"] {
+        assert_eq!(
+            fs::read_to_string(prefix.path().join("bin").join(name)).expect("read old bin"),
+            format!("old-{name}")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&old_unit).expect("read old unit"),
+        "old-unit-content"
+    );
+    assert_eq!(
+        fs::read_to_string(&old_desktop).expect("read old desktop"),
+        "old-desktop-content"
+    );
+    assert_no_temps(prefix.path());
+    drop(unpack);
+
+    // Missing Exec= in the desktop file.
+    let tarball = release_tarball_with_optional(
+        version,
+        Some(UNIT_TEMPLATE),
+        Some(b"[Desktop Entry]\nType=Application\nName=Hive\n"),
+    );
+    let (unpack, extracted) = extract_fixture(version, &tarball);
+    let prefix = TempDir::new().expect("prefix");
+    write_old_prefix(prefix.path());
+    let old_desktop = prefix.path().join("share/applications/hive.desktop");
+    fs::create_dir_all(old_desktop.parent().expect("parent")).expect("create old desktop dir");
+    fs::write(&old_desktop, b"old-desktop-content").expect("write old desktop");
+    let err = install_with_layout(&extracted, prefix.path(), InstallLayout::User)
+        .expect_err("desktop without Exec");
+    assert!(matches!(err, UpdateError::Archive { .. }), "got {err:?}");
+    for name in ["hive", "hived", "hive-cli"] {
+        assert_eq!(
+            fs::read_to_string(prefix.path().join("bin").join(name)).expect("read old bin"),
+            format!("old-{name}")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&old_desktop).expect("read old desktop"),
+        "old-desktop-content"
+    );
+    assert!(!prefix.path().join("share/systemd").exists());
+    assert_no_temps(prefix.path());
+    drop(unpack);
+}
+
+#[test]
+fn layout_for_prefix_matches_user_prefix_only() {
+    let home = Path::new("/home/alice");
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/home/alice/.local"), home),
+        InstallLayout::User
+    );
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/home/alice/.local/"), home),
+        InstallLayout::User
+    );
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/home/alice"), home),
+        InstallLayout::System
+    );
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/usr"), home),
+        InstallLayout::System
+    );
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/home/bob/.local"), home),
+        InstallLayout::System
+    );
+    assert_eq!(
+        layout_for_prefix_with_home(Path::new("/home/alice/.local/share"), home),
+        InstallLayout::System
+    );
+
+    match user_prefix() {
+        Some(user) => {
+            assert_eq!(layout_for_prefix(&user), InstallLayout::User);
+            assert_eq!(
+                layout_for_prefix(&user.join("share")),
+                InstallLayout::System
+            );
+        }
+        None => {
+            assert_eq!(layout_for_prefix(Path::new("/usr")), InstallLayout::System);
+        }
+    }
+}
+
+#[test]
+fn daemon_helpers_report_missing_socket() {
+    let dir = TempDir::new().expect("dir");
+    let socket = dir.path().join("missing.sock");
+    assert!(!hive_update::daemon::daemon_alive(&socket));
+    let err = hive_update::daemon::stop_daemon(&socket).expect_err("missing socket");
+    assert!(!err.is_empty(), "error message should be readable");
+    assert!(
+        err.contains("missing.sock") || err.contains("connect"),
+        "error: {err}"
+    );
+    let missing_binary = dir.path().join("no-such-hived");
+    let err = hive_update::daemon::start_daemon(&missing_binary, &socket)
+        .expect_err("missing daemon binary");
+    assert!(!err.is_empty(), "error message should be readable");
+    assert!(
+        err.contains("no-such-hived") || err.contains("start"),
+        "error: {err}"
+    );
 }
