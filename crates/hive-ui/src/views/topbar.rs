@@ -109,7 +109,6 @@ fn workspace_tabs<'a>() -> Element<'a, Message> {
         section_tab(i18n::history_button(), false, Message::OpenHistory),
         section_tab(i18n::modules_button(), false, Message::OpenModules),
         section_tab(i18n::subs_button(), false, Message::OpenSubs),
-        section_tab(i18n::terminal_button(), false, Message::OpenTerminal),
     ]
     .spacing(style::SPACE_XS)
     .align_y(Alignment::Center)

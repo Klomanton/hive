@@ -374,7 +374,7 @@ try:
     client = Client(SOCKET_PATH)
     hello = client.request(
         "hello",
-        {"client": "soak.sh", "version": "0.4.5", "protocol": PROTOCOL_VERSION},
+        {"client": "soak.sh", "version": "0.4.6", "protocol": PROTOCOL_VERSION},
         REQUEST_TIMEOUT,
     )
     if not isinstance(hello, dict) or hello.get("protocol") != PROTOCOL_MAJOR:

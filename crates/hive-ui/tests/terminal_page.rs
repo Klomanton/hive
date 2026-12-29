@@ -36,7 +36,6 @@ fn git_repo(root: &Path, name: &str) -> std::path::PathBuf {
 #[test]
 fn terminal_page_strings_are_english() {
     let strings = [
-        i18n::terminal_button(),
         i18n::terminal_title(),
         i18n::terminal_back(),
         i18n::terminal_open(),

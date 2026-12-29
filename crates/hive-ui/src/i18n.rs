@@ -317,8 +317,6 @@ messages! {
     action_dialog_missing_result => ("Module action returned no result", "Действие модуля не вернуло результат");
     /// Status when the selected action spec is no longer available on the item.
     action_dialog_action_not_found => ("Selected action is not available", "Выбранное действие недоступно");
-    /// Toolbar button that opens the terminal page.
-    terminal_button => ("Terminal", "Терминал");
     /// Toolbar/page title for the terminal page.
     terminal_title => ("Terminal", "Терминал");
     /// Button that returns from the terminal page to the workspace.

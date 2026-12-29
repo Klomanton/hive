@@ -5,6 +5,15 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-12-29
+
+### Removed
+
+- **Terminal tab in the top navigation bar**: the workspace nav no longer shows a «Терминал» /
+  "Terminal" tab; the terminal page stays reachable from the session context menu
+  ("Open terminal") and the command palette, and the unused `terminal_button` translation key is
+  gone.
+
 ## [0.4.5] - 2026-12-29
 
 ### Added
@@ -399,6 +408,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.6]: https://github.com/Klomanton/hive/releases/tag/v0.4.6
 [0.4.5]: https://github.com/Klomanton/hive/releases/tag/v0.4.5
 [0.4.4]: https://github.com/Klomanton/hive/releases/tag/v0.4.4
 [0.4.3]: https://github.com/Klomanton/hive/releases/tag/v0.4.3
