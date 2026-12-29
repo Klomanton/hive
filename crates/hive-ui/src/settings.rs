@@ -1,4 +1,5 @@
-//! Settings window view model: interface language, theme preset, default model and default preset.
+//! Settings window view model: interface language, theme preset, default model, default preset and
+//! the concurrent session limit.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -130,6 +131,7 @@ pub struct SettingsDraft {
     theme_preset: ThemePreset,
     default_model: String,
     default_preset: String,
+    max_concurrent_sessions: String,
     model_options: Vec<String>,
     preset_options: Vec<String>,
     error: Option<String>,
@@ -157,6 +159,7 @@ impl SettingsDraft {
             theme_preset: config.general.theme_preset,
             default_model: config.general.default_model.clone(),
             default_preset: config.general.default_preset.clone(),
+            max_concurrent_sessions: config.general.max_concurrent_sessions.to_string(),
             model_options,
             preset_options,
             error: None,
@@ -181,6 +184,11 @@ impl SettingsDraft {
     /// Default preset currently selected in the draft.
     pub fn default_preset(&self) -> &str {
         &self.default_preset
+    }
+
+    /// Concurrent session limit currently entered in the draft.
+    pub fn max_concurrent_sessions(&self) -> &str {
+        &self.max_concurrent_sessions
     }
 
     /// Model options offered by the dropdown.
@@ -222,12 +230,19 @@ impl SettingsDraft {
         self.error = None;
     }
 
+    /// Replaces the concurrent session limit text and clears any stale error.
+    pub fn set_max_concurrent_sessions(&mut self, value: String) {
+        self.max_concurrent_sessions = value;
+        self.error = None;
+    }
+
     /// Records an error shown inside the dialog (e.g. a failed config write).
     pub fn set_error(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
     }
 
-    /// Trims the model and preset; rejects an empty model with a localized error.
+    /// Trims the model and preset; rejects an empty model with a localized error, then rejects a
+    /// concurrent session limit that is not a whole number of at least 1.
     pub fn validate(&mut self) -> bool {
         self.default_model = self.default_model.trim().to_owned();
         if self.default_model.is_empty() {
@@ -235,6 +250,14 @@ impl SettingsDraft {
             return false;
         }
         self.default_preset = self.default_preset.trim().to_owned();
+        self.max_concurrent_sessions = self.max_concurrent_sessions.trim().to_owned();
+        if !matches!(
+            self.max_concurrent_sessions.parse::<u32>(),
+            Ok(value) if value >= 1
+        ) {
+            self.error = Some(i18n::settings_concurrency_invalid().to_owned());
+            return false;
+        }
         self.error = None;
         true
     }
@@ -245,5 +268,10 @@ impl SettingsDraft {
         config.general.theme_preset = self.theme_preset;
         config.general.default_model = self.default_model.trim().to_owned();
         config.general.default_preset = self.default_preset.trim().to_owned();
+        if let Ok(value) = self.max_concurrent_sessions.trim().parse::<u32>() {
+            if value >= 1 {
+                config.general.max_concurrent_sessions = value;
+            }
+        }
     }
 }

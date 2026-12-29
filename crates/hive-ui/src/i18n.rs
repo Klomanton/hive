@@ -387,6 +387,14 @@ messages! {
     settings_model_required => ("Default model must not be empty", "Модель по умолчанию не может быть пустой");
     /// Hint shown below the default model and preset fields.
     settings_new_sessions_hint => ("Used for new sessions", "Используется для новых сессий");
+    /// Label of the concurrent session limit field.
+    settings_concurrency_label => ("Concurrent sessions", "Одновременных сессий");
+    /// Placeholder of the concurrent session limit field.
+    settings_concurrency_placeholder => ("e.g. 3", "напр. 3");
+    /// Hint shown below the concurrent session limit field.
+    settings_concurrency_hint => ("Maximum sessions running at once; extra sessions wait in the queue (queued). Takes effect after the daemon restarts: hive-cli down && hive-cli up.", "Максимум одновременно работающих сессий; остальные ждут в очереди (queued). Применяется после перезапуска демона: hive-cli down && hive-cli up.");
+    /// Validation error shown when the concurrent session limit is invalid.
+    settings_concurrency_invalid => ("Concurrent sessions must be a whole number of at least 1", "Число одновременных сессий должно быть целым числом не меньше 1");
     /// Error shown when saving settings fails.
     settings_write_failed => ("Cannot save settings", "Не удалось сохранить настройки");
     /// Option label for English in the language selector.

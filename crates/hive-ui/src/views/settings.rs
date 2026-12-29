@@ -1,8 +1,8 @@
-//! Settings overlay: interface language, theme preset, default model, default preset and
-//! update checks (spec §12).
+//! Settings overlay: interface language, theme preset, default model, default preset,
+//! concurrent session limit and update checks (spec §12).
 
 use hive_core::{Language, ThemePreset};
-use iced::widget::{button, column, container, row, text, Space};
+use iced::widget::{button, column, container, row, text, text_input, Space};
 use iced::{font, Alignment, Element, Font, Length};
 
 use crate::app::Message;
@@ -25,7 +25,8 @@ fn field<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Messa
     .into()
 }
 
-/// Renders the settings modal overlay with language, theme, model, preset and update fields.
+/// Renders the settings modal overlay with language, theme, model, preset, concurrency and update
+/// fields.
 pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, Message> {
     let header = row![
         text(i18n::settings_title())
@@ -91,6 +92,27 @@ pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, M
         Message::OpenSelect(SelectKind::SettingsPreset),
     );
 
+    let concurrency_control = column![
+        text_input(
+            i18n::settings_concurrency_placeholder(),
+            draft.max_concurrent_sessions(),
+        )
+        .on_input(Message::SettingsConcurrencyChanged)
+        .padding([6.0, 10.0])
+        .size(style::TEXT_BODY)
+        .style(style::input)
+        .width(Length::Fixed(180.0)),
+        text(i18n::settings_concurrency_hint())
+            .size(style::TEXT_CAPTION)
+            .style(style::text_muted),
+    ]
+    .spacing(style::SPACE_XS)
+    .width(Length::Fill);
+    let concurrency_field = field(
+        i18n::settings_concurrency_label(),
+        concurrency_control.into(),
+    );
+
     let update_status = match update {
         UpdateState::Idle => None,
         UpdateState::Checking => Some(i18n::update_status_checking().to_owned()),
@@ -146,6 +168,7 @@ pub fn view<'a>(draft: &'a SettingsDraft, update: &UpdateState) -> Element<'a, M
         field(i18n::settings_theme_label(), theme_field),
         field(i18n::settings_model_label(), model_field),
         field(i18n::settings_preset_label(), preset_field),
+        concurrency_field,
         updates_block,
         text(i18n::settings_new_sessions_hint())
             .size(style::TEXT_CAPTION)

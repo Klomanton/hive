@@ -57,8 +57,10 @@ The M2 GUI (Iced 0.14) provides:
 - history page with search and project/state filters and resume of closed sessions (resuming
   reattaches the console, which continues pi's session file when present);
 - Settings window from the topbar Settings button: interface language (English/Русский), Theme
-  (Calm / Orca Neon), default model and default preset, selected from searchable dropdowns, saved
-  to `[general]` in `~/.config/hive/config.toml` and applied immediately;
+  (Calm / Orca Neon), default model and default preset, selected from searchable dropdowns, plus
+  Concurrent sessions (the `[general] max_concurrent_sessions` limit, default 3) as a numeric
+  field; saved to `~/.config/hive/config.toml`. Language, theme, default model and preset apply
+  immediately, while the concurrency limit applies after a daemon restart;
 - 28 px bottom status bar with shortcut key chips (Ctrl+K, Ctrl+N, Ctrl+P) and the
   daemon/local-mode indicator, plus one-line status areas with expandable error details
   (`Details`) on History and Sources; light/dark is toggled by the icon button in the topbar next
@@ -150,7 +152,8 @@ The M5 additions provide concurrency and subscriptions (pipeline stepper and hiv
 orchestration were removed in console-only mode):
 
 - `Scheduler` enforces `general.max_concurrent_sessions` (default
-  3) with a FIFO queue of `queued` sessions that start when a slot frees (terminal state, abort or
+  3, editable in Settings → Concurrent sessions and applied after a daemon restart) with a FIFO
+  queue of `queued` sessions that start when a slot frees (terminal state, abort or
   close), and prompt/resume of an inactive session are refused with a readable error when the
   limit is full; role/subscription routing (`Planner`/`Reviewer` prefer active, coders spread
   active/fallback by the documented threshold, manual `subscription` override) is routing metadata

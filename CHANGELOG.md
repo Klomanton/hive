@@ -5,6 +5,14 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Concurrent session limit in Settings**: the Settings window exposes the
+  `[general] max_concurrent_sessions` limit (default 3) as a numeric field with validation
+  (integer ≥ 1); saving writes it to `config.toml` and the daemon picks it up after a restart.
+
 ## [0.3.3] - 2026-12-29
 
 ### Added

@@ -180,6 +180,7 @@ pub enum Message {
     SettingsThemePresetChanged(String),
     SettingsModelChanged(String),
     SettingsPresetChanged(String),
+    SettingsConcurrencyChanged(String),
     SettingsSave,
     CheckUpdates,
     OpenUpdateDialog,
@@ -1065,6 +1066,11 @@ impl App {
             Message::SettingsPresetChanged(value) => {
                 if let Some(draft) = self.settings.as_mut() {
                     draft.set_default_preset(value);
+                }
+            }
+            Message::SettingsConcurrencyChanged(value) => {
+                if let Some(draft) = self.settings.as_mut() {
+                    draft.set_max_concurrent_sessions(value);
                 }
             }
             Message::SettingsSave => {

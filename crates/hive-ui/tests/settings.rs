@@ -16,6 +16,7 @@ use hive_ui::settings::{
     load_model_options, load_preset_options, parse_model_options, parse_preset_options,
     SettingsDraft,
 };
+use iced::advanced::widget::operation::TextInput as TextInputOperation;
 use iced::advanced::widget::{Id as WidgetId, Operation, Tree};
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
@@ -128,6 +129,15 @@ impl Operation for CollectText {
 
     fn text(&mut self, _id: Option<&WidgetId>, _bounds: iced::Rectangle, text: &str) {
         self.texts.push(text.to_owned());
+    }
+
+    fn text_input(
+        &mut self,
+        _id: Option<&WidgetId>,
+        _bounds: iced::Rectangle,
+        state: &mut dyn TextInputOperation,
+    ) {
+        self.texts.push(state.text().to_owned());
     }
 }
 
@@ -675,5 +685,112 @@ fn settings_view_renders_theme_row_and_current_option_label() {
     assert!(
         !texts.iter().any(|text| text == i18n::theme_calm()),
         "calm label must not be shown as the current selection in {texts:?}"
+    );
+}
+
+#[test]
+fn settings_draft_validates_and_applies_concurrent_session_limit() {
+    let (_serial, _lang) = lock();
+
+    let mut source = Config::default();
+    source.general.default_model = "provider/model-a".to_owned();
+    source.pi.agent_dir = "/nonexistent/hive-settings-test-agent".to_owned();
+
+    let mut draft = SettingsDraft::from_config(&source);
+    assert_eq!(draft.max_concurrent_sessions(), "3");
+
+    draft.set_max_concurrent_sessions(" 5 ".to_owned());
+    assert!(draft.validate());
+    assert_eq!(draft.error(), None);
+    let mut target = Config::default();
+    draft.apply(&mut target);
+    assert_eq!(target.general.max_concurrent_sessions, 5);
+
+    for invalid in ["", "0", "abc", "-2", "99999999999"] {
+        let mut draft = SettingsDraft::from_config(&source);
+        draft.set_max_concurrent_sessions(invalid.to_owned());
+        assert!(!draft.validate(), "value {invalid:?} must be rejected");
+        assert_eq!(
+            draft.error(),
+            Some(i18n::settings_concurrency_invalid()),
+            "value {invalid:?}"
+        );
+        let mut target = Config::default();
+        target.general.max_concurrent_sessions = 4;
+        draft.apply(&mut target);
+        assert_eq!(
+            target.general.max_concurrent_sessions, 4,
+            "invalid value {invalid:?} must leave the config untouched"
+        );
+    }
+}
+
+#[test]
+fn settings_save_persists_concurrent_session_limit() {
+    let (_serial, _lang) = lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_file = dir.path().join("config.toml");
+    let config = config_with("provider/model-a", "planner-a");
+
+    let mut app = App::with_config_file(config, config_file.clone());
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsConcurrencyChanged("7".to_owned()));
+    let _ = app.update(Message::SettingsSave);
+
+    assert!(!app.settings_open());
+    assert_eq!(app.config().general.max_concurrent_sessions, 7);
+    let saved = std::fs::read_to_string(&config_file).expect("saved config readable");
+    assert!(
+        saved.contains("max_concurrent_sessions = 7"),
+        "saved config = {saved}"
+    );
+    let loaded = Config::load(&config_file).expect("load saved config");
+    assert_eq!(loaded.general.max_concurrent_sessions, 7);
+}
+
+#[test]
+fn settings_save_rejects_invalid_concurrency_and_writes_nothing() {
+    let (_serial, _lang) = lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_file = dir.path().join("config.toml");
+    let config = config_with("provider/model-a", "planner-a");
+
+    let mut app = App::with_config_file(config.clone(), config_file.clone());
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsConcurrencyChanged("0".to_owned()));
+    let _ = app.update(Message::SettingsSave);
+
+    assert!(app.settings_open());
+    let draft = app.settings().expect("settings draft remains open");
+    assert_eq!(draft.error(), Some(i18n::settings_concurrency_invalid()));
+    assert_eq!(app.config(), &config);
+    assert!(!config_file.exists());
+}
+
+#[test]
+fn settings_view_renders_concurrency_field_and_hint() {
+    let (_serial, _lang) = lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_file = dir.path().join("config.toml");
+    let config = config_with("provider/model-a", "planner-a");
+
+    let mut app = App::with_config_file(config, config_file);
+    let _ = app.update(Message::OpenSettings);
+    let texts = rendered_texts(app.view());
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == i18n::settings_concurrency_label()),
+        "expected Concurrent sessions label in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "3"),
+        "expected current concurrency value in {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == i18n::settings_concurrency_hint()),
+        "expected concurrency hint in {texts:?}"
     );
 }
