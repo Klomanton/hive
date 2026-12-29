@@ -5,7 +5,7 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-29
 
 ### Added
 
@@ -321,6 +321,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.0]: https://github.com/Klomanton/hive/releases/tag/v0.4.0
 [0.3.3]: https://github.com/Klomanton/hive/releases/tag/v0.3.3
 [0.3.2]: https://github.com/Klomanton/hive/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Klomanton/hive/releases/tag/v0.3.1

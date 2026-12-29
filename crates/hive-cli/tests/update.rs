@@ -345,7 +345,7 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn check_json_reports_available_update() {
-    let server = release_server("v0.4.0", "0.4.0", false);
+    let server = release_server("v0.5.0", "0.5.0", false);
     let sandbox = Sandbox::new();
     let output = sandbox.cli(server.base(), &["update", "--check", "--json"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
@@ -357,9 +357,9 @@ fn check_json_reports_available_update() {
     );
     let json: Value = serde_json::from_str(text.trim()).expect("valid JSON");
     assert_eq!(json["current"], CURRENT);
-    assert_eq!(json["latest"], "0.4.0");
+    assert_eq!(json["latest"], "0.5.0");
     assert_eq!(json["update_available"], true);
-    assert_eq!(json["asset"], "hive-0.4.0-linux-x86_64.tar.gz");
+    assert_eq!(json["asset"], "hive-0.5.0-linux-x86_64.tar.gz");
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert!(
@@ -371,13 +371,13 @@ fn check_json_reports_available_update() {
 
 #[test]
 fn check_text_reports_available_and_up_to_date() {
-    let server = release_server("v0.4.0", "0.4.0", false);
+    let server = release_server("v0.5.0", "0.5.0", false);
     let sandbox = Sandbox::new();
     let output = sandbox.cli(server.base(), &["update", "--check"]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert!(
         stdout(&output).contains(&format!(
-            "current {CURRENT}, latest 0.4.0: update available"
+            "current {CURRENT}, latest 0.5.0: update available"
         )),
         "stdout: {}",
         stdout(&output)
@@ -397,7 +397,7 @@ fn check_text_reports_available_and_up_to_date() {
 
 #[test]
 fn update_installs_into_prefix_and_does_not_start_missing_daemon() {
-    let server = release_server("v0.4.0", "0.4.0", true);
+    let server = release_server("v0.5.0", "0.5.0", true);
     let sandbox = Sandbox::new();
     let prefix = TempDir::new().expect("prefix");
     let bin = prefix.path().join("bin");
@@ -449,7 +449,7 @@ fn update_installs_into_prefix_and_does_not_start_missing_daemon() {
     assert!(!prefix.path().join("LICENSE").exists());
     let text = stdout(&output);
     assert!(
-        text.contains(&format!("updated hive {CURRENT} -> 0.4.0 in {prefix_arg}")),
+        text.contains(&format!("updated hive {CURRENT} -> 0.5.0 in {prefix_arg}")),
         "stdout: {text}"
     );
     assert!(
@@ -545,7 +545,7 @@ fn update_json_without_check_is_a_usage_error() {
 
 #[test]
 fn update_accepts_prefix_equals_form() {
-    let server = release_server("v0.4.0", "0.4.0", true);
+    let server = release_server("v0.5.0", "0.5.0", true);
     let sandbox = Sandbox::new();
     let prefix = TempDir::new().expect("prefix");
     let prefix_arg = prefix.path().to_string_lossy().into_owned();
@@ -591,7 +591,7 @@ fn apply_staged_option_is_rejected_as_unknown() {
 
 #[test]
 fn update_download_failure_exits_one_and_leaves_prefix_untouched() {
-    let server = release_server("v0.4.0", "0.4.0", false);
+    let server = release_server("v0.5.0", "0.5.0", false);
     let sandbox = Sandbox::new();
     let prefix = TempDir::new().expect("prefix");
     let bin = prefix.path().join("bin");
@@ -646,7 +646,7 @@ fn write_sudo_shim(dir: &std::path::Path, marker: &std::path::Path) {
 
 #[test]
 fn update_default_install_is_user_local_and_never_runs_sudo() {
-    let server = release_server("v0.4.0", "0.4.0", true);
+    let server = release_server("v0.5.0", "0.5.0", true);
     let sandbox = Sandbox::new();
     let shim = TempDir::new().expect("shim");
     let marker = shim.path().join("sudo.marker");
@@ -712,7 +712,7 @@ fn update_unwritable_prefix_exits_one_without_sudo() {
         eprintln!("running as root; skipping unwritable prefix check");
         return;
     }
-    let server = release_server("v0.4.0", "0.4.0", true);
+    let server = release_server("v0.5.0", "0.5.0", true);
     let sandbox = Sandbox::new();
     let locked = TempDir::new().expect("locked");
     let locked_root = locked.path().to_path_buf();
@@ -757,7 +757,7 @@ fn update_unwritable_prefix_exits_one_without_sudo() {
 
 #[test]
 fn update_default_install_warns_about_shadowed_programs_in_path() {
-    let server = release_server("v0.4.0", "0.4.0", true);
+    let server = release_server("v0.5.0", "0.5.0", true);
     let sandbox = Sandbox::new();
     let decoy = TempDir::new().expect("decoy");
     let decoy_hive = decoy.path().join("hive");
@@ -814,7 +814,7 @@ fn update_restarts_running_daemon_with_new_binary() {
     let cli_bytes = fs::read(&cli_src).expect("read hive-cli");
     let hived_bytes = fs::read(&hived_src).expect("read hived");
     let tarball = tarball_from_entries(
-        "0.4.0",
+        "0.5.0",
         &[
             ("bin/hive", b"#!/bin/sh\nexit 0\n", 0o755),
             ("bin/hived", &hived_bytes, 0o755),
@@ -837,7 +837,7 @@ fn update_restarts_running_daemon_with_new_binary() {
             ("LICENSE", b"MIT", 0o644),
         ],
     );
-    let server = release_server_for_tarball("v0.4.0", "0.4.0", tarball);
+    let server = release_server_for_tarball("v0.5.0", "0.5.0", tarball);
     let sandbox = Sandbox::new();
     let up = sandbox
         .command(server.base(), &["up"])
