@@ -1892,7 +1892,8 @@ fn sessions_terminal(daemon: &Arc<Daemon>, request: &Request) -> Result<Value, I
     let params: TerminalParams = parse_params(request)?;
     let id = SessionId::new(params.session_id.clone());
     if let Some(session) = lock(&daemon.sessions).get(&id).cloned() {
-        let (_, _, current_cols, current_rows, alive) = session.snapshot();
+        let (current_cols, current_rows) = session.dimensions();
+        let alive = session.is_alive();
         let state = session.state();
         if alive && !state.is_terminal() {
             if params.cols.is_some() || params.rows.is_some() {

@@ -141,6 +141,48 @@ fn wait_for_subscription_output(
     false
 }
 
+fn sgr_wheel_report(raw: &[u8]) -> Option<(u16, u16)> {
+    for line in raw.split(|byte| *byte == b'\n') {
+        let mut line = line;
+        while let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        let Some(hex) = line.strip_prefix(b"raw:") else {
+            continue;
+        };
+        let Ok(hex) = std::str::from_utf8(hex) else {
+            continue;
+        };
+        if hex.is_empty() || hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let mut decoded = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks(2) {
+            let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
+            if let Ok(byte) = u8::from_str_radix(pair, 16) {
+                decoded.push(byte);
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&decoded) else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("\x1b[<64;") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_suffix('M') else {
+            continue;
+        };
+        let Some((x, y)) = rest.split_once(';') else {
+            continue;
+        };
+        if let (Ok(x), Ok(y)) = (x.parse::<u16>(), y.parse::<u16>()) {
+            return Some((x, y));
+        }
+    }
+    None
+}
+
 #[test]
 fn hidden_session_output_does_not_tick_and_is_replayed_on_switch() {
     let (env, socket_path, handle) = start_daemon();
@@ -968,48 +1010,8 @@ fn console_mouse_wheel_reaches_pty_when_child_enables_mouse_reporting() {
                 }
             }
         }
-        for line in raw.split(|byte| *byte == b'\n') {
-            let mut line = line;
-            while let Some(stripped) = line.strip_suffix(b"\r") {
-                line = stripped;
-            }
-            let Some(hex) = line.strip_prefix(b"raw:") else {
-                continue;
-            };
-            let Ok(hex) = std::str::from_utf8(hex) else {
-                continue;
-            };
-            if hex.is_empty()
-                || hex.len() % 2 != 0
-                || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                continue;
-            }
-            let mut decoded = Vec::with_capacity(hex.len() / 2);
-            for pair in hex.as_bytes().chunks(2) {
-                let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
-                if let Ok(byte) = u8::from_str_radix(pair, 16) {
-                    decoded.push(byte);
-                }
-            }
-            let Ok(text) = std::str::from_utf8(&decoded) else {
-                continue;
-            };
-            let Some(rest) = text.strip_prefix("\x1b[<64;") else {
-                continue;
-            };
-            let Some(rest) = rest.strip_suffix('M') else {
-                continue;
-            };
-            let Some((x, y)) = rest.split_once(';') else {
-                continue;
-            };
-            if let (Ok(x), Ok(y)) = (x.parse::<u16>(), y.parse::<u16>()) {
-                report = Some((x, y));
-                break;
-            }
-        }
-        if report.is_some() {
+        if let Some(found) = sgr_wheel_report(&raw) {
+            report = Some(found);
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -1045,6 +1047,272 @@ fn console_mouse_wheel_reaches_pty_when_child_enables_mouse_reporting() {
     drop(app);
     shutdown_daemon(&socket_path, handle);
     drop(env);
+}
+
+/// Drives the re-attach + wheel flow after the 512 KiB output ring evicted the setup sequences,
+/// on the primary screen or (with `alternate_screen`) on the alternate screen pi's TUI uses.
+fn run_console_mouse_wheel_survives_reattach(alternate_screen: bool) {
+    struct HeadlessClipboard;
+
+    impl iced::advanced::Clipboard for HeadlessClipboard {
+        fn read(&self, _kind: iced::advanced::clipboard::Kind) -> Option<String> {
+            None
+        }
+
+        fn write(&mut self, _kind: iced::advanced::clipboard::Kind, _contents: String) {}
+    }
+
+    const SPAM_LINES: usize = 12_000;
+    let last_spam = format!("spam-{:04}", SPAM_LINES - 1);
+
+    let (env, socket_path, handle) = start_daemon();
+    let project_dir = tempfile::tempdir().expect("project tempdir");
+    let project_path = project_dir.path().to_path_buf();
+
+    let mut config = Config::default();
+    config.general.project_roots = Vec::new();
+    let mut app = App::with_socket(socket_path.clone(), config);
+    let session_id = connect_and_create(&mut app, &project_path);
+    let attached = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            console.attached && console.screen_text().contains(CONSOLE_BANNER)
+        })
+    });
+    assert!(attached, "console did not attach");
+
+    if alternate_screen {
+        type_text(&mut app, "alt:on");
+        let switched = pump_until(&mut app, Duration::from_secs(5), |app| {
+            app.session_console(&session_id)
+                .is_some_and(|console| console.screen().alternate_screen())
+        });
+        assert!(
+            switched,
+            "fake-console did not switch to the alternate screen: screen={:?}, status={:?}",
+            app.session_console(&session_id)
+                .map(|console| console.screen_text()),
+            app.status()
+        );
+    }
+
+    type_text(&mut app, "mouse:on");
+    let mouse_on = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_console(&session_id).is_some_and(|console| {
+            hive_ui::console::encode_mouse_wheel(console.screen(), 0, 0, true).is_some()
+        })
+    });
+    assert!(
+        mouse_on,
+        "fake-console did not enable mouse reporting: screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+
+    // Push well over the 512 KiB daemon output ring through the PTY so the earlier mouse-mode
+    // escape sequence is evicted from the raw replay tail.
+    type_text(&mut app, &format!("spam:{SPAM_LINES}"));
+    let filled = pump_until(&mut app, Duration::from_secs(30), |app| {
+        app.session_console(&session_id)
+            .is_some_and(|console| console.screen_text().contains(&last_spam))
+    });
+    assert!(
+        filled,
+        "console did not receive the spam tail {last_spam}: screen={:?}, status={:?}",
+        app.session_console(&session_id)
+            .map(|console| console.screen_text()),
+        app.status()
+    );
+
+    // Open a second session tab so the active tab can be switched away and back.
+    let mut client = DaemonClient::connect(&socket_path).expect("connect to daemon");
+    let session_b = client
+        .sessions_create(
+            &project_path,
+            Some("reattach helper session"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create second session")
+        .id
+        .as_str()
+        .to_owned();
+    let b_tab_open = pump_until(&mut app, Duration::from_secs(5), |app| {
+        app.session_tabs()
+            .tabs()
+            .iter()
+            .any(|tab| tab.id == session_b)
+            && app.session_tabs().active() == Some(session_id.as_str())
+    });
+    assert!(
+        b_tab_open,
+        "second session tab did not open while keeping first session active: {:?}, active={:?}",
+        app.session_tabs().tabs(),
+        app.session_tabs().active()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = client
+            .sessions_terminal(&session_b, None, None)
+            .expect("second session snapshot");
+        if snapshot.alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second session did not become alive: {snapshot:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Switch the active tab away and back, the same path a tab switch or window reopen takes:
+    // the inactive console is detached and re-attached from the daemon `sessions.terminal`
+    // replay snapshot.
+    let _ = app.update(Message::ActivateTab(session_b.clone()));
+    assert_eq!(app.session_tabs().active(), Some(session_b.as_str()));
+    assert!(
+        app.session_console(&session_id)
+            .is_some_and(|console| !console.attached),
+        "previous active console must be detached after switching away"
+    );
+    let _ = app.update(Message::ActivateTab(session_id.clone()));
+    assert_eq!(app.session_tabs().active(), Some(session_id.as_str()));
+    {
+        let console = app
+            .session_console(&session_id)
+            .expect("reattached console");
+        assert!(
+            console.attached,
+            "console must be attached after switching back"
+        );
+        assert_eq!(
+            console.screen().alternate_screen(),
+            alternate_screen,
+            "reattached console snapshot changed screen mode: screen={:?}, status={:?}",
+            console.screen_text(),
+            app.status()
+        );
+        assert!(
+            console.screen_text().contains(&last_spam),
+            "reattached console did not replay the recent output: screen={:?}",
+            console.screen_text()
+        );
+        assert!(
+            hive_ui::console::encode_mouse_wheel(console.screen(), 0, 0, true).is_some(),
+            "reattached console snapshot lost mouse reporting mode: screen={:?}, status={:?}",
+            console.screen_text(),
+            app.status()
+        );
+    }
+
+    type_text(&mut app, "raw:on");
+
+    let mut observer = DaemonClient::connect(&socket_path).expect("observer client");
+    let subscription = observer.subscribe(None).expect("observer subscribe");
+    while subscription.try_recv().is_ok() {}
+
+    let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(14.0));
+    let mut messages = Vec::new();
+    {
+        let mut interface =
+            iced_runtime::UserInterface::<Message, iced::Theme, iced_tiny_skia::Renderer>::build(
+                app.view(),
+                iced::Size::new(1600.0, 900.0),
+                iced_runtime::user_interface::Cache::new(),
+                &mut renderer,
+            );
+        let event = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+        });
+        let mut clipboard = HeadlessClipboard;
+        interface.update(
+            &[event],
+            iced::mouse::Cursor::Available(iced::Point::new(900.0, 500.0)),
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ConsoleMouseWheel { up: true, .. })),
+        "wheel over the console with mouse tracking must publish a mouse report: {messages:?}"
+    );
+    for message in messages {
+        let _ = app.update(message);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw = Vec::new();
+    let mut report: Option<(u16, u16)> = None;
+    while Instant::now() < deadline {
+        let _ = app.update(Message::Tick);
+        while let Ok(ClientEvent::SessionEvent { event }) = subscription.try_recv() {
+            if event.event == hive_ipc::event_names::SESSION_OUTPUT
+                && event
+                    .data
+                    .get("session_id")
+                    .and_then(|value| value.as_str())
+                    == Some(session_id.as_str())
+            {
+                if let Some(data) = event.data.get("data").and_then(|value| value.as_str()) {
+                    if let Ok(bytes) = hive_ipc::decode_bytes(data) {
+                        raw.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        if let Some(found) = sgr_wheel_report(&raw) {
+            report = Some(found);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(
+        raw_text.contains("1b5b3c3634"),
+        "no SGR wheel-up hex in raw output: raw={raw_text:?}"
+    );
+    let (x, y) =
+        report.unwrap_or_else(|| panic!("no SGR wheel-up report in raw output: raw={raw_text:?}"));
+    let console = app.session_console(&session_id).expect("console");
+    assert!(
+        (1..=console.cols).contains(&x),
+        "report x={x} outside 1..={}",
+        console.cols
+    );
+    assert!(
+        (1..=console.rows).contains(&y),
+        "report y={y} outside 1..={}",
+        console.rows
+    );
+    assert_eq!(
+        console.scrollback_offset(),
+        0,
+        "wheel report must not scroll local history"
+    );
+    assert!(
+        app.status().is_none(),
+        "unexpected status: {:?}",
+        app.status()
+    );
+
+    drop(app);
+    shutdown_daemon(&socket_path, handle);
+    drop(env);
+}
+
+#[test]
+fn console_mouse_wheel_survives_reattach_after_ring_eviction() {
+    run_console_mouse_wheel_survives_reattach(false);
+}
+
+#[test]
+fn console_mouse_wheel_survives_reattach_on_alternate_screen() {
+    run_console_mouse_wheel_survives_reattach(true);
 }
 
 #[test]

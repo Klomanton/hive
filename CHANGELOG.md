@@ -5,6 +5,18 @@ All notable changes to hive are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-30
+
+### Fixed
+
+- **Console terminal snapshot on re-attach**: `sessions.terminal` now returns a synthesized terminal
+  state instead of the raw 512 KiB output-ring tail — on the alternate screen `ESC[?1049h` plus the
+  formatted screen (`state_formatted()`), on the primary screen the input modes
+  (`input_mode_formatted()`) followed by the ring tail — so a GUI that re-attaches to a running
+  session (tab switch, window reopen, update) restores the full screen and the child's terminal
+  modes; in particular mouse reporting is no longer lost, so mouse-wheel scrolling in the `pi`
+  console keeps working after a re-attach.
+
 ## [0.4.6] - 2026-12-29
 
 ### Removed
@@ -408,6 +420,7 @@ demo module ships), no in-app diff review/commit/push, no full-text search/expor
 UI, Linux/Wayland single-user only, no dedicated GUI trigger for hive-side orchestration, and a
 minimal plain-text PTY shell backend.
 
+[0.4.7]: https://github.com/Klomanton/hive/releases/tag/v0.4.7
 [0.4.6]: https://github.com/Klomanton/hive/releases/tag/v0.4.6
 [0.4.5]: https://github.com/Klomanton/hive/releases/tag/v0.4.5
 [0.4.4]: https://github.com/Klomanton/hive/releases/tag/v0.4.4

@@ -1,12 +1,14 @@
 //! Console session supervisor: one interactive `pi` TUI process per session inside a PTY.
 //!
-//! The daemon owns the `RawPty`, keeps a 512 KiB output ring for late-joining clients and
-//! forwards raw PTY chunks to the actor as `Update::Output`. There is no RPC framing: input is
-//! written straight to the PTY and output is streamed as raw bytes. The reader thread also scans
+//! The daemon owns the `RawPty`, keeps a 512 KiB output ring plus a terminal mirror to
+//! synthesize replays for late-joining clients, and forwards raw PTY chunks to the actor as
+//! `Update::Output`. There is no RPC framing: input is written straight to the PTY and output is
+//! streamed as raw bytes. The reader thread also scans
 //! output for pi's OSC 7501 Program Status Protocol reports and sends them as
 //! `Update::ProgramStatus`, so the daemon tracks live session state instead of only spawn/exit.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -116,13 +118,32 @@ impl ConsoleSpawn {
     }
 }
 
-/// Output ring and dimensions protected by one lock so snapshots are consistent with `seq`.
-#[derive(Debug)]
+/// Guarantees a dimension accepted by `vt100`, which requires non-zero rows and cols.
+fn nonzero(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value.max(1)).expect("value is at least 1")
+}
+
+/// Output ring, mirror terminal state and dimensions protected by one lock so snapshots are
+/// consistent with `seq`.
 struct OutputState {
     seq: u64,
     ring: VecDeque<u8>,
+    /// Terminal mirror of everything pushed so far, kept with scrollback 0: it exists only to
+    /// produce a complete replay state, not to render history.
+    mirror: vt100::Parser,
     cols: u16,
     rows: u16,
+}
+
+impl std::fmt::Debug for OutputState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputState")
+            .field("seq", &self.seq)
+            .field("ring_len", &self.ring.len())
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutputState {
@@ -130,12 +151,14 @@ impl OutputState {
         Self {
             seq: 0,
             ring: VecDeque::new(),
+            mirror: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
             cols,
             rows,
         }
     }
 
     fn push(&mut self, chunk: &[u8]) -> u64 {
+        self.mirror.process(chunk);
         self.ring.extend(chunk.iter().copied());
         if self.ring.len() > OUTPUT_RING_CAP {
             let excess = self.ring.len() - OUTPUT_RING_CAP;
@@ -145,13 +168,44 @@ impl OutputState {
         self.seq
     }
 
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols;
+        self.rows = rows;
+        self.mirror.set_size(nonzero(rows), nonzero(cols));
+    }
+
+    /// Builds the replay bytes handed to a late-joining client.
+    ///
+    /// The ring alone is not a complete terminal state: once it wraps, the sequences that
+    /// enabled terminal modes (alternate screen, mouse protocol mode/encoding, bracketed paste,
+    /// application cursor) are evicted along with the frame they preceded, and the tail may
+    /// start mid-frame or even mid-UTF-8. Replaying only that tail leaves a client without
+    /// mouse reporting on the alternate screen, so the wheel degrades to local scrollback of a
+    /// single frame and nothing happens.
+    ///
+    /// On the alternate screen there is no scrollback to preserve, so the replay is a complete
+    /// formatted screen state (visible cells with SGR, cursor position, input modes) preceded by
+    /// the alternate-screen switch. On the primary screen the raw ring keeps scrollback history,
+    /// and the current input modes are prepended to restore whatever the eviction removed.
+    fn replay(&self) -> Vec<u8> {
+        let screen = self.mirror.screen();
+        if screen.alternate_screen() {
+            let state = screen.state_formatted();
+            let mut replay = Vec::with_capacity(state.len() + 8);
+            replay.extend_from_slice(b"\x1b[?1049h");
+            replay.extend_from_slice(state.as_bytes());
+            replay
+        } else {
+            let modes = screen.input_mode_formatted();
+            let mut replay = Vec::with_capacity(modes.len() + self.ring.len());
+            replay.extend_from_slice(modes.as_bytes());
+            replay.extend(self.ring.iter().copied());
+            replay
+        }
+    }
+
     fn snapshot(&self) -> (u64, Vec<u8>, u16, u16) {
-        (
-            self.seq,
-            self.ring.iter().copied().collect(),
-            self.cols,
-            self.rows,
-        )
+        (self.seq, self.replay(), self.cols, self.rows)
     }
 }
 
@@ -233,13 +287,21 @@ impl ConsoleSession {
         let cols = cols.clamp(MIN_COLS, MAX_COLS);
         let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
         self.pty.resize(cols, rows)?;
-        let mut output = lock(&self.output);
-        output.cols = cols;
-        output.rows = rows;
+        lock(&self.output).resize(cols, rows);
         Ok(())
     }
 
-    /// Returns `(out_seq, ring_bytes, cols, rows, alive)` for terminal snapshots.
+    /// Current terminal dimensions as `(cols, rows)` without building a replay.
+    pub fn dimensions(&self) -> (u16, u16) {
+        let output = lock(&self.output);
+        (output.cols, output.rows)
+    }
+
+    /// Returns `(out_seq, replay_bytes, cols, rows, alive)` for terminal snapshots.
+    ///
+    /// `replay_bytes` is the synthesized replay from [`OutputState::replay`], not the raw ring:
+    /// on the alternate screen `?1049h` followed by `state_formatted()`; on the primary screen
+    /// `input_mode_formatted()` followed by the evicted ring.
     pub fn snapshot(&self) -> (u64, Vec<u8>, u16, u16, bool) {
         let output = lock(&self.output);
         let alive = self.pty.is_alive();
@@ -458,6 +520,9 @@ mod tests {
         const CHUNK_SIZE: usize = 8;
         const PUSHES: u64 = 2000;
         let state = Arc::new(Mutex::new(OutputState::new(DEFAULT_COLS, DEFAULT_ROWS)));
+        // The primary-screen replay is the current input modes followed by the ring; the pushed
+        // bytes never change the modes, so this prefix stays constant for the whole test.
+        let replay_prefix = lock(&state).snapshot().1.len();
         let writer_state = Arc::clone(&state);
         let writer = thread::spawn(move || {
             for _ in 0..PUSHES {
@@ -469,7 +534,7 @@ mod tests {
             let (seq, data, _, _) = lock(&state).snapshot();
             assert_eq!(
                 data.len() as u64,
-                seq * CHUNK_SIZE as u64,
+                replay_prefix as u64 + seq * CHUNK_SIZE as u64,
                 "snapshot seq {seq} was paired with inconsistent ring bytes"
             );
             if seq == PUSHES {
@@ -483,5 +548,116 @@ mod tests {
             saw_done || lock(&state).snapshot().0 == PUSHES,
             "writer did not finish"
         );
+    }
+
+    fn replay_parser(cols: u16, rows: u16, replay: &[u8]) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(nonzero(rows), nonzero(cols), 0);
+        parser.process(replay);
+        parser
+    }
+
+    fn ring_bytes(state: &OutputState) -> Vec<u8> {
+        state.ring.iter().copied().collect()
+    }
+
+    #[test]
+    fn snapshot_replay_restores_alt_screen_mouse_mode_and_contents_after_ring_eviction() {
+        let mut state = OutputState::new(80, 24);
+        state.push(
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\
+              \x1b[1;31mhello alt\x1b[0m",
+        );
+        // pi-like fullscreen frames long enough to evict the setup sequences from the ring.
+        let frame = b"\x1b[?2026h\x1b[1;1H\x1b[32mframe\x1b[0m\x1b[?2026l";
+        for _ in 0..(OUTPUT_RING_CAP / frame.len() + 2) {
+            state.push(frame);
+        }
+        state.push(b"\x1b[2;1H\x1b[1;32mgreen line\x1b[0m");
+
+        let ring = ring_bytes(&state);
+        assert!(ring.len() <= OUTPUT_RING_CAP);
+        assert!(
+            !ring.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "alt-screen switch must be evicted from the raw ring"
+        );
+        assert!(
+            !ring.windows(8).any(|w| w == b"\x1b[?1000h"),
+            "mouse mode must be evicted from the raw ring"
+        );
+
+        let (_, replay, cols, rows) = state.snapshot();
+        let fresh = replay_parser(cols, rows, &replay);
+        let screen = fresh.screen();
+        let mirror = state.mirror.screen();
+
+        assert!(screen.alternate_screen());
+        assert_eq!(
+            screen.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::AnyMotion
+        );
+        assert_eq!(
+            screen.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert_eq!(screen.contents(), mirror.contents());
+        assert_eq!(screen.cursor_position(), mirror.cursor_position());
+        assert!(screen.contents().contains("frame"));
+        assert!(screen.contents().contains("green line"));
+    }
+
+    #[test]
+    fn snapshot_replay_keeps_primary_screen_history_and_input_modes() {
+        let mut state = OutputState::new(80, 24);
+        state.push(b"\x1b[?2004h\x1b[?1000h\x1b[?1006h");
+        let filler = b"filler line of output that scrolls away\r\n";
+        for _ in 0..(OUTPUT_RING_CAP / filler.len() + 2) {
+            state.push(filler);
+        }
+        state.push(b"history line one\r\nhistory line two\r\n");
+
+        let ring = ring_bytes(&state);
+        assert!(
+            !ring.windows(8).any(|w| w == b"\x1b[?2004h"),
+            "bracketed paste must be evicted from the raw ring"
+        );
+        assert!(
+            !ring.windows(8).any(|w| w == b"\x1b[?1000h"),
+            "mouse mode must be evicted from the raw ring"
+        );
+
+        let (_, replay, cols, rows) = state.snapshot();
+        let text = String::from_utf8_lossy(&replay);
+        assert!(text.contains("history line one"));
+        assert!(text.contains("history line two"));
+
+        let fresh = replay_parser(cols, rows, &replay);
+        let screen = fresh.screen();
+        assert!(!screen.alternate_screen());
+        assert!(screen.bracketed_paste());
+        assert_eq!(
+            screen.mouse_protocol_mode(),
+            vt100::MouseProtocolMode::PressRelease
+        );
+        assert_eq!(
+            screen.mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+        assert!(screen.contents().contains("history line two"));
+    }
+
+    #[test]
+    fn snapshot_replay_reflects_resize() {
+        let mut state = OutputState::new(80, 24);
+        state.push(b"before resize\r\n");
+        state.resize(100, 30);
+        state.push(b"after resize\r\n");
+
+        let (_, replay, cols, rows) = state.snapshot();
+        assert_eq!((cols, rows), (100, 30));
+
+        let fresh = replay_parser(cols, rows, &replay);
+        assert_eq!(fresh.screen().size(), (nonzero(30), nonzero(100)));
+        assert_eq!(state.mirror.screen().size(), (nonzero(30), nonzero(100)));
+        assert!(fresh.screen().contents().contains("after resize"));
     }
 }

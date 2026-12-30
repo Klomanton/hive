@@ -2,10 +2,12 @@
 //!
 //! Prints an ANSI banner, optionally records argv/cwd/TERM/COLORTERM/PI_PROGRAM_STATUS to
 //! `FAKE_CONSOLE_ARGV_FILE`, and serves a tiny line protocol: `echo:<line>`, `exit`, `fail`,
-//! `size`, `status:<state>[:<text>]`, `mouse:on`, `mouse:off`, `raw:on`, `raw:off`, anything else
-//! echoed back.
+//! `size`, `status:<state>[:<text>]`, `alt:on`, `alt:off`, `mouse:on`, `mouse:off`, `raw:on`,
+//! `raw:off`, `spam:<n>`, anything else echoed back.
 //! `status:<state>` emits an OSC 7501 program status sequence (`ESC ] 7501;... ST`, no newline
 //! and no echo) and `status:<state>:<text>` adds a base64 `msg=` field.
+//! `alt:on` writes `ESC [ ?1049h` (switch to the alternate screen, clearing it) and `alt:off`
+//! writes `ESC [ ?1049l` (return to the primary screen).
 //! `mouse:on` writes `ESC [ ?1000h ESC [ ?1002h ESC [ ?1004h ESC [ ?1006h` (xterm mouse
 //! reporting, SGR encoding; `?1002h` is button-motion tracking, `?1003h` would be any-event
 //! tracking); `mouse:off` writes the matching `l` resets in reverse order.
@@ -13,6 +15,8 @@
 //! one `raw:<lowercase hex>\r\n` line without parsing it as a line protocol command, so mouse
 //! reports without a trailing newline still come back; `raw:off` restores the terminal mode and
 //! the normal line protocol.
+//! `spam:<n>` writes `n` lines `spam-<index:04> <64 filler chars>\r\n` in large (256 KiB)
+//! chunks, putting more than 512 KiB on the wire so the daemon output ring is evicted.
 //! `--exit-code <n>` / `FAKE_CONSOLE_EXIT_CODE` exit immediately; `FAKE_CONSOLE_HOLD_MS` keeps
 //! the process alive (and still processing lines) until the hold elapses or it is killed.
 //!
@@ -33,6 +37,8 @@ use base64::Engine as _;
 use serde_json::json;
 
 const CONSOLE_BANNER: &str = "FAKE-CONSOLE READY";
+const ALT_ON: &str = "\x1b[?1049h";
+const ALT_OFF: &str = "\x1b[?1049l";
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
 const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1004l\x1b[?1002l\x1b[?1000l";
 
@@ -186,6 +192,14 @@ fn handle_line(line: &str, raw_mode: &mut bool, terminal: &mut TerminalMode) -> 
             write_raw(&format!("size:{cols}x{rows}\r\n"));
             return LineOutcome::Continue;
         }
+        "alt:on" => {
+            write_raw(ALT_ON);
+            return LineOutcome::Continue;
+        }
+        "alt:off" => {
+            write_raw(ALT_OFF);
+            return LineOutcome::Continue;
+        }
         "mouse:on" => {
             write_raw(MOUSE_ON);
             return LineOutcome::Continue;
@@ -205,6 +219,12 @@ fn handle_line(line: &str, raw_mode: &mut bool, terminal: &mut TerminalMode) -> 
             return LineOutcome::Continue;
         }
         _ => {}
+    }
+    if let Some(rest) = line.strip_prefix("spam:") {
+        if let Ok(count) = rest.parse::<usize>() {
+            write_spam(count);
+            return LineOutcome::Continue;
+        }
     }
     if let Some(rest) = line.strip_prefix("status:") {
         let (state, text) = match rest.split_once(':') {
@@ -305,10 +325,26 @@ fn print_banner() {
 }
 
 fn write_raw(text: &str) {
+    write_bytes(text.as_bytes());
+}
+
+fn write_bytes(bytes: &[u8]) {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.write_all(bytes);
     let _ = stdout.flush();
+}
+
+const SPAM_FILLER: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+fn write_spam(count: usize) {
+    let mut output = Vec::with_capacity(count * (SPAM_FILLER.len() + 12));
+    for index in 0..count {
+        output.extend_from_slice(format!("spam-{index:04} {SPAM_FILLER}\r\n").as_bytes());
+    }
+    for chunk in output.chunks(256 * 1024) {
+        write_bytes(chunk);
+    }
 }
 
 fn exit_code(args: &[String]) -> Option<i32> {

@@ -243,7 +243,7 @@ pub struct TerminalSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub seq: u64,
-    /// Raw replay ring bytes, decoded from the base64 payload.
+    /// Synthesized terminal replay bytes, decoded from the base64 payload.
     pub data: Vec<u8>,
 }
 

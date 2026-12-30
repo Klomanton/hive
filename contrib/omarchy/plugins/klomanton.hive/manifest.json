@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "klomanton.hive",
   "name": "Hive",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "author": "klomanton",
   "description": "Shows Hive agent sessions in the bar and focuses the most relevant one on click.",
   "kinds": [
